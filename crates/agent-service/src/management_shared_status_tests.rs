@@ -1825,4 +1825,26 @@ async fn a_copy_is_offered_on_the_reservation_of_its_agent_that_stands() {
         offer_of(&f, &room, &f.outsider.p, event).await,
         json!([false, "agent_stopped"])
     );
+    // The tests share one database, and a later one puts back the rule that
+    // an Agent has one assignment: give the second reservation its own
+    // identity again.
+    db.batch_execute(&format!(
+        "SET session_replication_role=replica;\
+         UPDATE hagency_agent_v1.management_shared_assignments SET agent_id='{agent}' WHERE id='{next}';\
+         SET session_replication_role=origin",
+        agent = next.agent_id,
+        next = next.id
+    ))
+    .await
+    .unwrap();
+    assert_eq!(
+        sql_query("SELECT count(DISTINCT agent_id)::bigint AS count FROM hagency_agent_v1.management_shared_assignments WHERE id IN ($1,$2)")
+            .bind::<Text, _>(&a.id)
+            .bind::<Text, _>(&next.id)
+            .get_result::<Count>(&mut db)
+            .await
+            .unwrap()
+            .count,
+        2
+    );
 }
