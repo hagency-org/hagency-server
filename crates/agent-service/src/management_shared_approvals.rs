@@ -305,7 +305,9 @@ impl DomainStore {
     /// for each message and Agent, kept with the first copy named, so that
     /// asking again changes nothing. The server cannot check that the copy
     /// exists: a reader can only withdraw offers made to themselves. Answers
-    /// the Agents of the request that the reader has such a record for.
+    /// the Agents of the request that the reader has such a record for. A
+    /// request that would record nothing new is answered from a read alone.
+    /// The record is kept without end, as the message's own rows are.
     pub async fn record_shared_sent_again(&self, p: &Principal, input: SentAgain) -> Result<Value> {
         let event = |id: &str| {
             id.starts_with('$')
@@ -341,20 +343,20 @@ impl DomainStore {
         {
             return Err(Error::Invalid("invalid_agents"));
         }
-        self.db.write_transaction(async |db: &mut AsyncPgConnection| {
-            Self::authorize(db, p, 0).await?;
-            let now = clock(db).await?;
-            // The message was kept for the Agent, in the clear or waiting to
-            // be read, and the reader sent it.
-            sql_query("INSERT INTO hagency_agent_v1.management_shared_sent_again(room_id,event_id,agent_mxid,sender_mxid,copy_event_id,recorded_at_ms) SELECT DISTINCT $1,$2,mx.puppet_mxid,$3,$4,$5 FROM hagency_agent_v1.management_agent_matrix mx WHERE mx.puppet_mxid=ANY($6) AND (EXISTS(SELECT 1 FROM hagency_agent_v1.management_shared_intake i WHERE i.assignment_id=mx.assignment_id AND i.event_id=$2 AND i.event_payload::jsonb->>'room_id'=$1 AND i.event_payload::jsonb->>'sender_mxid'=$3) OR EXISTS(SELECT 1 FROM hagency_agent_v1.management_shared_e2ee_candidates c WHERE c.assignment_id=mx.assignment_id AND c.event_id=$2 AND c.payload::jsonb->>'room_id'=$1 AND c.payload::jsonb->>'sender_mxid'=$3)) ON CONFLICT DO NOTHING")
-                .bind::<Text, _>(&input.room_id)
-                .bind::<Text, _>(&input.event_id)
-                .bind::<Text, _>(&p.mxid)
-                .bind::<Text, _>(&input.copy_event_id)
-                .bind::<BigInt, _>(now)
-                .bind::<Array<Text>, _>(&agents)
-                .execute(db)
-                .await?;
+        // The Agents of the request that the message was kept for, in the
+        // clear or waiting to be read, as sent by the reader in that room.
+        let kept = |set: &str| {
+            format!(
+                "SELECT DISTINCT mx.puppet_mxid FROM hagency_agent_v1.management_agent_matrix mx \
+                 WHERE mx.puppet_mxid=ANY({set}) AND (EXISTS(SELECT 1 FROM hagency_agent_v1.management_shared_intake i \
+                   WHERE i.assignment_id=mx.assignment_id AND i.event_id=$2 AND i.event_payload::jsonb->>'room_id'=$1 \
+                     AND i.event_payload::jsonb->>'sender_mxid'=$3) \
+                 OR EXISTS(SELECT 1 FROM hagency_agent_v1.management_shared_e2ee_candidates c \
+                   WHERE c.assignment_id=mx.assignment_id AND c.event_id=$2 AND c.payload::jsonb->>'room_id'=$1 \
+                     AND c.payload::jsonb->>'sender_mxid'=$3))"
+            )
+        };
+        let recorded = async |db: &mut AsyncPgConnection| -> Result<Value> {
             let recorded = sql_query("SELECT agent_mxid AS mxid FROM hagency_agent_v1.management_shared_sent_again WHERE room_id=$1 AND event_id=$2 AND sender_mxid=$3 AND agent_mxid=ANY($4) ORDER BY 1")
                 .bind::<Text, _>(&input.room_id)
                 .bind::<Text, _>(&input.event_id)
@@ -363,6 +365,50 @@ impl DomainStore {
                 .load::<Agent>(db)
                 .await?;
             Ok(json!({"recorded": recorded.into_iter().map(|a| a.mxid).collect::<Vec<_>>()}))
+        };
+        // A client posts a record again after a restart, for each copy it
+        // still knows of: when every Agent it could be recorded for has it,
+        // the answer is read, and the domain writer, which renewals of
+        // running work wait for, is not taken.
+        let answered = self
+            .db
+            .transaction(async |db: &mut AsyncPgConnection| {
+                Self::authorize_identity(db, p, 0).await?;
+                let missing = sql_query(format!(
+                    "SELECT EXISTS(SELECT 1 FROM ({}) k(mxid) WHERE NOT EXISTS(\
+                     SELECT 1 FROM hagency_agent_v1.management_shared_sent_again s \
+                     WHERE s.room_id=$1 AND s.event_id=$2 AND s.sender_mxid=$3 AND s.agent_mxid=k.mxid)) AS matched",
+                    kept("$4")
+                ))
+                .bind::<Text, _>(&input.room_id)
+                .bind::<Text, _>(&input.event_id)
+                .bind::<Text, _>(&p.mxid)
+                .bind::<Array<Text>, _>(&agents)
+                .get_result::<Flag>(db)
+                .await?
+                .matched;
+                if missing {
+                    return Ok(None);
+                }
+                recorded(db).await.map(Some)
+            })
+            .await?;
+        if let Some(answer) = answered {
+            return Ok(answer);
+        }
+        self.db.write_transaction(async |db: &mut AsyncPgConnection| {
+            Self::authorize(db, p, 0).await?;
+            let now = clock(db).await?;
+            sql_query(format!("INSERT INTO hagency_agent_v1.management_shared_sent_again(room_id,event_id,agent_mxid,sender_mxid,copy_event_id,recorded_at_ms) SELECT $1,$2,k.mxid,$3,$4,$5 FROM ({}) k(mxid) ON CONFLICT DO NOTHING", kept("$6")))
+                .bind::<Text, _>(&input.room_id)
+                .bind::<Text, _>(&input.event_id)
+                .bind::<Text, _>(&p.mxid)
+                .bind::<Text, _>(&input.copy_event_id)
+                .bind::<BigInt, _>(now)
+                .bind::<Array<Text>, _>(&agents)
+                .execute(db)
+                .await?;
+            recorded(db).await
         }).await
     }
 
