@@ -388,9 +388,11 @@ async fn awaits_first_start(db: &mut AsyncPgConnection, q: &Queued, h: &Runtime)
 /// poll, an Agent that serves again by the fence would have its first
 /// message given back and run in the next process, and the next message,
 /// offered meanwhile behind the process that ended, could only end. The
-/// hold lifts once the work begins, or once the fence, a budget or its
-/// message's 24 hours end it (`cancelled`, the work poll gives up work never
-/// begun then). An Agent with an applied budget is offered nothing here.
+/// hold lifts once the work begins, or once the fence, a budget, or its
+/// message's 24 hours or its period end it (`cancelled`: the first step of
+/// its process that could begin it gives up work never begun then,
+/// `work::lapse_unbegun`). An Agent with an applied budget is offered
+/// nothing here.
 async fn holds_unbegun_reoffer(
     db: &mut AsyncPgConnection,
     q: &Queued,

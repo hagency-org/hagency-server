@@ -14,7 +14,11 @@
 -- so a stop, the end of its time, a fence or a replaced ledger leaves that
 -- end as it is. Messages the queue ended before this migration are given the
 -- same record here. The fence's rule below also passes over any message the
--- queue has ended, as an older server leaves its intake waiting.
+-- queue has ended, as an older server leaves its intake waiting. Only the
+-- ends the queue writes are copied, `expired` and `head_changed`: its record
+-- also allows `cancelled`, which no server writes and an intake has no reason
+-- for. A message with such an end keeps its intake as it is, and the chat
+-- status reads the queue's end first all the same.
 --
 -- The rule never stands in the way of the fence: an error in it is a
 -- warning in the database server's log, with the assignment's and request's
@@ -36,7 +40,7 @@ UPDATE hagency_agent_v1.management_shared_intake q
   reason=CASE t.reason WHEN 'expired' THEN 'event_expired' ELSE t.reason END
  FROM hagency_agent_v1.management_shared_demands d
  JOIN hagency_agent_v1.management_shared_budget_demand_terminals t ON t.demand_id=d.id
- WHERE d.intake_id=q.id AND q.state='pending';
+ WHERE d.intake_id=q.id AND q.state='pending' AND t.reason IN('expired','head_changed');
 CREATE OR REPLACE FUNCTION hagency_agent_v1.end_waits_of_fenced_assignment() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN
  BEGIN

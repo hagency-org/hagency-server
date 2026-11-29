@@ -1176,6 +1176,48 @@ async fn a_spent_allowance_without_a_budget_offers_no_copy() {
         json!([false, null]),
         "nor why"
     );
+    // An encrypted message to the Agent that was never admitted, whose day
+    // is over, meets the same allowance if it is about the Agent: a copy
+    // would be blocked before it is offered.
+    let mut sealed = work::message(&f, &r, "spent_sealed").await;
+    sealed.body = String::new();
+    sealed.mentioned_mxids = Default::default();
+    sealed.encrypted = true;
+    f.domain
+        .route_shared_event(&f.policy, &sealed, now_ms(), &m.gateway)
+        .await
+        .unwrap();
+    sql_query("UPDATE hagency_agent_v1.management_shared_e2ee_candidates SET received_at_ms=$1 WHERE event_id='$spent_sealed'")
+        .bind::<BigInt, _>(received - 86_400_000)
+        .execute(&mut db)
+        .await
+        .unwrap();
+    let candidate = async |reader: &Principal| {
+        f.domain.set_management_test_clock(over).await.unwrap();
+        let row = row_of(&f, &room, reader, "$spent_sealed").await;
+        f.domain.reset_management_test_clock().await.unwrap();
+        json!([
+            row["canSendAgain"],
+            row["canSendAgainIfMentioned"],
+            row["ifMentioned"]["state"],
+            row["ifMentioned"]["notOfferedBecause"]
+        ])
+    };
+    assert_eq!(
+        candidate(&f.outsider.p).await,
+        json!([false, false, "expired", "allowance_spent_no_period"])
+    );
+    assert_eq!(
+        candidate(&f.owner.p).await,
+        json!([false, false, "expired", null])
+    );
+    known(&mut db, tokens - 1).await;
+    assert_eq!(
+        candidate(&f.outsider.p).await,
+        json!([false, true, "expired", null]),
+        "a token is left"
+    );
+    known(&mut db, tokens).await;
     // Whatever its Agent, here one the row cannot name: a copy would wait
     // for the same allowance wherever it went.
     let hide = async |db: &mut AsyncPgConnection, from: &str, to: &str| {
@@ -1394,8 +1436,8 @@ async fn chat_status_lists_whole_encrypted_messages_that_wait_for_a_daemon() {
         let read = f.domain.shared_approvals(reader, query).await.unwrap();
         let rows = read["executions"].as_array().unwrap().clone();
         assert!(
-            rows.iter()
-                .all(|row| row["reason"] == "owner_daemon_update_required"),
+            rows.iter().all(|row| row["state"] == "addressing_unknown"
+                && row["ifMentioned"]["reason"] == "owner_daemon_update_required"),
             "{rows:?}"
         );
         let mut messages: Vec<_> = rows.iter().map(|row| row["eventId"].clone()).collect();
@@ -1514,7 +1556,7 @@ async fn a_waiting_encrypted_thread_reply_is_listed_in_its_thread() {
             .unwrap()
             .iter()
             .map(|row| {
-                assert_eq!(row["reason"], "owner_daemon_update_required");
+                assert_eq!(row["ifMentioned"]["reason"], "owner_daemon_update_required");
                 json!([row["eventId"], row["threadRoot"]])
             })
             .collect();
@@ -1869,10 +1911,137 @@ async fn work_never_begun_is_given_up_once_its_message_is_a_day_old() {
     );
 }
 
-/// An encrypted message that waited for a daemon able to read it, and was
-/// never admitted, has ended once its 24 hours are over (admission is refused
-/// from then on). It no longer disappears: it is listed as expired while its
-/// record is kept, and offered to its sender again by the rule of every other
+/// Work whose message's day is over is given up without a work poll as well:
+/// by a renewal of its process's activity lease, and by a start of it, which
+/// is refused (`shared_work_not_started`) and keeps the record of the end it
+/// found. Either way the end is recorded and its message reads as expired.
+#[tokio::test]
+#[ignore = "requires dedicated PostgreSQL database via HAGENCY_AGENT_TEST_DATABASE_URL"]
+async fn work_past_its_day_is_given_up_by_a_start_or_a_renewal() {
+    use crate::management_shared_context_types::{SharedContextInput, SharedContextStartInput};
+    // A process takes one message, so each way has its own.
+    for by_start in [false, true] {
+        let (f, r, _admin, _a, m) = Box::pin(setup()).await;
+        let (_d, activity) = qualify(&f).await;
+        let id = if by_start {
+            "past_day_start"
+        } else {
+            "past_day_renewal"
+        };
+        retain(&f, &r, &m, id).await;
+        let w = f
+            .domain
+            .poll_shared_work(
+                &f.owner.p,
+                &f.policy,
+                activity.authority.clone(),
+                &m.gateway,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        let input = SharedWorkInput {
+            authority: activity.authority.clone(),
+            work_id: w.id.clone(),
+            work_digest: allocation_digest(&w).unwrap(),
+        };
+        f.domain
+            .acknowledge_shared_work(&f.owner.p, &f.policy, input.clone(), &m.gateway)
+            .await
+            .unwrap();
+        let context = if by_start {
+            let context = f
+                .domain
+                .freeze_shared_context(
+                    &f.owner.p,
+                    &f.policy,
+                    &w.id,
+                    SharedContextInput {
+                        authority: activity.authority.clone(),
+                        work_digest: input.work_digest.clone(),
+                        version: 3,
+                    },
+                    &m.gateway,
+                )
+                .await
+                .unwrap();
+            Some(context)
+        } else {
+            None
+        };
+        // Made a day and a millisecond ago.
+        let mut db = AsyncPgConnection::establish(&f.url).await.unwrap();
+        db.batch_execute(&format!(
+            "ALTER TABLE hagency_agent_v1.management_shared_work DISABLE TRIGGER USER;\
+             UPDATE hagency_agent_v1.management_shared_work SET created_at_ms=(extract(epoch from clock_timestamp())*1000)::bigint-86400001 WHERE id='{}';\
+             ALTER TABLE hagency_agent_v1.management_shared_work ENABLE TRIGGER USER",
+            w.id
+        ))
+        .await
+        .unwrap();
+        if let Some(context) = context {
+            let late = f
+                .domain
+                .start_shared_context_work(
+                    &f.owner.p,
+                    &f.policy,
+                    &w.id,
+                    SharedContextStartInput {
+                        authority: activity.authority.clone(),
+                        work_digest: input.work_digest.clone(),
+                        context_digest: context.context_digest,
+                        input_digest: context.input_digest,
+                    },
+                    &m.gateway,
+                )
+                .await;
+            assert!(
+                matches!(late, Err(crate::Error::Conflict("shared_work_not_started"))),
+                "{late:?}"
+            );
+        } else {
+            f.domain
+                .renew_shared_activity(
+                    &f.owner.p,
+                    &f.policy,
+                    SharedActivityRenewInput {
+                        authority: activity.authority.clone(),
+                        renewal_id: "renewal_past_day".into(),
+                    },
+                    &m.gateway,
+                )
+                .await
+                .unwrap();
+        }
+        assert_eq!(
+            sql_query("SELECT count(*)::bigint AS count FROM hagency_agent_v1.management_shared_work_expiries e JOIN hagency_agent_v1.management_shared_work w ON w.id=e.work_id WHERE e.work_id=$1 AND e.cause='day' AND w.state='cancelled' AND w.started_at_ms IS NULL")
+                .bind::<Text, _>(&w.id)
+                .get_result::<Count>(&mut db)
+                .await
+                .unwrap()
+                .count,
+            1,
+            "recorded (by a start: {by_start})"
+        );
+        let room = work::message(&f, &r, "scope").await.room_id;
+        assert_eq!(
+            status_of(&f, &room, &f.outsider.p, &format!("${id}")).await,
+            json!(["expired", "event_expired", "event_expired", true])
+        );
+    }
+}
+
+/// The row of an encrypted message that waits for a daemon able to read it,
+/// and was never admitted. Whether the message is about the row's Agent is in
+/// its ciphertext, which the server does not read, so a message that
+/// mentions the Agent and one that does not have the same row: it offers
+/// nothing itself, says what it would say if the message is about its Agent
+/// (`ifMentioned`, `canSendAgainIfMentioned`), and how to tell (`addressing`:
+/// a message of anyone but the manager of a pool Agent in its own room is
+/// about the Agent only if it mentions it). Such a message waits, here for
+/// the owner's daemon, within its 24 hours, and has ended once they are over
+/// (admission is refused from then on): it then reads as expired while its
+/// record is kept, and could be sent again by the rule of every other
 /// message, here also only once its Agent's computer can read an encrypted
 /// message. One whose reservation is fenced for good ends at once. A record
 /// past its keeping is removed.
@@ -1892,10 +2061,14 @@ async fn an_encrypted_message_that_waited_out_its_day_reads_as_expired() {
     };
     // The owner's computer is away.
     daemon(&mut db, 1).await;
-    let sealed = async |id: &str| {
+    // A message that mentions the Agent (`named`) or not. The server is
+    // given the mention here, as it never is for ciphertext; it reads none.
+    let sealed = async |id: &str, named: bool| {
         let mut event = work::message(&f, &r, id).await;
         event.body = String::new();
-        event.mentioned_mxids = Default::default();
+        if !named {
+            event.mentioned_mxids = Default::default();
+        }
         event.encrypted = true;
         f.domain
             .route_shared_event(&f.policy, &event, now_ms(), &m.gateway)
@@ -1903,49 +2076,89 @@ async fn an_encrypted_message_that_waited_out_its_day_reads_as_expired() {
             .unwrap();
         event.room_id
     };
-    let room = sealed("sealed_day").await;
-    assert_eq!(
-        status_of(&f, &room, &f.outsider.p, "$sealed_day").await,
-        json!(["blocked", "owner_daemon_unavailable", null, false])
-    );
-    // It arrived a day and a claim window ago, less a millisecond.
-    let aged = async |db: &mut AsyncPgConnection, event: &str, ago: i64| {
-        sql_query("UPDATE hagency_agent_v1.management_shared_e2ee_candidates SET received_at_ms=$2 WHERE event_id=$1")
-            .bind::<Text, _>(event)
-            .bind::<BigInt, _>(db_now(&f).await - ago)
-            .execute(db)
-            .await
-            .unwrap();
+    let room = sealed("sealed_day", false).await;
+    sealed("sealed_named", true).await;
+    // What `reader` reads of a message: of both messages, the same.
+    let read = async |reader: &Principal, event: &str| {
+        let row = row_of(&f, &room, reader, event).await;
+        // What the answer is worked out from stays on the server, and the
+        // row says nothing of the message as itself.
+        for kept in [
+            "fromViewer",
+            "agentAvailable",
+            "agentRuns",
+            "copyCanRun",
+            "allowanceSpent",
+            "agentRetired",
+            "noPeriod",
+            "reason",
+            "endReason",
+            "notOfferedBecause",
+        ] {
+            assert!(row.get(kept).is_none(), "{kept}: {row}");
+        }
+        assert_eq!(row["agentId"], a.agent_id.as_str());
+        assert!(row["agentMxid"].is_string());
+        json!([
+            row["addressing"],
+            row["state"],
+            row["canSendAgain"],
+            row["canSendAgainIfMentioned"],
+            row["ifMentioned"]
+        ])
     };
-    aged(&mut db, "$sealed_day", 86_400_000 + CLAIM_WINDOW_MS - 1_000).await;
+    let status = async |reader: &Principal| {
+        let day = read(reader, "$sealed_day").await;
+        assert_eq!(
+            read(reader, "$sealed_named").await,
+            day,
+            "a mention is not read"
+        );
+        day
+    };
+    let row = |again: bool, mentioned: Value| {
+        json!(["mention", "addressing_unknown", false, again, mentioned])
+    };
     assert_eq!(
-        status_of(&f, &room, &f.outsider.p, "$sealed_day").await,
-        json!(["blocked", "owner_daemon_unavailable", null, false]),
+        status(&f.outsider.p).await,
+        row(
+            false,
+            json!({"state": "blocked", "reason": "owner_daemon_unavailable"})
+        )
+    );
+    // They arrived a day and a claim window ago, less a millisecond.
+    let aged = async |db: &mut AsyncPgConnection, events: &[&str], ago: i64| {
+        for event in events {
+            sql_query("UPDATE hagency_agent_v1.management_shared_e2ee_candidates SET received_at_ms=$2 WHERE event_id=$1")
+                .bind::<Text, _>(*event)
+                .bind::<BigInt, _>(db_now(&f).await - ago)
+                .execute(&mut *db)
+                .await
+                .unwrap();
+        }
+    };
+    let both = ["$sealed_day", "$sealed_named"];
+    aged(&mut db, &both, 86_400_000 + CLAIM_WINDOW_MS - 1_000).await;
+    assert_eq!(
+        status(&f.outsider.p).await,
+        row(
+            false,
+            json!({"state": "blocked", "reason": "owner_daemon_unavailable"})
+        ),
         "it still waits a claim window past its day"
     );
-    aged(&mut db, "$sealed_day", 86_400_000 + CLAIM_WINDOW_MS + 1_000).await;
-    let ended = |again: bool| json!(["expired", "event_expired", "event_expired", again]);
-    assert_eq!(
-        status_of(&f, &room, &f.outsider.p, "$sealed_day").await,
-        ended(false)
-    );
+    aged(&mut db, &both, 86_400_000 + CLAIM_WINDOW_MS + 1_000).await;
+    let ended =
+        json!({"state": "expired", "reason": "event_expired", "endReason": "event_expired"});
+    let mut unavailable = ended.clone();
     // Its Agent runs, but a copy would wait for the same computer.
-    assert_eq!(
-        offer_of(&f, &room, &f.outsider.p, "$sealed_day").await,
-        json!([false, "agent_unavailable"])
-    );
+    unavailable["notOfferedBecause"] = json!("agent_unavailable");
+    assert_eq!(status(&f.outsider.p).await, row(false, unavailable));
     daemon(&mut db, db_now(&f).await + 3_600_000).await;
+    assert_eq!(status(&f.outsider.p).await, row(true, ended.clone()));
     assert_eq!(
-        status_of(&f, &room, &f.outsider.p, "$sealed_day").await,
-        ended(true)
-    );
-    assert_eq!(
-        offer_of(&f, &room, &f.outsider.p, "$sealed_day").await,
-        json!([true, null])
-    );
-    assert_eq!(
-        offer_of(&f, &room, &f.owner.p, "$sealed_day").await,
-        json!([false, null]),
+        status(&f.owner.p).await,
+        row(false, ended.clone()),
         "never to the owner"
     );
     // It is never admitted now.
@@ -1961,34 +2174,28 @@ async fn an_encrypted_message_that_waited_out_its_day_reads_as_expired() {
             .to_string(),
         "encrypted_candidate_expired"
     );
-    assert_eq!(
-        status_of(&f, &room, &f.outsider.p, "$sealed_day").await,
-        ended(true)
-    );
+    assert_eq!(status(&f.outsider.p).await, row(true, ended.clone()));
     // Its record is kept when the next one arrives, a day after it,
-    aged(&mut db, "$sealed_day", 7 * 86_400_000 - 60_000).await;
-    sealed("sealed_kept").await;
-    assert_eq!(
-        status_of(&f, &room, &f.outsider.p, "$sealed_day").await,
-        ended(true)
-    );
+    aged(&mut db, &both, 7 * 86_400_000 - 60_000).await;
+    sealed("sealed_kept", false).await;
+    assert_eq!(status(&f.outsider.p).await, row(true, ended.clone()));
     // and removed when one arrives after its keeping.
-    aged(&mut db, "$sealed_day", 7 * 86_400_000).await;
+    aged(&mut db, &both, 7 * 86_400_000).await;
     daemon(&mut db, 1).await;
-    sealed("sealed_next").await;
+    sealed("sealed_next", false).await;
     let query = serde_json::from_value(json!({"roomId": room})).unwrap();
-    let read = f
+    let listed = f
         .domain
         .shared_approvals(&f.outsider.p, query)
         .await
         .unwrap();
     assert!(
-        read["executions"]
+        listed["executions"]
             .as_array()
             .unwrap()
             .iter()
-            .all(|row| row["eventId"] != "$sealed_day"),
-        "{read}"
+            .all(|row| !both.contains(&row["eventId"].as_str().unwrap())),
+        "{listed}"
     );
     // A reservation fenced for good ends the one that waits at once.
     sql_query(
@@ -1999,17 +2206,87 @@ async fn an_encrypted_message_that_waited_out_its_day_reads_as_expired() {
     .await
     .unwrap();
     assert_eq!(
-        status_of(&f, &room, &f.outsider.p, "$sealed_next").await,
-        json!([
-            "blocked",
-            "assignment_authority_changed",
-            "assignment_authority_changed",
-            false
-        ])
+        read(&f.outsider.p, "$sealed_next").await,
+        row(
+            false,
+            json!({
+                "state": "blocked",
+                "reason": "assignment_authority_changed",
+                "endReason": "assignment_authority_changed",
+                "notOfferedBecause": "agent_retired"
+            })
+        )
     );
+}
+
+/// An encrypted message that its owner's daemon, able to read it, has not
+/// confirmed yet is listed as waiting: as one that waits for the Agent if it
+/// is about the Agent, and as nothing else. It is listed so while its Agent
+/// is stopped too, as it is admitted once the Agent runs again within its 24
+/// hours. Once the daemon has found it is not about the Agent, it is no
+/// longer listed. Its sender, and the Agent's owner, read it.
+#[tokio::test]
+#[ignore = "requires dedicated PostgreSQL database via HAGENCY_AGENT_TEST_DATABASE_URL"]
+async fn an_encrypted_message_not_yet_confirmed_is_listed_as_waiting() {
+    let (f, r, _admin, a, m) = Box::pin(setup()).await;
+    f.domain
+        .observe_shared_daemon_protocol(&f.owner.p, true)
+        .await
+        .unwrap();
+    let mut event = work::message(&f, &r, "sealed_waiting").await;
+    event.body = String::new();
+    event.mentioned_mxids = Default::default();
+    event.encrypted = true;
+    f.domain
+        .route_shared_event(&f.policy, &event, now_ms(), &m.gateway)
+        .await
+        .unwrap();
+    let room = event.room_id.clone();
+    let waiting = json!(["mention", "addressing_unknown", false, false, {"state": "pending", "reason": null}]);
+    let read = async |reader: &Principal| {
+        let row = row_of(&f, &room, reader, "$sealed_waiting").await;
+        json!([
+            row["addressing"],
+            row["state"],
+            row["canSendAgain"],
+            row["canSendAgainIfMentioned"],
+            row["ifMentioned"]
+        ])
+    };
+    for reader in [&f.outsider.p, &f.owner.p] {
+        assert_eq!(read(reader).await, waiting);
+    }
+    let query = serde_json::from_value(json!({"roomId": room})).unwrap();
     assert_eq!(
-        offer_of(&f, &room, &f.outsider.p, "$sealed_next").await,
-        json!([false, "agent_retired"])
+        f.domain.shared_approvals(&f.admin.p, query).await.unwrap()["executions"],
+        json!([]),
+        "nobody else"
+    );
+    // Its Agent is stopped.
+    f.domain
+        .change_shared_run_control(
+            &f.outsider.p,
+            &f.policy,
+            &a.id,
+            intake_tests::change("stop_waiting", 2, "paused"),
+            &m.gateway,
+        )
+        .await
+        .unwrap();
+    assert_eq!(read(&f.outsider.p).await, waiting, "admitted once it runs");
+    // The daemon found that it is not about the Agent.
+    let mut db = AsyncPgConnection::establish(&f.url).await.unwrap();
+    sql_query("UPDATE hagency_agent_v1.management_shared_e2ee_candidates SET state='ignored' WHERE event_id='$sealed_waiting'")
+        .execute(&mut db)
+        .await
+        .unwrap();
+    let query = serde_json::from_value(json!({"roomId": room})).unwrap();
+    assert_eq!(
+        f.domain
+            .shared_approvals(&f.outsider.p, query)
+            .await
+            .unwrap()["executions"],
+        json!([])
     );
 }
 

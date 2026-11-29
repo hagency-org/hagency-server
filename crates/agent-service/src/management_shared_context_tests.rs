@@ -997,6 +997,138 @@ async fn shared_context_concurrent_instances_freeze_once_and_start_once() {
         .bind::<Text,_>(&w.id).bind::<Text,_>(&w.assignment_id).bind::<Text,_>(&w.room_id).bind::<Text,_>(&w.thread_root).get_result::<Check>(&mut db).await.unwrap().matched);
 }
 
+/// Work from before the turn of its Agent's period is given up, never begun,
+/// by a start that comes after the turn, as by the work poll: the start is
+/// refused as on the plain route, the end is recorded (`period`), and the
+/// message reads as expired, as a message that still waits does at the turn
+/// of its period.
+#[tokio::test]
+#[ignore = "requires dedicated PostgreSQL database via HAGENCY_AGENT_TEST_DATABASE_URL"]
+async fn work_from_before_the_turn_of_its_period_is_given_up_by_a_start() {
+    // A process takes one message, so each way has its own.
+    for by_start in [true, false] {
+        let (f, request, _assignment, matrix) = Box::pin(prepared_pool_calendar(true, true)).await;
+        let runtime = shared_poll(&f).await;
+        let activity = save(&f, &runtime, "qualified", 101)
+            .await
+            .unwrap()
+            .activity
+            .unwrap();
+        let period = runtime
+            .command
+            .reserve_command
+            .pool_grant
+            .as_ref()
+            .unwrap()
+            .calendar
+            .as_ref()
+            .unwrap()
+            .period_at(now_ms() as u64)
+            .unwrap();
+        let poll = async || {
+            f.domain
+                .poll_shared_work(
+                    &f.owner.p,
+                    &f.policy,
+                    activity.authority.clone(),
+                    &matrix.gateway,
+                )
+                .await
+                .unwrap()
+        };
+        let id = if by_start {
+            "turned_start"
+        } else {
+            "turned_poll"
+        };
+        let event = crate::transport::RoutedEvent {
+            event_id: format!("${id}"),
+            room_id: request.room_id.clone(),
+            sender_mxid: f.outsider.p.mxid.clone(),
+            body: "Answer within this period".into(),
+            mentioned_mxids: Default::default(),
+            thread_root: Some(format!("${id}")),
+            encrypted: false,
+            is_edit: false,
+        };
+        f.domain
+            .route_shared_event(&f.policy, &event, now_ms(), &matrix.gateway)
+            .await
+            .unwrap();
+        let work = poll().await.unwrap();
+        f.domain
+            .acknowledge_shared_work(
+                &f.owner.p,
+                &f.policy,
+                input(&activity, &work),
+                &matrix.gateway,
+            )
+            .await
+            .unwrap();
+        let context = f
+            .domain
+            .freeze_shared_context(
+                &f.owner.p,
+                &f.policy,
+                &work.id,
+                context_input(&activity, &work),
+                &matrix.gateway,
+            )
+            .await
+            .unwrap();
+        // Made a millisecond before the period began.
+        let mut db = AsyncPgConnection::establish(&f.url).await.unwrap();
+        db.batch_execute(&format!(
+            "ALTER TABLE hagency_agent_v1.management_shared_work DISABLE TRIGGER USER;\
+             UPDATE hagency_agent_v1.management_shared_work SET created_at_ms={} WHERE id='{}';\
+             ALTER TABLE hagency_agent_v1.management_shared_work ENABLE TRIGGER USER",
+            period.start_ms as i64 - 1,
+            work.id
+        ))
+        .await
+        .unwrap();
+        if by_start {
+            let late = f
+                .domain
+                .start_shared_context_work(
+                    &f.owner.p,
+                    &f.policy,
+                    &work.id,
+                    start_input(&activity, &work, &context),
+                    &matrix.gateway,
+                )
+                .await;
+            // The work's record keeps the time it was made at, which this
+            // test does not move: there the start is refused as one of work
+            // that ended before it began. In service both times are the
+            // same, and it is refused first as one from another period, as on
+            // the plain route.
+            assert!(
+                matches!(
+                    late,
+                    Err(Error::Conflict(
+                        "shared_work_not_started" | "agent_period_changed"
+                    ))
+                ),
+                "{late:?}"
+            );
+        } else {
+            assert!(poll().await.is_none());
+        }
+        assert!(sql_query("SELECT (SELECT count(*) FROM hagency_agent_v1.management_shared_work_expiries e JOIN hagency_agent_v1.management_shared_work w ON w.id=e.work_id WHERE e.work_id=$1 AND e.cause='period' AND w.state='cancelled' AND w.started_at_ms IS NULL)=1 AS matched")
+            .bind::<Text, _>(&work.id)
+            .get_result::<Check>(&mut db)
+            .await
+            .unwrap()
+            .matched, "recorded (by a start: {by_start})");
+        let row = status_of(&f, &request.room_id, &f.outsider.p, &format!("${id}")).await;
+        assert_eq!(
+            json!([row[0], row[1], row[2]]),
+            json!(["expired", "event_expired", "event_expired"])
+        );
+    }
+}
+
 #[tokio::test]
 #[ignore = "requires dedicated PostgreSQL database via HAGENCY_AGENT_TEST_DATABASE_URL"]
 async fn recurring_context_start_counts_current_period_without_erasing_historical_usage() {

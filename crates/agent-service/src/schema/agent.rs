@@ -1290,6 +1290,7 @@ pub mod hagency_agent_v1 {
         hagency_agent_v1.management_shared_work_expiries (work_id) {
             work_id -> Text,
             expired_at_ms -> Int8,
+            cause -> Text,
         }
     }
 

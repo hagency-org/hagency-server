@@ -528,8 +528,18 @@ impl DomainStore {
             Self::authorize(db,p,0).await?;let r=runtime(db,&input.authority.runtime_command_id).await?;protocol.check(&r)?;require_budget_head(db,&r,&self.server).await?;let now=clock(db).await?;
             if !runtime_issuing(db,policy,&r).await?{return Err(Error::Unavailable("shared_execution_issuance_unavailable"));}
             worker_protocol::require(db,p,now).await?;let original=require_activity(db,p,&r,&input.authority,&self.server,now).await?;
+            // As on the plain route: work whose message has ended is given up
+            // first, and its start refused below, and work from before the
+            // turn of the Agent's period is refused.
+            let scope=command(&r,&self.server)?;
+            let lapsed=super::lapse_unbegun(db,&r.id,now,super::period_start(&scope,now)?).await?;
+            super::kept(lapsed,async{
             let row=work_row(db,id).await?;let w=item(&row,&r)?;facts(&work_membership(db,&r,&w).await?,&observed)?;
             if row.digest!=input.work_digest || mode(db,id).await?!="thread_context_v1" {return Err(Error::Conflict("shared_context_binding_changed"));}
+            if let Some(calendar)=scope.reserve_command.pool_grant.as_ref().and_then(|g|g.calendar.as_ref()) {
+                let period=calendar.period_at(now as u64).map_err(|_|Error::Conflict("agent_period_changed"))?;
+                if w.created_at_ms<period.start_ms as i64 || w.created_at_ms>=period.end_ms as i64 {return Err(Error::Conflict("agent_period_changed"));}
+            }
             refusals::ensure_unfenced(db,id).await?;let saved=saved_context(db,&w).await?.ok_or(Error::Conflict("shared_context_required"))?;
             if saved.context_digest!=input.context_digest || saved.input_digest!=input.input_digest {return Err(Error::Conflict("shared_context_changed"));}
             if row.started_at_ms.is_none() && super::budget_retired(db,protocol,&r).await? {return Err(Error::Conflict("shared_work_definitively_not_started"));}
@@ -548,7 +558,8 @@ impl DomainStore {
                 sql_query("UPDATE hagency_agent_v1.management_shared_work SET state='started',started_at_ms=$2,start_epoch=$3 WHERE id=$1").bind::<Text,_>(id).bind::<BigInt,_>(now).bind::<BigInt,_>(input.authority.epoch).execute(db).await?;
             }else if row.started_at_ms.is_none(){return Err(Error::Conflict("shared_work_not_started"));}
             Ok(SharedContextStart{start:SharedWorkStart{work:w,work_digest:row.digest,activity_epoch:input.authority.epoch,newly_started:newly},context_digest:saved.context_digest,input_digest:saved.input_digest})
-        }).await
+            }.await)
+        }).await?
     }
 }
 

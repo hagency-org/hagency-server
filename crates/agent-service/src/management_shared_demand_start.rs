@@ -11,6 +11,10 @@ async fn fresh(
     let o = offer(d, q)?;
     input.validate_for(&o)?;
     let original = authorize(db, p, q, server, now, true).await?;
+    // Before the message's state is read: a host relies on this order
+    // (Hagency Desktop #280). With a budget applied to its Agent, a saved
+    // first start of a message blocked on allowance is refused here, not as
+    // `shared_demand_not_current` (`start_refusal` checks the budget first).
     if let Some(code) = start_refusal(db, d, q, &original, now).await? {
         return Err(Error::Conflict(code));
     }
