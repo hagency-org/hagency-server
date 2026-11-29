@@ -522,11 +522,12 @@ Each of these is a bound that was looked at and left, with its reason.
   the computer to settle such calls would let a later message run, and that
   is a change of its accounting, not of a time limit.
 - **The claim window is one constant with one exception.** The tickets about
-  a pooled process still spell out 30 s, because the helper that ends them
-  also ends that process's activity lease, which is held and is to follow
-  the window. The database holds the start window of a runtime command
-  and of a pooled process's command, and the tickets about a process, a
-  budget and a settlement, to 30 s as well (migrations
+  a pooled process, and the lease of the ticket for its work's result, are
+  ended by a helper that still spells out 30 s instead of naming the
+  constant. The activity lease does not go through that helper: it follows
+  the window (see the table above). The database holds the start window of
+  a runtime command and of a pooled process's command, and the tickets
+  about a process, a budget and a settlement, to 30 s as well (migrations
   `2026-11-19-000114`, `000115`, `000118`, `000122` and `000124`): a
   longer claim window needs a migration too.
 
