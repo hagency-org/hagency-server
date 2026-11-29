@@ -1395,6 +1395,88 @@ async fn budget_execution_v3_original_block_reassessment_fifo_same_event_and_los
     assert_eq!(old_block.count, 1);
 }
 
+/// A first start of a message that the earlier protocol blocked on
+/// allowance, saved by its executor and never made, is refused, and nothing
+/// starts. The route answers the budget first: once a budget is applied to
+/// the Agent, every start of that protocol is refused
+/// (`shared_budget_execution_required`) before the message's state is read;
+/// without one, the message no longer waits (`shared_demand_not_current`).
+/// A host relies on that order (Hagency Desktop #280).
+#[tokio::test]
+#[ignore = "dedicated PostgreSQL"]
+async fn a_saved_start_of_a_message_blocked_on_allowance_is_refused_budget_first() {
+    use crate::management_shared_demand_types::*;
+    let (mut f, r, admin, a, m) = Box::pin(prepared()).await;
+    f.policy = f
+        .policy
+        .with_shared_successors(true)
+        .with_shared_durable_intake(true)
+        .with_shared_demands(true)
+        .with_agent_budget_deltas(true)
+        .with_shared_budget_execution(true);
+    intake_tests::arm(&f, &a, &m).await;
+    let (original, _) = qualify(&f).await;
+    let stopped = attempts::stop(&f, &original, 220).await;
+    retain_event(&f, &r, &m, "blocked_saved_start").await;
+    let offered = f
+        .domain
+        .poll_shared_demand(&f.owner.p, &f.policy, SharedDemandPollInput::default())
+        .await
+        .unwrap()
+        .demand
+        .unwrap();
+    assert_eq!(offered.offer.event_id, "$blocked_saved_start");
+    let mut start = attempts::start(&original, &stopped);
+    start.budget_observation.retained_tokens = 100;
+    start.budget_observation.remaining_tokens = 0;
+    f.domain
+        .block_shared_demand(
+            &f.owner.p,
+            &offered.offer.demand_id,
+            SharedDemandBlockInput {
+                demand_digest: offered.demand_digest.clone(),
+                expected_control_revision: offered.offer.control_revision,
+                reason: "budget_blocked".into(),
+                budget: Some(start.budget_observation.clone()),
+                retries: false,
+                reoffers: false,
+            },
+        )
+        .await
+        .unwrap();
+    // The start the executor saved before it blocked the message.
+    let saved = SharedDemandStartInput {
+        demand_digest: offered.demand_digest.clone(),
+        expected_control_revision: offered.offer.control_revision,
+        start,
+        retry: None,
+        reoffers: false,
+    };
+    let refusal = async || match f
+        .domain
+        .start_shared_demand(
+            &f.owner.p,
+            &f.policy,
+            &offered.offer.demand_id,
+            saved.clone(),
+            &m.gateway,
+        )
+        .await
+    {
+        Err(crate::Error::Conflict(code)) => code,
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(refusal().await, "shared_demand_not_current");
+    apply_delta(&f, &r, &admin, 25, 230).await;
+    assert_eq!(refusal().await, "shared_budget_execution_required");
+    let mut db = AsyncPgConnection::establish(&f.url).await.unwrap();
+    assert!(sql_query("SELECT NOT EXISTS(SELECT 1 FROM hagency_agent_v1.management_shared_demand_starts WHERE demand_id=$1) AS matched")
+        .bind::<Text, _>(&offered.offer.demand_id)
+        .get_result::<Check>(&mut db)
+        .await
+        .unwrap()
+        .matched, "nothing started");
+}
 async fn running(f: &mut Fixture, m: &MatrixFixture, id: &str) {
     f.policy = f
         .policy
