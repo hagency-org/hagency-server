@@ -243,10 +243,10 @@ pub(super) async fn query(
             'reason', CASE WHEN ended.reason='usage_unrepresentable' THEN NULL
                 WHEN queue.status IS NOT NULL THEN queue.reason
                 -- Accepted, never begun, and withdrawn: its process ended,
-                -- or its budget or period changed first, or its 24 hours
-                -- ran out while its process had not begun it. A start is
-                -- recorded for accepted work only, so nothing of this
-                -- message has run or will.
+                -- or a budget was applied first, or its 24 hours or its
+                -- period ran out while its process had not begun it. A
+                -- start is recorded for accepted work only, so nothing of
+                -- this message has run or will.
                 WHEN w.state='cancelled' AND w.started_at_ms IS NULL THEN ended.reason
                 ELSE i.reason END,
             'resourceRecovery', CASE WHEN queue.reason='budget_blocked' AND req.id IS NOT NULL
@@ -284,8 +284,8 @@ pub(super) async fn query(
         LEFT JOIN hagency_agent_v1.management_shared_event_pins pin
             ON pin.assignment_id=i.assignment_id AND pin.event_id=i.event_id
         LEFT JOIN hagency_agent_v1.management_shared_work w ON w.id=pin.work_id
-        -- Its work was given up when its 24 hours ran out before its process
-        -- began it (the work poll).
+        -- Its work was given up when its 24 hours, or its period, ran out
+        -- before its process began it (`lapse_unbegun`).
         LEFT JOIN hagency_agent_v1.management_shared_work_expiries lapsed_work ON lapsed_work.work_id=w.id
         LEFT JOIN hagency_agent_v1.management_shared_runtimes r ON r.id=w.runtime_id
         LEFT JOIN hagency_agent_v1.management_shared_replies reply ON reply.work_id=w.id
@@ -427,7 +427,7 @@ pub(super) async fn query(
             SELECT CASE
                 WHEN w.started_at_ms IS NOT NULL OR w.state IN ('queued','acknowledged') THEN NULL
                 -- Given to a process that ended, or refused it, first; or its
-                -- 24 hours ran out before its process began it.
+                -- 24 hours or its period ran out before its process began it.
                 WHEN w.id IS NOT NULL THEN
                     CASE WHEN lapsed_work.work_id IS NOT NULL THEN 'event_expired' ELSE 'never_started' END
                 -- A v2 end names its cause: head_changed, retry_exhausted,

@@ -1804,6 +1804,126 @@ async fn work_never_begun_is_given_up_once_its_message_is_a_day_old() {
     );
 }
 
+/// Work whose message's day is over is given up without a work poll as well:
+/// by a renewal of its process's activity lease, and by a start of it, which
+/// is refused (`shared_work_not_started`) and keeps the record of the end it
+/// found. Either way the end is recorded and its message reads as expired.
+#[tokio::test]
+#[ignore = "requires dedicated PostgreSQL database via HAGENCY_AGENT_TEST_DATABASE_URL"]
+async fn work_past_its_day_is_given_up_by_a_start_or_a_renewal() {
+    use crate::management_shared_context_types::{SharedContextInput, SharedContextStartInput};
+    // A process takes one message, so each way has its own.
+    for by_start in [false, true] {
+        let (f, r, _admin, _a, m) = Box::pin(setup()).await;
+        let (_d, activity) = qualify(&f).await;
+        let id = if by_start {
+            "past_day_start"
+        } else {
+            "past_day_renewal"
+        };
+        retain(&f, &r, &m, id).await;
+        let w = f
+            .domain
+            .poll_shared_work(
+                &f.owner.p,
+                &f.policy,
+                activity.authority.clone(),
+                &m.gateway,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        let input = SharedWorkInput {
+            authority: activity.authority.clone(),
+            work_id: w.id.clone(),
+            work_digest: allocation_digest(&w).unwrap(),
+        };
+        f.domain
+            .acknowledge_shared_work(&f.owner.p, &f.policy, input.clone(), &m.gateway)
+            .await
+            .unwrap();
+        let context = if by_start {
+            let context = f
+                .domain
+                .freeze_shared_context(
+                    &f.owner.p,
+                    &f.policy,
+                    &w.id,
+                    SharedContextInput {
+                        authority: activity.authority.clone(),
+                        work_digest: input.work_digest.clone(),
+                        version: 3,
+                    },
+                    &m.gateway,
+                )
+                .await
+                .unwrap();
+            Some(context)
+        } else {
+            None
+        };
+        // Made a day and a millisecond ago.
+        let mut db = AsyncPgConnection::establish(&f.url).await.unwrap();
+        db.batch_execute(&format!(
+            "ALTER TABLE hagency_agent_v1.management_shared_work DISABLE TRIGGER USER;\
+             UPDATE hagency_agent_v1.management_shared_work SET created_at_ms=(extract(epoch from clock_timestamp())*1000)::bigint-86400001 WHERE id='{}';\
+             ALTER TABLE hagency_agent_v1.management_shared_work ENABLE TRIGGER USER",
+            w.id
+        ))
+        .await
+        .unwrap();
+        if let Some(context) = context {
+            let late = f
+                .domain
+                .start_shared_context_work(
+                    &f.owner.p,
+                    &f.policy,
+                    &w.id,
+                    SharedContextStartInput {
+                        authority: activity.authority.clone(),
+                        work_digest: input.work_digest.clone(),
+                        context_digest: context.context_digest,
+                        input_digest: context.input_digest,
+                    },
+                    &m.gateway,
+                )
+                .await;
+            assert!(
+                matches!(late, Err(crate::Error::Conflict("shared_work_not_started"))),
+                "{late:?}"
+            );
+        } else {
+            f.domain
+                .renew_shared_activity(
+                    &f.owner.p,
+                    &f.policy,
+                    SharedActivityRenewInput {
+                        authority: activity.authority.clone(),
+                        renewal_id: "renewal_past_day".into(),
+                    },
+                    &m.gateway,
+                )
+                .await
+                .unwrap();
+        }
+        assert_eq!(
+            sql_query("SELECT count(*)::bigint AS count FROM hagency_agent_v1.management_shared_work_expiries e JOIN hagency_agent_v1.management_shared_work w ON w.id=e.work_id WHERE e.work_id=$1 AND e.cause='day' AND w.state='cancelled' AND w.started_at_ms IS NULL")
+                .bind::<Text, _>(&w.id)
+                .get_result::<Count>(&mut db)
+                .await
+                .unwrap()
+                .count,
+            1,
+            "recorded (by a start: {by_start})"
+        );
+        let room = work::message(&f, &r, "scope").await.room_id;
+        assert_eq!(
+            status_of(&f, &room, &f.outsider.p, &format!("${id}")).await,
+            json!(["expired", "event_expired", "event_expired", true])
+        );
+    }
+}
+
 /// An encrypted message that waited for a daemon able to read it, and was
 /// never admitted, has ended once its 24 hours are over (admission is refused
 /// from then on). It no longer disappears: it is listed as expired while its

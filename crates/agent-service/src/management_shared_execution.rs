@@ -697,6 +697,11 @@ impl DomainStore {
             if r.last_renewal_id.as_deref()==Some(&input.renewal_id)&&r.last_renewal_epoch==Some(input.authority.epoch) {return activity(&r,input.authority.token);}
             let reused=sql_query("SELECT EXISTS(SELECT 1 FROM hagency_agent_v1.management_shared_activity_renewals WHERE id=$1) AS matched").bind::<Text,_>(&input.renewal_id).get_result::<Flag>(db).await?.matched;
             if reused {return Err(Error::Conflict("shared_activity_renewal_changed"));}
+            // Work this process holds whose message has ended is given up
+            // here as well, as at its work poll, so that its end does not wait
+            // for one. A reservation whose period cannot be read here is left
+            // to the work poll, which refuses it; its renewal is not refused.
+            if let Ok(start)=work::period_start(&c,now) {work::lapse_unbegun(db,&r.id,now,start).await?;}
             let expiry=activity_until(db,p,now,r.activity_until_ms).await?.min(reserve_lifetime(db,&c.reserve_command,now).await?);
             if r.activity_epoch>=MAX_EXACT {return Err(Error::Conflict("shared_activity_epoch_exhausted"));}
             sql_query("UPDATE hagency_agent_v1.management_shared_runtimes SET activity_epoch=activity_epoch+1,activity_until_ms=$2,last_renewal_id=$3,last_renewal_epoch=$4 WHERE id=$1").bind::<Text,_>(&r.id).bind::<BigInt,_>(expiry).bind::<Text,_>(&input.renewal_id).bind::<BigInt,_>(input.authority.epoch).execute(db).await?;
