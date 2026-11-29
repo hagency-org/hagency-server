@@ -1625,6 +1625,12 @@ const UP: &str =
 const DOWN: &str = include_str!(
     "../migrations/domain/2026-11-29-000162_end_waits_of_fenced_reservations/down.sql"
 );
+// Migration 000164's rule for the records of work given up, which 000162
+// re-creates in its own form: put back after each run of 000162, as the
+// tests after this one expect it, whichever they are (the CI runs every
+// fourth test in a database of its own).
+const WORK_CAUSE_UP: &str =
+    include_str!("../migrations/domain/2026-11-30-000164_work_given_up_at_its_period/up.sql");
 /// The state and reason a message's intake record holds.
 async fn recorded(db: &mut AsyncPgConnection, assignment: &str, event: &str) -> String {
     #[derive(QueryableByName)]
@@ -1695,6 +1701,7 @@ async fn a_fenced_reservation_ends_its_waiting_messages_and_retires_its_agent() 
                 assert_eq!(recorded(&mut db, &a.id, &waiting).await, "pending/");
                 db.batch_execute(UP).await.unwrap();
                 db.batch_execute(UP).await.unwrap();
+                db.batch_execute(WORK_CAUSE_UP).await.unwrap();
             }
         }
         // Recorded by the fence, not only read.
@@ -1746,6 +1753,7 @@ async fn a_fence_goes_ahead_when_ending_its_waiting_messages_fails() {
     // The rules of migration 000162, which an earlier test may have put back.
     let mut db = AsyncPgConnection::establish(&f.url).await.unwrap();
     db.batch_execute(UP).await.unwrap();
+    db.batch_execute(WORK_CAUSE_UP).await.unwrap();
     let (owned, mut connection) = tokio_postgres::connect(&f.url, tokio_postgres::NoTls)
         .await
         .unwrap();
