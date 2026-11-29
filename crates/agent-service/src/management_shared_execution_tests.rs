@@ -2203,6 +2203,7 @@ async fn a_fence_the_service_makes_is_recorded_as_its_own() {
     assert_eq!(back, (0, record.clone()));
     assert_eq!(rules(&mut db).await, 2);
     assert_eq!(fence_record(&mut db, &request.id).await, record);
+    later_rules(&mut db).await;
 }
 
 const FENCE_WARNINGS_UP: &str =
@@ -2213,6 +2214,22 @@ const FENCE_WARNINGS_DOWN: &str =
 // warning; its up step can run again.
 const REOFFERS_UP: &str =
     include_str!("../migrations/domain/2026-11-29-000163_unstarted_work_returns_to_queue/up.sql");
+const END_WAITS_UP: &str =
+    include_str!("../migrations/domain/2026-11-29-000162_end_waits_of_fenced_reservations/up.sql");
+const WORK_CAUSE_UP: &str =
+    include_str!("../migrations/domain/2026-11-30-000164_work_given_up_at_its_period/up.sql");
+/// Puts the rules of the later migrations back over the earlier ones a test
+/// ran again: 000162's record of a reservation's fence, 000163's of a
+/// process's, and 000164's rule for the records of work given up, which
+/// 000162 re-creates in its own form. Each test that runs an earlier
+/// migration again calls it last, as the tests after it expect the current
+/// rules, whichever tests run after it (the CI runs every fourth test in a
+/// database of its own). Each up step can run again.
+async fn later_rules(db: &mut AsyncPgConnection) {
+    for step in [END_WAITS_UP, REOFFERS_UP, WORK_CAUSE_UP] {
+        db.batch_execute(step).await.unwrap();
+    }
+}
 
 /// Fences `runtime` and the reservation of `request` in one transaction in
 /// which every insert of a fence record fails, and rolls it back. Returns
@@ -2334,6 +2351,7 @@ async fn a_fence_whose_record_fails_goes_ahead_with_a_warning() {
     db.batch_execute(REOFFERS_UP).await.unwrap();
     let current = fence_with_failing_records(&f, runtime, &r.id).await;
     assert_eq!(current, (true, 0, warnings));
+    later_rules(&mut db).await;
 }
 
 /// Moves the end of `request`'s allocation five seconds into the past by the
@@ -2400,6 +2418,7 @@ async fn a_fence_for_a_time_that_is_over_names_its_source_and_that_time() {
     db.batch_execute(FENCE_WARNINGS_UP).await.unwrap();
     assert!(names(&mut db).await);
     assert_eq!(fence_record(&mut db, &r.id).await, record);
+    later_rules(&mut db).await;
 }
 
 /// The same end, found by the sweep that runs on each call of the computer
