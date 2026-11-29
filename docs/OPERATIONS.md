@@ -117,7 +117,11 @@ registered threads. Fresh owner/requester/Room/Space facts and active
 Agent/binding generations are checked for delivery and replies. Conflicting
 replays fail and queues are bounded. For encrypted Rooms the executor holds a
 Matrix device for the Agent and decrypts messages locally; the server routes
-metadata and checks membership and assignment authority. Pooled Agents always
+metadata and checks membership and assignment authority. A pooled message that
+waits for an executor able to decrypt it is admitted within 24 hours or never;
+its metadata record is kept for seven days so that the room's status can list
+it as ended, and only records under 24 hours count toward the limit of 10,000
+waiting records per Agent. Pooled Agents always
 use this executor-device design, so the resource provider can access plaintext
 and the Agent device token. Revocation prevents future authorized access but
 cannot recover keys or plaintext already received. Compatible execution clients
@@ -230,9 +234,12 @@ The same pass ends a pooled message whose start was given up without its
 process ever reporting, once the computer has neither reported the start as
 not begun nor started the retry it asked for within 180 seconds of that, or
 of its first request for a retry when that came later (rule 3 of the time
-limits). Such a message ends as never started, and its sender can send it
-again. One it cannot end is logged (`Shared message wait bound failed`, with
-its demand id and error code), and the pass counts as failed in the same way.
+limits). Such a message ends as never started; under an applied budget its
+Agent's queue records the end as `head_changed`, the end of every message the
+earlier protocol had started. Either way its sender is offered to send it
+again only while the Agent can serve a new message. One it cannot end is
+logged (`Shared message wait bound failed`, with its demand id and error
+code), and the pass counts as failed in the same way.
 
 SIGTERM stops new work admission, keeps the internal Matrix listener alive for
 up to 35 seconds while claimed uploads/sends save their receipts, then stops
