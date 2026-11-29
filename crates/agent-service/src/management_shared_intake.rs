@@ -176,9 +176,28 @@ pub(super) async fn period_start(db: &mut AsyncPgConnection, id: &str, now: i64)
         .await?
         .map_or(0, |p| p.start_ms as i64))
 }
+/// The end the budget queue gave a message, recorded on its intake while the
+/// intake still reads as waiting: the queue's end is the message's first,
+/// and each later end changes only a message that waits. `{scope}` picks the
+/// intake rows.
+const BUDGET_ENDS: &str = "UPDATE hagency_agent_v1.management_shared_intake q SET state=CASE t.reason WHEN 'expired' THEN 'expired' ELSE 'blocked' END,reason=CASE t.reason WHEN 'expired' THEN 'event_expired' ELSE t.reason END FROM hagency_agent_v1.management_shared_demands d JOIN hagency_agent_v1.management_shared_budget_demand_terminals t ON t.demand_id=d.id WHERE d.intake_id=q.id AND q.state='pending' AND {scope}";
+/// Records the budget queue's end of the message of intake `id` on it.
+pub(super) async fn record_budget_end(db: &mut AsyncPgConnection, id: &str) -> Result<()> {
+    sql_query(BUDGET_ENDS.replace("{scope}", "q.id=$1"))
+        .bind::<Text, _>(id)
+        .execute(db)
+        .await?;
+    Ok(())
+}
 /// Records the ends of waiting messages that a poll comes upon. The chat
-/// status reads the same ends without this write (its `lapse`).
+/// status reads the same ends without this write (its `lapse`). A message
+/// the budget queue ended keeps that end; one an older server left waiting
+/// is given it here first.
 pub(super) async fn expire(db: &mut AsyncPgConnection, id: &str, now: i64) -> Result<()> {
+    sql_query(BUDGET_ENDS.replace("{scope}", "q.assignment_id=$1"))
+        .bind::<Text, _>(id)
+        .execute(db)
+        .await?;
     let start = period_start(db, id, now).await?;
     sql_query("UPDATE hagency_agent_v1.management_shared_intake q SET state='cancelled',reason='room_authority_changed' WHERE assignment_id=$1 AND state='pending' AND room_binding_id IS NOT NULL AND NOT EXISTS(SELECT 1 FROM hagency_agent_v1.shared_room_memberships m WHERE m.binding_id=q.room_binding_id AND m.binding_generation=q.room_binding_generation)").bind::<Text,_>(id).execute(db).await?;
     sql_query("UPDATE hagency_agent_v1.management_shared_intake SET state='expired',reason='event_expired' WHERE assignment_id=$1 AND state='pending' AND (expires_at_ms<=$2 OR received_at_ms<$3)").bind::<Text,_>(id).bind::<BigInt,_>(now).bind::<BigInt,_>(start).execute(db).await?;

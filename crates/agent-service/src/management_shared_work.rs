@@ -313,8 +313,12 @@ impl DomainStore {
         self.db.write_transaction(async|db:&mut AsyncPgConnection| {Self::authorize(db,p,0).await?;let r=runtime(db,&a.runtime_command_id).await?;protocol.check(&r)?;require_budget_head(db,&r,&self.server).await?;let now=clock(db).await?;if !runtime_issuing(db,policy,&r).await?{return Err(Error::Unavailable("shared_successor_issuance_unavailable"));}worker_protocol::require(db,p,now).await?;require_activity(db,p,&r,&a,&self.server,now).await?;facts(&membership(db,&r).await?,&observed)?;
             if matches!(protocol,WorkProtocol::Assignment) { demands::promote(db,p,policy,&r,&self.server,now).await?; } else {demands::budget::promote(db,p,policy,&r,&self.server,now).await?;}
             let scope=command(&r,&self.server)?;
-            if let Some(calendar)=scope.reserve_command.pool_grant.as_ref().and_then(|g|g.calendar.as_ref()) {
-                let period=calendar.period_at(now as u64).map_err(|_|Error::Conflict("agent_period_changed"))?;
+            let period=match scope.reserve_command.pool_grant.as_ref().and_then(|g|g.calendar.as_ref()) {
+                Some(calendar)=>Some(calendar.period_at(now as u64).map_err(|_|Error::Conflict("agent_period_changed"))?),
+                None=>None,
+            };
+            lapse_unbegun(db,&r.id,now,period.as_ref().map_or(0,|p|p.start_ms as i64)).await?;
+            if let Some(period)=period {
                 sql_query("UPDATE hagency_agent_v1.management_shared_work SET state='cancelled' WHERE runtime_id=$1 AND state IN ('queued','acknowledged') AND started_at_ms IS NULL AND created_at_ms<$2").bind::<Text,_>(&r.id).bind::<BigInt,_>(period.start_ms as i64).execute(db).await?;
             }
             if budget_retired(db,protocol,&r).await? {
@@ -440,6 +444,38 @@ impl DomainStore {
             Ok(SharedWorkStart {work:v,work_digest:w.digest,activity_epoch:input.authority.epoch,newly_started:newly})
         }).await
     }
+}
+
+/// A message is answered within 24 hours of its arrival, as one that still
+/// waits ends then (`intake::expire`). Work given to process `runtime` that
+/// it has not begun is given up once those hours are over, so that a process
+/// that lives on and never begins it does not hold the message, and the
+/// Agent's later messages, longer. No start was recorded for it, and every
+/// start route refuses it from now on, so nothing of it has run or will.
+/// Work is made at its message's arrival (`created_at_ms`). Its end is
+/// recorded: its message reads as expired. Work whose period turned before
+/// its hours were over is left to the period's end (below), its first.
+async fn lapse_unbegun(
+    db: &mut AsyncPgConnection,
+    runtime: &str,
+    now: i64,
+    period_start: i64,
+) -> Result<()> {
+    let lapsed = sql_query("UPDATE hagency_agent_v1.management_shared_work SET state='cancelled' WHERE runtime_id=$1 AND state IN ('queued','acknowledged') AND started_at_ms IS NULL AND created_at_ms<=$2-86400000 AND (created_at_ms>=$3 OR created_at_ms<=$3-86400000) RETURNING id")
+        .bind::<Text, _>(runtime)
+        .bind::<BigInt, _>(now)
+        .bind::<BigInt, _>(period_start)
+        .load::<Id>(db)
+        .await?;
+    if !lapsed.is_empty() {
+        let ids: Vec<String> = lapsed.into_iter().map(|w| w.id).collect();
+        sql_query("INSERT INTO hagency_agent_v1.management_shared_work_expiries(work_id,expired_at_ms) SELECT unnest($1::text[]),$2")
+            .bind::<Array<Text>, _>(ids)
+            .bind::<BigInt, _>(now)
+            .execute(db)
+            .await?;
+    }
+    Ok(())
 }
 
 async fn reply_state(db: &mut AsyncPgConnection, id: &str) -> Result<Option<String>> {

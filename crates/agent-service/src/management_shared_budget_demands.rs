@@ -108,11 +108,18 @@ async fn save_pin(
     }
     Ok(())
 }
+/// Ends a message in this queue. A message has one end, its first: this
+/// records one only for a message that has not ended (one that waits, or
+/// waits for allowance), or that v2 ended, which the queue then moves past
+/// (its end stays v2's). The end is recorded on the message's intake as
+/// well, as every other end is, so that a later stop, the end of its time,
+/// a fence or a replaced ledger, each of which changes only a message that
+/// still waits, leaves it as it is.
 pub(super) async fn terminal(db: &mut AsyncPgConnection, d: &Demand, reason: &str) -> Result<()> {
     let payload = wire(&json!({"demandDigest":d.digest,"reason":reason}))?;
-    sql_query("INSERT INTO hagency_agent_v1.management_shared_budget_demand_terminals VALUES($1,$2,$3,$4) ON CONFLICT(demand_id) DO NOTHING")
+    sql_query("INSERT INTO hagency_agent_v1.management_shared_budget_demand_terminals SELECT d.id,$2,$3,$4 FROM hagency_agent_v1.management_shared_demands d JOIN hagency_agent_v1.management_shared_intake q ON q.id=d.intake_id WHERE d.id=$1 AND (q.state='pending' OR (q.state='blocked' AND (q.reason='budget_blocked' OR EXISTS(SELECT 1 FROM hagency_agent_v1.management_shared_demand_blocks b WHERE b.demand_id=d.id AND b.reason<>'budget_blocked')))) ON CONFLICT(demand_id) DO NOTHING")
         .bind::<Text,_>(&d.id).bind::<Text,_>(reason).bind::<Text,_>(&payload).bind::<Text,_>(hash(&payload)).execute(db).await?;
-    Ok(())
+    intake::record_budget_end(db, &d.intake_id).await
 }
 pub(super) async fn status(
     db: &mut AsyncPgConnection,
@@ -131,6 +138,10 @@ pub(super) async fn status(
         "bound".into()
     } else if let Some(t) = terminal {
         t.payload
+    } else if s.is_some() && !matches!(q.state.as_str(), "pending" | "blocked" | "bound") {
+        // Its start was committed, and the message ended (a stop, its time)
+        // before a process took it: that end stands (`terminal`).
+        q.state.clone()
     } else if s.is_some() {
         "start_committed".into()
     } else if let Some(b) = blocked {

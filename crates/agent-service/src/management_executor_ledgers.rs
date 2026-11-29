@@ -215,8 +215,9 @@ async fn sweep(
     // of them can never run. It ends now, as a message that arrives after
     // this does (`assignment_authority_changed`), and its sender reads that
     // at once instead of a wait until the message's time is over. A message
-    // given to a process ended with that process above.
-    sql_query("UPDATE hagency_agent_v1.management_shared_intake SET state='blocked',reason='assignment_authority_changed' WHERE state='pending' AND assignment_id IN (SELECT id FROM hagency_agent_v1.management_shared_assignments WHERE executor_owner_user_id=$1 AND executor_device_id=$2)")
+    // given to a process ended with that process above, and one the budget
+    // queue ended keeps that end (an older server left its intake waiting).
+    sql_query("UPDATE hagency_agent_v1.management_shared_intake q SET state='blocked',reason='assignment_authority_changed' WHERE q.state='pending' AND q.assignment_id IN (SELECT id FROM hagency_agent_v1.management_shared_assignments WHERE executor_owner_user_id=$1 AND executor_device_id=$2) AND NOT EXISTS(SELECT 1 FROM hagency_agent_v1.management_shared_demands d JOIN hagency_agent_v1.management_shared_budget_demand_terminals t ON t.demand_id=d.id WHERE d.intake_id=q.id)")
         .bind::<Text, _>(owner)
         .bind::<Text, _>(device)
         .execute(db)

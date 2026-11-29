@@ -1787,6 +1787,155 @@ async fn budget_execution_v3_unrelated_head_advance_retains_terminal_original_of
         );
     }
 }
+
+const END_WAITS_UP: &str =
+    include_str!("../migrations/domain/2026-11-29-000162_end_waits_of_fenced_reservations/up.sql");
+const END_WAITS_DOWN: &str = include_str!(
+    "../migrations/domain/2026-11-29-000162_end_waits_of_fenced_reservations/down.sql"
+);
+/// The state and reason the intake of `event` holds.
+async fn intake_end(db: &mut AsyncPgConnection, assignment: &str, event: &str) -> String {
+    #[derive(QueryableByName)]
+    struct Row {
+        #[diesel(sql_type = Text)]
+        state: String,
+    }
+    sql_query("SELECT state||'/'||coalesce(reason,'') AS state FROM hagency_agent_v1.management_shared_intake WHERE assignment_id=$1 AND event_id=$2")
+        .bind::<Text, _>(assignment)
+        .bind::<Text, _>(event)
+        .get_result::<Row>(db)
+        .await
+        .unwrap()
+        .state
+}
+/// Gives the intake of `event` the state `state` and reason `reason`, past
+/// the rule that keeps an intake's end, as an older server could leave it.
+async fn rewrite_intake(
+    db: &mut AsyncPgConnection,
+    assignment: &str,
+    event: &str,
+    state: &str,
+    reason: Option<&str>,
+) {
+    db.batch_execute("ALTER TABLE hagency_agent_v1.management_shared_intake DISABLE TRIGGER USER")
+        .await
+        .unwrap();
+    sql_query("UPDATE hagency_agent_v1.management_shared_intake SET state=$3,reason=$4 WHERE assignment_id=$1 AND event_id=$2")
+        .bind::<Text, _>(assignment)
+        .bind::<Text, _>(event)
+        .bind::<Text, _>(state)
+        .bind::<diesel::sql_types::Nullable<Text>, _>(reason)
+        .execute(db)
+        .await
+        .unwrap();
+    db.batch_execute("ALTER TABLE hagency_agent_v1.management_shared_intake ENABLE TRIGGER USER")
+        .await
+        .unwrap();
+}
+
+/// A message has one end, its first. The budget queue ends a message (its
+/// head process was replaced) and records that end on its intake as well, so
+/// that a later fence or the end of its time, each of which changes only a
+/// message that still waits, leaves it as it is. Its status reads that end
+/// throughout. So does the status of one an older server left waiting with
+/// that end: the fence's rule passes over it, the next poll records the
+/// queue's end rather than the expiry, and migration 000162 gives it the
+/// queue's end rather than the fence's. And of one whose intake an older
+/// server ended again later.
+#[tokio::test]
+#[ignore = "dedicated PostgreSQL"]
+async fn a_budget_end_stands_over_a_later_fence_and_expiry() {
+    use crate::management_shared_intake_types::SharedIntakeQuery;
+    let (mut f, r, _, m, i) = Box::pin(fixture()).await;
+    running(&mut f, &m, &i.assignment_id).await;
+    retain_event(&f, &r, &m, "first_end").await;
+    offered(&f).await;
+    let mut independent = i.clone();
+    independent.start_intent_id = "first_end_new_head".into();
+    let (d, _) = started(&f, &m, independent).await;
+    f.domain
+        .record_shared_budget_attempt_process(
+            &f.owner.p,
+            &f.policy,
+            &d.command.command_id,
+            evidence(&d, "stopped", 250),
+        )
+        .await
+        .unwrap();
+    f.domain
+        .poll_shared_budget_demand(&f.owner.p, &f.policy, ExecutorPollInput::default())
+        .await
+        .unwrap();
+    let (a, event) = (i.assignment_id.as_str(), "$first_end");
+    let room = work::message(&f, &r, "scope").await.room_id;
+    let ended = |again: bool| json!(["blocked", "head_changed", "head_changed", again]);
+    let mut db = AsyncPgConnection::establish(&f.url).await.unwrap();
+    assert_eq!(intake_end(&mut db, a, event).await, "blocked/head_changed");
+    assert_eq!(
+        status_of(&f, &room, &f.outsider.p, event).await,
+        ended(true)
+    );
+    // As an older server left it: ended in the queue, waiting in its intake.
+    rewrite_intake(&mut db, a, event, "pending", None).await;
+    assert_eq!(
+        status_of(&f, &room, &f.outsider.p, event).await,
+        ended(true)
+    );
+    // Its reservation is fenced for good.
+    sql_query(
+        "UPDATE hagency_agent_v1.management_agent_intents SET state='fenced' WHERE request_id=$1",
+    )
+    .bind::<Text, _>(&r.id)
+    .execute(&mut db)
+    .await
+    .unwrap();
+    assert_eq!(intake_end(&mut db, a, event).await, "pending/");
+    assert_eq!(
+        status_of(&f, &room, &f.outsider.p, event).await,
+        ended(false)
+    );
+    // Its time is over.
+    f.domain
+        .set_management_test_clock(crate::api::now_ms() + 86_400_000 + 60_000)
+        .await
+        .unwrap();
+    let late = status_of(&f, &room, &f.outsider.p, event).await;
+    let history = f
+        .domain
+        .shared_intake_history(&f.outsider.p, a, SharedIntakeQuery { after: None })
+        .await;
+    f.domain.reset_management_test_clock().await.unwrap();
+    assert_eq!(late, ended(false));
+    let item = history
+        .unwrap()
+        .items
+        .into_iter()
+        .find(|x| x.event_id == event)
+        .unwrap();
+    assert_eq!(
+        (item.state.as_str(), item.reason.as_deref()),
+        ("blocked", Some("head_changed")),
+        "the poll records the queue's end"
+    );
+    assert_eq!(intake_end(&mut db, a, event).await, "blocked/head_changed");
+    // Ended again by an older server, after the queue had ended it.
+    rewrite_intake(&mut db, a, event, "cancelled", Some("explicit_stop")).await;
+    assert_eq!(
+        status_of(&f, &room, &f.outsider.p, event).await,
+        ended(false)
+    );
+    // Left waiting, the migration gives it the queue's end, though its
+    // reservation is fenced; and runs again.
+    rewrite_intake(&mut db, a, event, "pending", None).await;
+    db.batch_execute(END_WAITS_DOWN).await.unwrap();
+    db.batch_execute(END_WAITS_UP).await.unwrap();
+    db.batch_execute(END_WAITS_UP).await.unwrap();
+    assert_eq!(intake_end(&mut db, a, event).await, "blocked/head_changed");
+    assert_eq!(
+        status_of(&f, &room, &f.outsider.p, event).await,
+        ended(false)
+    );
+}
 #[tokio::test]
 #[ignore = "dedicated PostgreSQL"]
 async fn budget_execution_v3_schema19_atomic_upgrade_reopen_preserves_original_receipts() {

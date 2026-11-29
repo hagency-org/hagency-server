@@ -140,7 +140,11 @@ Before acceptance everything is redone:
   recorded: both start routes, the plain one and the one with the thread's
   context, refuse work that ended before it began
   (`shared_work_not_started`), so a computer can take `false` for proof
-  that the work began.
+  that the work began. Hagency Desktop 0.5.0-rc.19 meets the plain start's
+  refusal (409 `shared_work_not_started`) as it meets
+  `shared_work_definitively_not_started`: its allocation transport turns the
+  refused reply into an error, which is passed up, and the run ends and
+  reports a stop.
 
 After acceptance:
 
@@ -148,15 +152,27 @@ After acceptance:
   server: it may have acted, or cost something. Its sender is told that the
   outcome is unknown, and decides.
 - **Work that was given to a process that lives on and never begins it**
-  (one that waits for a room key that never arrives, say) has no time limit
-  of the server's own. The work poll hands that process the same work again
-  each time it asks, so it waits as long as the process does. It ends,
+  (one that waits for a room key that never arrives, say) is the process's
+  for its message's 24 hours, the time every waiting message has. The work
+  poll hands that process the same work again each time it asks, until
+  those hours are over; the first work poll after them gives the work up
+  (`cancelled`, with a record of when) and its message reads as expired
+  (`event_expired`). Nothing of it ran: no start was recorded, and both
+  start routes refuse work that ended before it began. It ends sooner,
   never begun, when the process ends: by its time bound once it stops
   renewing, a stop, or a fence of its reservation, which ends its unstarted
   work as `cancelled`. It also ends at the first work poll after a budget is
   applied to its Agent, and, for an Agent with periods, at the first work
   poll after its period has turned. Its sender is then offered to send it
   again by the rule below.
+- **A message has one end, its first.** Whatever ends a message first (the
+  budget queue, a stop, its 24 hours or its period, a fence of its
+  reservation, a replaced ledger) is the end its status reads, and a later
+  one leaves it as it is: each of them ends only a message that still
+  waits, and the budget queue records its end on the message as well as in
+  its own record. The status reads the budget queue's end before the
+  message's own record, so a message that an older server ended again later
+  reads as the queue ended it.
 - **Work that was accepted and never began** when its process ended is the one
   case this design leaves open. The owner's policy is that what is confirmed
   not to have run is run again without anyone asking. The confirmation exists:
@@ -495,7 +511,7 @@ back").
 | A waiting message at the turn of a pool's period | ended as expired (`event_expired`): a message is answered in the period it arrived in. One blocked on allowance ends the same way. One blocked on usage has ended already, with or without an applied budget (rule 3); from the turn on, its sender can send it again. The status reads this end when it is read, one claim window (30 s) after the turn, whether or not a poll has recorded it (none records it for a blocked message: no poll offers it again) | recovery | server |
 | Attempts for one message | the first and at most 3 more | recovery | server |
 | How long a message waits for its computer after an attempt that never reported a process was given up | 180 s after that, or after the computer's first request for a retry when that is later; once per message. Then it ends as never started (`never_started`) and the next message is offered (rule 3) | recovery | server |
-| How long a message waits for an Agent | 24 h, fixed (not `queue.event_ttl_ms`, which is for an owner's own Agents), read like the period's end: the status shows the message as expired one claim window (30 s) after its time is over, whether or not a poll has recorded it. A message blocked on usage does not wait (rule 3). An encrypted message never admitted is listed as expired after its 24 hours while its record is kept, seven days (rule 3) | recovery | server |
+| How long a message waits for an Agent | 24 h, fixed (not `queue.event_ttl_ms`, which is for an owner's own Agents), read like the period's end: the status shows the message as expired one claim window (30 s) after its time is over, whether or not a poll has recorded it. A message blocked on usage does not wait (rule 3). An encrypted message never admitted is listed as expired after its 24 hours while its record is kept, seven days (rule 3). Work given to a process that never began it is given up at the first work poll after its message's 24 hours, and the message reads as expired | recovery | server |
 
 What must stay ordered:
 
@@ -610,6 +626,8 @@ The order matters, because the parts were released at different times.
 
 Going back:
 
+- Diesel reverts the newest migration first: to undo an older migration,
+  undo the newer ones first.
 - Lowering the window again is safe once step 1 is done.
 - Moving the server back to an older binary is safe for what it reads: the
   older binary reads everything a newer one wrote, because an offer never
@@ -634,13 +652,24 @@ Going back:
   cannot be written is again dropped without the warning. The fences and
   the records are unchanged, and its up step can run again.
 - The down migration of `2026-11-29-000162` removes the rule by which a
-  fence ends the messages that wait for its reservation. A message it ended
-  stays ended. While it is down, a fence leaves the messages that wait for
-  its reservation pending in the database: this release's status still
-  reads them as ended at once, and an older one as waiting until their 24
-  hours are over. Its up step ends such messages, and can run again. An
-  older binary deletes the records of encrypted messages after 24 hours, as
-  it always did, and lists only those that still wait.
+  fence ends the messages that wait for its reservation, and puts back the
+  reservation's record rule of `000160`, which drops without a warning an
+  end of the reservation's time it cannot read. A message it ended stays
+  ended, and so does one that holds the budget queue's end. While it is
+  down, a fence leaves the messages that wait for its reservation pending in
+  the database: this release's status still reads them as ended at once,
+  and an older one as waiting until their 24 hours are over. Its up step
+  ends such messages, gives a message the budget queue ended that end
+  rather than the fence's, and can run again. Work given up at the end of
+  its message's 24 hours stays cancelled, and its records
+  (`management_shared_work_expiries`) are kept; an older binary neither
+  reads nor writes them, and reads such a message as cancelled. An older
+  binary deletes the records of encrypted messages after 24 hours, as it
+  always did, and lists only those that still wait. It also does not give
+  up work that a process accepted and never began. Its budget queue records
+  the end it gives a message in its own record only, so a later end
+  rewrites the message's: this release's status reads the queue's end all
+  the same.
 - A message that the wait for its computer ended (rule 3) is ended by an
   ordinary block (`head_changed`, whose cause `never_started` is its
   payload), and a message that a replaced ledger ended is blocked as one

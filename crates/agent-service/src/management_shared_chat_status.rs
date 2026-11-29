@@ -151,21 +151,28 @@ pub(super) async fn query(
     // its sender is never offered a message that a poll then runs. An end a
     // poll recorded needs no margin, as nothing binds a message after its
     // end is recorded.
+    //
+    // Two periods are read for each message: its own, in which it is
+    // answered, and that of the reservation a copy of it would meet (its
+    // `addressee`, below), by which whether a copy could run is read.
     let ended_before = now - CLAIM_WINDOW_MS;
     let mut periods = std::collections::HashMap::new();
     let mut shown_rows = serde_json::Map::new();
     for s in shown {
-        let start = match periods.get(&s.assignment_id) {
-            Some(start) => *start,
+        let starts = match periods.get(&s.assignment_id) {
+            Some(starts) => *starts,
             None => {
-                let start =
-                    super::super::super::intake::period_start(db, &s.assignment_id, ended_before)
-                        .await?;
-                periods.insert(s.assignment_id, start);
-                start
+                use super::super::super::intake::period_start;
+                let own = period_start(db, &s.assignment_id, ended_before).await?;
+                let copy = match addressee(db, &s.assignment_id).await? {
+                    Some(x) if x != s.assignment_id => period_start(db, &x, ended_before).await?,
+                    _ => own,
+                };
+                periods.insert(s.assignment_id, (own, copy));
+                (own, copy)
             }
         };
-        shown_rows.insert(s.id, json!(start));
+        shown_rows.insert(s.id, json!([starts.0, starts.1]));
     }
     // Whether the reservation a copy would meet stands, for the Agents of the
     // messages above and of the encrypted ones that wait or waited for a
@@ -213,8 +220,9 @@ pub(super) async fn query(
             'copyCanRun', NOT copy_blocked.usage AND NOT copy_blocked.allowance,
             -- It could not because of its allowance alone.
             'allowanceSpent', copy_blocked.allowance AND NOT copy_blocked.usage,
-            -- The Agent has no periods, so no turn of one lifts that.
-            'noPeriod', shown.period_start::bigint=0,
+            -- The reservation a copy would meet has no periods, so no turn
+            -- of one lifts that.
+            'noPeriod', periods.copy_start=0,
             'threadRoot', coalesce(i.event_payload::jsonb->>'thread_root', i.event_id),
             'receivedAtMs', i.received_at_ms,
             -- A block on usage has ended the message, in either lane. It
@@ -227,6 +235,7 @@ pub(super) async fn query(
                 WHEN reply.state IN ('unknown','blocked') THEN 'reply_unknown'
                 WHEN w.state='completed' THEN 'reply_pending'
                 WHEN w.state='started' AND (r.state<>'qualified' OR r.activity_until_ms<=$4) THEN 'unknown'
+                WHEN lapsed_work.work_id IS NOT NULL THEN 'expired'
                 WHEN w.state IS NOT NULL AND w.state NOT IN ('queued','acknowledged') THEN w.state
                 WHEN queue.status IS NOT NULL THEN queue.status
                 WHEN w.state IS NOT NULL THEN w.state
@@ -234,10 +243,11 @@ pub(super) async fn query(
             'reason', CASE WHEN ended.reason='usage_unrepresentable' THEN NULL
                 WHEN queue.status IS NOT NULL THEN queue.reason
                 -- Accepted, never begun, and withdrawn: its process ended,
-                -- or its budget or period changed first. A start is recorded
-                -- for accepted work only, so nothing of this message has run
-                -- or will.
-                WHEN w.state='cancelled' AND w.started_at_ms IS NULL THEN 'never_started'
+                -- or its budget or period changed first, or its 24 hours
+                -- ran out while its process had not begun it. A start is
+                -- recorded for accepted work only, so nothing of this
+                -- message has run or will.
+                WHEN w.state='cancelled' AND w.started_at_ms IS NULL THEN ended.reason
                 ELSE i.reason END,
             'resourceRecovery', CASE WHEN queue.reason='budget_blocked' AND req.id IS NOT NULL
                 THEN jsonb_build_object('requestId',req.id,'role',
@@ -255,7 +265,12 @@ pub(super) async fn query(
                         AND (q.manager_user_id=$1 OR q.administrator_user_id=$1))))
         )::text AS payload
         FROM hagency_agent_v1.management_shared_intake i
-        JOIN jsonb_each_text($3::jsonb) shown(intake_id, period_start) ON shown.intake_id=i.id
+        JOIN jsonb_each($3::jsonb) shown(intake_id, starts) ON shown.intake_id=i.id
+        -- Where the message's own period began, and where the period of the
+        -- reservation a copy would meet began (0: it has none).
+        CROSS JOIN LATERAL (
+            SELECT (shown.starts->>0)::bigint AS own_start, (shown.starts->>1)::bigint AS copy_start
+        ) periods
         JOIN hagency_agent_v1.management_shared_assignments a ON a.id=i.assignment_id
         LEFT JOIN hagency_agent_v1.management_agent_matrix mx ON mx.assignment_id=a.id
         LEFT JOIN hagency_agent_v1.management_shared_controls control ON control.assignment_id=a.id
@@ -265,19 +280,36 @@ pub(super) async fn query(
             SELECT hagency_agent_v1.shared_executor_protocol_reason(
                 a.executor_owner_user_id,a.executor_device_id,a.executor_generation,$4) AS reason
         ) protocol ON true
+{serves}
         LEFT JOIN hagency_agent_v1.management_shared_event_pins pin
             ON pin.assignment_id=i.assignment_id AND pin.event_id=i.event_id
         LEFT JOIN hagency_agent_v1.management_shared_work w ON w.id=pin.work_id
+        -- Its work was given up when its 24 hours ran out before its process
+        -- began it (the work poll).
+        LEFT JOIN hagency_agent_v1.management_shared_work_expiries lapsed_work ON lapsed_work.work_id=w.id
         LEFT JOIN hagency_agent_v1.management_shared_runtimes r ON r.id=w.runtime_id
         LEFT JOIN hagency_agent_v1.management_shared_replies reply ON reply.work_id=w.id
         LEFT JOIN hagency_agent_v1.management_shared_demands d ON d.intake_id=i.id
+        -- How v2 ended the message: a block other than on allowance. v2 ends
+        -- only a message that still waits (the database refuses any other),
+        -- so this is its first end; the budget queue records an end of its
+        -- own for such a message only to move past it.
+        LEFT JOIN LATERAL (
+            SELECT coalesce(CASE WHEN jsonb_typeof(b.payload::jsonb)='string'
+                THEN b.payload::jsonb#>>'{}' END, b.reason) AS reason
+            FROM hagency_agent_v1.management_shared_demand_blocks b
+            WHERE b.demand_id=d.id AND b.reason<>'budget_blocked'
+        ) v2_end ON true
         -- The budget queue's end. Its `expired` is the end the intake records
         -- as `event_expired` (the message waited out its time), and reads so.
         -- A block on usage ends the message at once, as it does without a
         -- budget: the budget poll records that end as `head_changed`, the
         -- end every computer keeps, and the block names its cause, read here
         -- before the poll has recorded it too. No block follows an end (the
-        -- database refuses it), so this is the message's first end.
+        -- database refuses it), so this is the message's first end. The
+        -- queue records its end only for a message that has not ended, or
+        -- that v2 ended (above), and records it on the intake as well, which
+        -- every later end (a stop, its time, a fence) then leaves as it is.
         LEFT JOIN LATERAL (
             SELECT CASE
                 WHEN EXISTS(SELECT 1 FROM hagency_agent_v1.management_shared_budget_demand_blocks u
@@ -293,24 +325,32 @@ pub(super) async fn query(
             JOIN hagency_agent_v1.management_agent_budget_results br ON br.command_id=bc.id
             WHERE bc.request_id=a.request_id AND br.state='applied'
         ) applied ON true
+        -- The same for the reservation a copy would meet (its addressee).
+        LEFT JOIN LATERAL (
+            SELECT max(br.budget_revision) AS revision
+            FROM hagency_agent_v1.management_agent_budget_commands bc
+            JOIN hagency_agent_v1.management_agent_budget_results br ON br.command_id=bc.id
+            WHERE bc.request_id=addressee.request_id AND br.state='applied'
+        ) copy_applied ON true
         -- Without an applied budget, the Agent's allowance in a period is
         -- its reservation's tokens, and the demand poll blocks a message
         -- before offering it once the Agent's known use in the period has
         -- reached them. Known use only grows, and the reservation does not
         -- change, so while that holds in the period read here a copy of a
         -- message blocked on allowance would be blocked the same way. Read
-        -- only for such a message. Tokens that work still in flight holds
-        -- are not counted: the computer may block a copy on those, but only
-        -- until that work ends.
+        -- only for such a message, and on the reservation the copy would
+        -- meet: one the Agent was given again has an allowance of its own.
+        -- Tokens that work still in flight holds are not counted: the
+        -- computer may block a copy on those, but only until that work ends.
         LEFT JOIN LATERAL (
             SELECT (SELECT coalesce(sum(sw.known_consumed_tokens), 0)
                     FROM hagency_agent_v1.management_shared_work sw
                     JOIN hagency_agent_v1.management_shared_runtimes sr ON sr.id=sw.runtime_id
-                    WHERE sr.assignment_id=a.id AND sw.created_at_ms>=shown.period_start::bigint)
+                    WHERE sr.assignment_id=addressee.id AND sw.created_at_ms>=periods.copy_start)
                 >= (SELECT (ri.payload::jsonb->>'requestedTokens')::bigint
                     FROM hagency_agent_v1.management_agent_intents ri
-                    WHERE ri.request_id=a.request_id) AS spent
-            WHERE applied.revision IS NULL AND EXISTS(
+                    WHERE ri.request_id=addressee.request_id) AS spent
+            WHERE copy_applied.revision IS NULL AND EXISTS(
                 SELECT 1 FROM hagency_agent_v1.management_shared_demand_blocks vb
                 WHERE vb.demand_id=d.id AND vb.reason='budget_blocked')
         ) allowance ON true
@@ -336,7 +376,7 @@ pub(super) async fn query(
                     SELECT 1 FROM hagency_agent_v1.shared_room_memberships m
                     WHERE m.binding_id=i.room_binding_id AND m.binding_generation=i.room_binding_generation)
                     THEN 'room_authority_changed'
-                WHEN i.expires_at_ms<=$6 OR i.received_at_ms<shown.period_start::bigint
+                WHEN i.expires_at_ms<=$6 OR i.received_at_ms<periods.own_start
                     THEN 'event_expired'
                 -- Only a stop changes the revision, and nothing is offered
                 -- for an older one.
@@ -366,35 +406,39 @@ pub(super) async fn query(
             -- A message v2 blocked other than on allowance has ended there,
             -- and keeps the reason v2 gave it, also once the budget poll has
             -- recorded an end of its own for it. One the budget's queue
-            -- blocked on usage keeps that end when a stop or its time ends
-            -- its intake later.
+            -- ended keeps that end whatever its intake records later.
             WHERE w.started_at_ms IS NULL AND (w.state IS NULL OR w.state IN ('queued','acknowledged'))
               AND (i.state='pending'
                    OR (i.state='blocked' AND i.reason='budget_blocked')
                    OR w.state IN ('queued','acknowledged')
-                   OR t.reason='usage_unrepresentable')
+                   OR (t.reason IS NOT NULL AND v2_end.reason IS NULL))
               AND (reason IS NOT NULL OR (i.state='blocked' AND i.reason='budget_blocked' AND applied.revision IS NOT NULL))
         ) queue ON true
         -- Final for this Agent, and no turn began for it: nothing but sending
         -- it again will move it. The value is the reason of the record that
-        -- ended it; a message that still waits, or waits for allowance in its
-        -- period, has none. Every record that can end a message is read here.
+        -- ended it first; a message that still waits, or waits for allowance
+        -- in its period, has none. Every record that can end a message is
+        -- read here, in the order they can follow one another: work given to
+        -- a process was bound when its message still waited, v2 and the
+        -- budget queue end only a message that has not ended, and each other
+        -- end (a stop, its time, a fence, a replaced ledger) changes only a
+        -- message that still waits.
         LEFT JOIN LATERAL (
             SELECT CASE
                 WHEN w.started_at_ms IS NOT NULL OR w.state IN ('queued','acknowledged') THEN NULL
-                -- Given to a process that ended, or refused it, first.
-                WHEN w.id IS NOT NULL THEN 'never_started'
-                -- Blocked on usage by the budget's queue before a stop or its
-                -- time ended its intake.
-                WHEN t.reason='usage_unrepresentable' THEN t.reason
-                WHEN i.state IN ('cancelled','expired','paused') THEN i.reason
+                -- Given to a process that ended, or refused it, first; or its
+                -- 24 hours ran out before its process began it.
+                WHEN w.id IS NOT NULL THEN
+                    CASE WHEN lapsed_work.work_id IS NOT NULL THEN 'event_expired' ELSE 'never_started' END
                 -- A v2 end names its cause: head_changed, retry_exhausted,
                 -- retry_unsupported, or usage_unrepresentable (a block on
                 -- usage, which nothing lifts in its period).
-                WHEN i.state='blocked' AND i.reason<>'budget_blocked'
-                    THEN coalesce((SELECT b.payload::jsonb#>>'{}' FROM hagency_agent_v1.management_shared_demand_blocks b
-                        WHERE b.demand_id=d.id AND jsonb_typeof(b.payload::jsonb)='string'), i.reason)
+                WHEN v2_end.reason IS NOT NULL THEN v2_end.reason
+                -- Ended by the budget's queue, whatever its intake records
+                -- later (a stop, its time, a fence).
                 WHEN t.reason IS NOT NULL THEN t.reason
+                WHEN i.state IN ('cancelled','expired','paused') THEN i.reason
+                WHEN i.state='blocked' AND i.reason<>'budget_blocked' THEN i.reason
                 ELSE lapse.reason END AS reason
         ) ended ON true
         -- What keeps a copy sent now from running. After a block on usage
@@ -406,18 +450,24 @@ pub(super) async fn query(
         -- wait for the same allowance, and end the same way a day later (a
         -- budget applied since lifts it); or, without an applied budget, the
         -- Agent's allowance is still spent (`spent`), also in a period that
-        -- has turned since. Neither is ever NULL.
+        -- has turned since. Neither is ever NULL. All of it is read on the
+        -- reservation a copy would meet (its addressee). A block on usage or
+        -- under a budget is a fact of the reservation that blocked the
+        -- message, and so holds for a copy only where the Agent still has
+        -- that reservation: one it was given again keeps its own account.
         CROSS JOIN LATERAL (
             SELECT ended.reason IS NOT DISTINCT FROM 'usage_unrepresentable'
-                    AND i.received_at_ms>=shown.period_start::bigint AS usage,
-                (applied.revision IS NOT NULL AND EXISTS(
+                    AND addressee.request_id IS NOT DISTINCT FROM a.request_id
+                    AND i.received_at_ms>=periods.copy_start AS usage,
+                (copy_applied.revision IS NOT NULL
+                    AND addressee.request_id IS NOT DISTINCT FROM a.request_id
+                    AND EXISTS(
                     SELECT 1 FROM hagency_agent_v1.management_shared_budget_demand_blocks ab
-                    WHERE ab.demand_id=d.id AND ab.budget_revision=applied.revision
+                    WHERE ab.demand_id=d.id AND ab.budget_revision=copy_applied.revision
                       AND ab.reason='budget_blocked')
-                    AND i.received_at_ms>=shown.period_start::bigint)
+                    AND i.received_at_ms>=periods.copy_start)
                 OR allowance.spent IS TRUE AS allowance
         ) copy_blocked
-{serves}
         WHERE a.executor_owner_user_id=$1 OR i.event_payload::jsonb->>'sender_mxid'=$2
         ORDER BY i.received_at_ms DESC, i.id DESC
     "#.replace("{serves}", &SERVES
