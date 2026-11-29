@@ -18,6 +18,8 @@ use crate::secret_token;
 use crate::store::{Principal, RegisterDevice, Store};
 #[path = "management_allocation_tests.rs"]
 mod allocations;
+#[path = "management_contribution_account_tests.rs"]
+mod contribution_accounts;
 #[path = "management_project_tests.rs"]
 mod projects;
 struct Actor {
@@ -135,6 +137,7 @@ fn offer(f: &Fixture, id: &str) -> ContributionInput {
         runtime: Runtime::Codex,
         capabilities: ["coding".into(), "documentation".into()].into(),
         coordinator_mxid: f.coordinator.p.mxid.clone(),
+        account_key: None,
     }
 }
 fn approve(key: &str, revision: i64) -> DecisionInput {

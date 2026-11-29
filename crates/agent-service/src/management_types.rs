@@ -291,6 +291,13 @@ pub struct ContributionInput {
     pub runtime: Runtime,
     pub capabilities: BTreeSet<String>,
     pub coordinator_mxid: String,
+    /// The provider account the resource runs on, as a digest the Desktop
+    /// makes for this owner. The pools of one account are offered from one
+    /// device. Absent when the Desktop sends none, and for a runtime whose
+    /// account reads differently on each computer (Octos). It is not part of
+    /// the command's replay digest.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_key: Option<String>,
 }
 fn is_false(value: &bool) -> bool {
     !*value
@@ -299,6 +306,14 @@ impl ContributionInput {
     pub(crate) fn validate(&self, server: &str) -> Result<()> {
         key(&self.command_id)?;
         key(&self.resource_id)?;
+        if self.account_key.as_ref().is_some_and(|account| {
+            account.len() != 64
+                || !account
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        }) {
+            return Err(Error::Invalid("invalid_resource_account"));
+        }
         if self.resource_revision.len() != 64
             || !self
                 .resource_revision
