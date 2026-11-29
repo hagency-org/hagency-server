@@ -602,6 +602,44 @@ async fn the_plain_start_refuses_a_work_that_ended_before_it_began() {
     ));
     assert_eq!(work_state(&f, &w.id).await, ("cancelled".into(), false));
 }
+/// Work whose message's 24 hours are over is given up by the plain start
+/// itself, with no work poll before it: the start is refused
+/// (`shared_work_not_started`) and the record of that end is kept, though
+/// the start's own transaction answers with a refusal.
+#[tokio::test]
+#[ignore = "dedicated PostgreSQL"]
+async fn the_plain_start_gives_up_work_past_its_day_and_keeps_the_record() {
+    let (f, _r, _admin, m, a, w, _, _) = Box::pin(bound_and_acknowledged("plain_past_day")).await;
+    // Made a day and a second ago.
+    let mut db = AsyncPgConnection::establish(&f.url).await.unwrap();
+    db.batch_execute(&format!(
+        "ALTER TABLE hagency_agent_v1.management_shared_work DISABLE TRIGGER USER;\
+         UPDATE hagency_agent_v1.management_shared_work SET created_at_ms=(extract(epoch from clock_timestamp())*1000)::bigint-86401000 WHERE id='{}';\
+         ALTER TABLE hagency_agent_v1.management_shared_work ENABLE TRIGGER USER",
+        w.id
+    ))
+    .await
+    .unwrap();
+    // Encrypted work starts through the plain start.
+    let late = f
+        .domain
+        .start_current_work(&f.owner.p, &f.policy, input(&a, &w), &m.gateway)
+        .await;
+    assert!(
+        matches!(late, Err(crate::Error::Conflict("shared_work_not_started"))),
+        "{late:?}"
+    );
+    assert_eq!(work_state(&f, &w.id).await, ("cancelled".into(), false));
+    assert_eq!(
+        sql_query("SELECT count(*)::bigint AS count FROM hagency_agent_v1.management_shared_work_expiries WHERE work_id=$1 AND cause='day'")
+            .bind::<Text, _>(&w.id)
+            .get_result::<Count>(&mut db)
+            .await
+            .unwrap()
+            .count,
+        1
+    );
+}
 #[tokio::test]
 #[ignore = "dedicated PostgreSQL"]
 async fn a_message_begun_before_a_budget_is_left_alone() {
