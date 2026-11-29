@@ -767,6 +767,8 @@ async fn offer_of(f: &Fixture, room: &str, reader: &Principal, event: &str) -> V
         "agentRuns",
         "copyCanRun",
         "allowanceSpent",
+        "agentRetired",
+        "noPeriod",
     ] {
         assert!(row.get(kept).is_none(), "{kept}");
     }
@@ -1056,7 +1058,8 @@ async fn a_spent_allowance_without_a_budget_offers_no_copy() {
         ended(false),
         "the known use covers the reservation"
     );
-    let spent = json!([false, "allowance_spent"]);
+    // This Agent has no periods: only a budget can lift the block.
+    let spent = json!([false, "allowance_spent_no_period"]);
     assert_eq!(
         offer_at(&f, &room, &f.outsider.p, "$spent_blocked", over).await,
         spent
@@ -1124,6 +1127,29 @@ async fn a_spent_allowance_without_a_budget_offers_no_copy() {
     let unnamed = offer_at(&f, &room, &f.outsider.p, "$spent_blocked", over).await;
     hide(&mut db, &hidden, &a.id).await;
     assert_eq!(unnamed, spent, "not agent_unnamed");
+    // An Agent with periods reads that the turn of its period lifts the block
+    // as well. This one is given recurring terms whose current period holds
+    // the message.
+    let (calendar, _) = recurring_fixture_calendar(received as u64);
+    sql_query("INSERT INTO hagency_agent_v1.management_agent_recurring_terms(request_id,calendar,renewal_mode) VALUES($1,$2,'owner')")
+        .bind::<Text, _>(&r.id)
+        .bind::<Text, _>(serde_json::to_string(&calendar).unwrap())
+        .execute(&mut db)
+        .await
+        .unwrap();
+    assert_eq!(
+        offer_at(&f, &room, &f.outsider.p, "$spent_blocked", over).await,
+        json!([false, "allowance_spent"]),
+        "an Agent with periods"
+    );
+    db.batch_execute(&format!(
+        "SET session_replication_role=replica;\
+         DELETE FROM hagency_agent_v1.management_agent_recurring_terms WHERE request_id='{}';\
+         SET session_replication_role=origin",
+        r.id
+    ))
+    .await
+    .unwrap();
     f.policy = f
         .policy
         .clone()
@@ -1139,6 +1165,32 @@ async fn a_spent_allowance_without_a_budget_offers_no_copy() {
         offer_at(&f, &room, &f.outsider.p, "$spent_blocked", over).await,
         json!([true, null])
     );
+    // Its reservation fenced for good, the message that still waited for its
+    // allowance has ended at once, and no copy can reach its Agent: that
+    // comes before what its allowance would say.
+    db.batch_execute(&format!(
+        "UPDATE hagency_agent_v1.management_agent_intents SET state='fenced' WHERE request_id='{}'",
+        r.id
+    ))
+    .await
+    .unwrap();
+    // Read before its time was over, as its time ends a millisecond after it
+    // arrived.
+    assert_eq!(
+        status_at(&f, &room, &f.outsider.p, "$spent_blocked", received).await,
+        json!([
+            "blocked",
+            "assignment_authority_changed",
+            "assignment_authority_changed",
+            false
+        ])
+    );
+    for at in [received, over] {
+        assert_eq!(
+            offer_at(&f, &room, &f.outsider.p, "$spent_blocked", at).await,
+            json!([false, "agent_retired"])
+        );
+    }
 }
 
 /// A row whose reply may not have reached the room says whether its reader
@@ -1307,7 +1359,9 @@ async fn chat_status_lists_whole_encrypted_messages_that_wait_for_a_daemon() {
 /// A replaced ledger fences the Agents of its device for good. A message
 /// that was waiting for one of them ends with that, as one that arrives
 /// afterwards does, and its sender reads the end at once: not a wait until
-/// the message's time is over.
+/// the message's time is over. No reservation of the Agent is left that a
+/// copy could reach, and its sender reads that too (`agent_retired`), not a
+/// promise that it can be sent again once the Agent serves.
 #[tokio::test]
 #[ignore = "requires dedicated PostgreSQL database via HAGENCY_AGENT_TEST_DATABASE_URL"]
 async fn a_replaced_ledger_ends_the_messages_its_agents_had_waiting() {
@@ -1345,7 +1399,7 @@ async fn a_replaced_ledger_ends_the_messages_its_agents_had_waiting() {
                 "assignment_authority_changed",
                 "assignment_authority_changed",
                 false,
-                "agent_unavailable"
+                "agent_retired"
             ]),
             "{event}"
         );
@@ -1424,4 +1478,351 @@ async fn a_waiting_encrypted_thread_reply_is_listed_in_its_thread() {
             [json!(["$sealed_aside", "$another_root"])]
         );
     }
+}
+
+/// How a reservation is fenced for good in the test below.
+#[derive(Clone, Copy, Debug)]
+enum Fence {
+    /// Its manager cancels its request.
+    Cancelled,
+    /// A rule of the database fences its intent, as the end of its pool's
+    /// grants or of its time does.
+    Rule,
+}
+
+const UP: &str =
+    include_str!("../migrations/domain/2026-11-29-000162_end_waits_of_fenced_reservations/up.sql");
+const DOWN: &str = include_str!(
+    "../migrations/domain/2026-11-29-000162_end_waits_of_fenced_reservations/down.sql"
+);
+/// The state and reason a message's intake record holds.
+async fn recorded(db: &mut AsyncPgConnection, assignment: &str, event: &str) -> String {
+    #[derive(QueryableByName)]
+    struct Row {
+        #[diesel(sql_type = Text)]
+        state: String,
+    }
+    sql_query("SELECT state||'/'||coalesce(reason,'') AS state FROM hagency_agent_v1.management_shared_intake WHERE assignment_id=$1 AND event_id=$2")
+        .bind::<Text, _>(assignment)
+        .bind::<Text, _>(event)
+        .get_result::<Row>(db)
+        .await
+        .unwrap()
+        .state
+}
+
+/// A reservation fenced for good ends at once every message still waiting
+/// for it, whatever fenced it, and records that end as it does for a message
+/// that arrives afterwards. The sender reads that no reservation of the
+/// Agent is left that a copy could reach (`agent_retired`), never that the
+/// message can be sent again once the Agent serves. Nobody else is told.
+#[tokio::test]
+#[ignore = "requires dedicated PostgreSQL database via HAGENCY_AGENT_TEST_DATABASE_URL"]
+async fn a_fenced_reservation_ends_its_waiting_messages_and_retires_its_agent() {
+    for fence in [Fence::Cancelled, Fence::Rule] {
+        let (f, r, _admin, a, m) = Box::pin(setup()).await;
+        let room = work::message(&f, &r, "scope").await.room_id;
+        let (waiting, after) = (
+            format!("fenced_waiting_{fence:?}"),
+            format!("fenced_after_{fence:?}"),
+        );
+        retain(&f, &r, &m, &waiting).await;
+        let waiting = format!("${waiting}");
+        assert_eq!(
+            status_of(&f, &room, &f.outsider.p, &waiting).await,
+            json!(["pending", null, null, false])
+        );
+        match fence {
+            Fence::Cancelled => {
+                let current = f
+                    .domain
+                    .management_agent_request(&f.outsider.p, &f.policy, &r.id)
+                    .await
+                    .unwrap();
+                f.domain
+                    .cancel_managed_agent_request(
+                        &f.outsider.p,
+                        &f.policy,
+                        &r.id,
+                        RevokeInput {
+                            command_id: "fenced_cancel".into(),
+                            expected_revision: current.revision,
+                        },
+                    )
+                    .await
+                    .unwrap();
+            }
+            Fence::Rule => {
+                // Without the migration the fence leaves the message waiting;
+                // the migration ends it, and runs twice.
+                let mut db = AsyncPgConnection::establish(&f.url).await.unwrap();
+                db.batch_execute(DOWN).await.unwrap();
+                sql_query("UPDATE hagency_agent_v1.management_agent_intents SET state='fenced' WHERE request_id=$1")
+                    .bind::<Text, _>(&r.id)
+                    .execute(&mut db)
+                    .await
+                    .unwrap();
+                assert_eq!(recorded(&mut db, &a.id, &waiting).await, "pending/");
+                db.batch_execute(UP).await.unwrap();
+                db.batch_execute(UP).await.unwrap();
+            }
+        }
+        // Recorded by the fence, not only read.
+        let mut db = AsyncPgConnection::establish(&f.url).await.unwrap();
+        assert_eq!(
+            recorded(&mut db, &a.id, &waiting).await,
+            "blocked/assignment_authority_changed",
+            "{fence:?}"
+        );
+        retain(&f, &r, &m, &after).await;
+        for event in [waiting.clone(), format!("${after}")] {
+            assert_eq!(
+                status_of(&f, &room, &f.outsider.p, &event).await,
+                json!([
+                    "blocked",
+                    "assignment_authority_changed",
+                    "assignment_authority_changed",
+                    false
+                ]),
+                "{fence:?} {event}"
+            );
+            assert_eq!(
+                offer_of(&f, &room, &f.outsider.p, &event).await,
+                json!([false, "agent_retired"]),
+                "{fence:?} {event}"
+            );
+            assert_eq!(
+                offer_of(&f, &room, &f.owner.p, &event).await,
+                json!([false, null]),
+                "not its sender"
+            );
+        }
+    }
+}
+
+/// An encrypted message that waited for a daemon able to read it, and was
+/// never admitted, has ended once its 24 hours are over (admission is refused
+/// from then on). It no longer disappears: it is listed as expired while its
+/// record is kept, and offered to its sender again by the rule of every other
+/// message, here also only once its Agent's computer can read an encrypted
+/// message. One whose reservation is fenced for good ends at once. A record
+/// past its keeping is removed.
+#[tokio::test]
+#[ignore = "requires dedicated PostgreSQL database via HAGENCY_AGENT_TEST_DATABASE_URL"]
+async fn an_encrypted_message_that_waited_out_its_day_reads_as_expired() {
+    use crate::identity::CLAIM_WINDOW_MS;
+    let (f, r, _admin, a, m) = Box::pin(setup()).await;
+    let mut db = AsyncPgConnection::establish(&f.url).await.unwrap();
+    let daemon = async |db: &mut AsyncPgConnection, until: i64| {
+        sql_query("UPDATE hagency_agent_v1.management_shared_executor_protocols SET observed_at_ms=least(observed_at_ms,$2),expires_at_ms=$2 WHERE device_id=$1")
+            .bind::<Text, _>(f.owner.p.device_id.as_ref().unwrap())
+            .bind::<BigInt, _>(until)
+            .execute(db)
+            .await
+            .unwrap();
+    };
+    // The owner's computer is away.
+    daemon(&mut db, 1).await;
+    let sealed = async |id: &str| {
+        let mut event = work::message(&f, &r, id).await;
+        event.body = String::new();
+        event.mentioned_mxids = Default::default();
+        event.encrypted = true;
+        f.domain
+            .route_shared_event(&f.policy, &event, now_ms(), &m.gateway)
+            .await
+            .unwrap();
+        event.room_id
+    };
+    let room = sealed("sealed_day").await;
+    assert_eq!(
+        status_of(&f, &room, &f.outsider.p, "$sealed_day").await,
+        json!(["blocked", "owner_daemon_unavailable", null, false])
+    );
+    // It arrived a day and a claim window ago, less a millisecond.
+    let aged = async |db: &mut AsyncPgConnection, event: &str, ago: i64| {
+        sql_query("UPDATE hagency_agent_v1.management_shared_e2ee_candidates SET received_at_ms=$2 WHERE event_id=$1")
+            .bind::<Text, _>(event)
+            .bind::<BigInt, _>(db_now(&f).await - ago)
+            .execute(db)
+            .await
+            .unwrap();
+    };
+    aged(&mut db, "$sealed_day", 86_400_000 + CLAIM_WINDOW_MS - 1_000).await;
+    assert_eq!(
+        status_of(&f, &room, &f.outsider.p, "$sealed_day").await,
+        json!(["blocked", "owner_daemon_unavailable", null, false]),
+        "it still waits a claim window past its day"
+    );
+    aged(&mut db, "$sealed_day", 86_400_000 + CLAIM_WINDOW_MS + 1_000).await;
+    let ended = |again: bool| json!(["expired", "event_expired", "event_expired", again]);
+    assert_eq!(
+        status_of(&f, &room, &f.outsider.p, "$sealed_day").await,
+        ended(false)
+    );
+    // Its Agent runs, but a copy would wait for the same computer.
+    assert_eq!(
+        offer_of(&f, &room, &f.outsider.p, "$sealed_day").await,
+        json!([false, "agent_unavailable"])
+    );
+    daemon(&mut db, db_now(&f).await + 3_600_000).await;
+    assert_eq!(
+        status_of(&f, &room, &f.outsider.p, "$sealed_day").await,
+        ended(true)
+    );
+    assert_eq!(
+        offer_of(&f, &room, &f.outsider.p, "$sealed_day").await,
+        json!([true, null])
+    );
+    assert_eq!(
+        offer_of(&f, &room, &f.owner.p, "$sealed_day").await,
+        json!([false, null]),
+        "never to the owner"
+    );
+    // It is never admitted now.
+    assert_eq!(
+        f.domain
+            .shared_crypto_confirm(
+                &f.owner.p,
+                serde_json::from_value(json!({"assignmentId": a.id, "eventId": "$sealed_day", "addressed": true, "mentioned": true})).unwrap(),
+                &m.gateway
+            )
+            .await
+            .unwrap_err()
+            .to_string(),
+        "encrypted_candidate_expired"
+    );
+    assert_eq!(
+        status_of(&f, &room, &f.outsider.p, "$sealed_day").await,
+        ended(true)
+    );
+    // Its record is kept when the next one arrives, a day after it,
+    aged(&mut db, "$sealed_day", 7 * 86_400_000 - 60_000).await;
+    sealed("sealed_kept").await;
+    assert_eq!(
+        status_of(&f, &room, &f.outsider.p, "$sealed_day").await,
+        ended(true)
+    );
+    // and removed when one arrives after its keeping.
+    aged(&mut db, "$sealed_day", 7 * 86_400_000).await;
+    daemon(&mut db, 1).await;
+    sealed("sealed_next").await;
+    let query = serde_json::from_value(json!({"roomId": room})).unwrap();
+    let read = f
+        .domain
+        .shared_approvals(&f.outsider.p, query)
+        .await
+        .unwrap();
+    assert!(
+        read["executions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|row| row["eventId"] != "$sealed_day"),
+        "{read}"
+    );
+    // A reservation fenced for good ends the one that waits at once.
+    sql_query(
+        "UPDATE hagency_agent_v1.management_agent_intents SET state='fenced' WHERE request_id=$1",
+    )
+    .bind::<Text, _>(&r.id)
+    .execute(&mut db)
+    .await
+    .unwrap();
+    assert_eq!(
+        status_of(&f, &room, &f.outsider.p, "$sealed_next").await,
+        json!([
+            "blocked",
+            "assignment_authority_changed",
+            "assignment_authority_changed",
+            false
+        ])
+    );
+    assert_eq!(
+        offer_of(&f, &room, &f.outsider.p, "$sealed_next").await,
+        json!([false, "agent_retired"])
+    );
+}
+
+/// The offer is read on the reservation a copy would meet: the Agent's
+/// reservation that stands, not the one its message was given. A copy goes
+/// to the Agent by its Matrix ID, which stays with the Agent when it is
+/// reserved again (a pool Agent's successor keeps it). Here the Agent's
+/// reservation is fenced for good and another stands for the same Agent,
+/// modelled by giving a second reservation in the room the Agent's identity.
+/// Its sender may send the message again while that one serves, and reads
+/// why not while it does not run.
+#[tokio::test]
+#[ignore = "requires dedicated PostgreSQL database via HAGENCY_AGENT_TEST_DATABASE_URL"]
+async fn a_copy_is_offered_on_the_reservation_of_its_agent_that_stands() {
+    let (f, r, admin, a, m) = Box::pin(setup()).await;
+    let room = work::message(&f, &r, "scope").await.room_id;
+    retain(&f, &r, &m, "successor_waiting").await;
+    let (_, next) = Box::pin(work::another_assignment(&f, &r, &admin, &m, 2)).await;
+    let armed = f
+        .domain
+        .change_shared_run_control(
+            &f.outsider.p,
+            &f.policy,
+            &next.id,
+            intake_tests::change("arm_next", 1, "running"),
+            &m.gateway,
+        )
+        .await
+        .unwrap();
+    let mut db = AsyncPgConnection::establish(&f.url).await.unwrap();
+    sql_query(
+        "UPDATE hagency_agent_v1.management_agent_intents SET state='fenced' WHERE request_id=$1",
+    )
+    .bind::<Text, _>(&r.id)
+    .execute(&mut db)
+    .await
+    .unwrap();
+    let event = "$successor_waiting";
+    assert_eq!(
+        offer_of(&f, &room, &f.outsider.p, event).await,
+        json!([false, "agent_retired"]),
+        "no reservation of the Agent stands"
+    );
+    db.batch_execute(&format!(
+        "SET session_replication_role=replica;\
+         UPDATE hagency_agent_v1.management_shared_assignments SET agent_id='{agent}' WHERE id='{next}';\
+         SET session_replication_role=origin",
+        agent = a.agent_id,
+        next = next.id
+    ))
+    .await
+    .unwrap();
+    assert_eq!(
+        status_of(&f, &room, &f.outsider.p, event).await,
+        json!([
+            "blocked",
+            "assignment_authority_changed",
+            "assignment_authority_changed",
+            true
+        ])
+    );
+    assert_eq!(
+        offer_of(&f, &room, &f.outsider.p, event).await,
+        json!([true, null])
+    );
+    assert_eq!(
+        offer_of(&f, &room, &f.owner.p, event).await,
+        json!([false, null]),
+        "never to anyone else"
+    );
+    f.domain
+        .change_shared_run_control(
+            &f.outsider.p,
+            &f.policy,
+            &next.id,
+            intake_tests::change("pause_next", armed.control.revision, "paused"),
+            &m.gateway,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        offer_of(&f, &room, &f.outsider.p, event).await,
+        json!([false, "agent_stopped"])
+    );
 }

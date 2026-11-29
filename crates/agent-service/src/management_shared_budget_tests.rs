@@ -1547,8 +1547,13 @@ async fn an_allowance_block_is_offered_again_only_under_a_new_budget() {
     };
     assert_eq!(
         read().await,
-        json!(["expired", "event_expired", false, "allowance_spent"]),
-        "not under the budget that blocked it"
+        json!([
+            "expired",
+            "event_expired",
+            false,
+            "allowance_spent_no_period"
+        ]),
+        "not under the budget that blocked it; this Agent has no periods"
     );
     apply_delta(&f, &r, &admin, 25, 250).await;
     assert_eq!(

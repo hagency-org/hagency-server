@@ -13,6 +13,11 @@ struct Shown {
     #[diesel(sql_type = Text)]
     assignment_id: String,
 }
+#[derive(QueryableByName)]
+struct Assignment {
+    #[diesel(sql_type = Text)]
+    id: String,
+}
 
 use crate::identity::CLAIM_WINDOW_MS;
 use crate::management_pool_types::budget_state;
@@ -40,6 +45,60 @@ async fn reservation_stands(
         stands => stands,
     }
 }
+
+/// The reservation a copy of a message to the Agent of assignment `id` would
+/// meet: the Agent's live assignment, if it has one. A copy goes to the Agent
+/// by its Matrix ID, which belongs to the Agent and stays with it when it is
+/// reserved again (a pool Agent's successor keeps it), so that is the
+/// assignment the copy reaches, whichever one the message itself was given.
+/// At most one assignment of an Agent is live.
+async fn addressee(db: &mut AsyncPgConnection, id: &str) -> Result<Option<String>> {
+    Ok(sql_query(
+        "SELECT x.id FROM hagency_agent_v1.management_shared_assignments a \
+         JOIN hagency_agent_v1.management_shared_assignments x ON x.agent_id=a.agent_id \
+         WHERE a.id=$1 AND x.state='pending_native'",
+    )
+    .bind::<Text, _>(id)
+    .get_result::<Assignment>(db)
+    .await
+    .optional()?
+    .map(|x| x.id))
+}
+
+/// Whether the Agent of a row (assignment `a`) can serve a new message in the
+/// room `{room}` now. A copy goes to the Agent by its Matrix ID, so this is
+/// read on the reservation the copy would meet (`addressee`, the Agent's live
+/// assignment), not on the one the message was given: it stands (neither it
+/// nor its intent is fenced, and its time is not over: `{standing}`, read by
+/// the check a new message meets when it arrives and the polls make before
+/// they offer one), its executor's ledger was not replaced, it runs, and it
+/// is a verified member of the room. An Agent with an applied budget serves
+/// too, through its own queue. The one definition of an available Agent.
+/// The Agent is retired when it has no reservation that is not fenced for
+/// good: nothing a copy is sent to then can run it, unless the Agent is
+/// reserved again (a pool Agent's successor keeps its Matrix ID).
+const SERVES: &str = r#"
+        LEFT JOIN LATERAL (
+            SELECT x.id, x.request_id, xc.mode
+            FROM hagency_agent_v1.management_shared_assignments x
+            LEFT JOIN hagency_agent_v1.management_shared_controls xc ON xc.assignment_id=x.id
+            WHERE x.agent_id=a.agent_id AND x.state='pending_native'
+        ) addressee ON true
+        CROSS JOIN LATERAL (
+            SELECT coalesce(addressee.mode='running'
+                    AND addressee.id=ANY({standing}::text[])
+                    AND NOT hagency_agent_v1.executor_ledger_replaced_request(addressee.request_id)
+                    AND EXISTS(SELECT 1 FROM hagency_agent_v1.management_agent_intents ai
+                        WHERE ai.request_id=addressee.request_id AND ai.state<>'fenced')
+                    AND EXISTS(SELECT 1 FROM hagency_agent_v1.shared_room_memberships m
+                        WHERE m.assignment_id=addressee.id AND m.room_id={room}
+                          AND m.state='matrix_verified'), false) AS available,
+                addressee.mode IS NOT DISTINCT FROM 'running' AS runs,
+                addressee.id IS NULL
+                    OR hagency_agent_v1.executor_ledger_replaced_request(addressee.request_id)
+                    OR NOT EXISTS(SELECT 1 FROM hagency_agent_v1.management_agent_intents ai
+                        WHERE ai.request_id=addressee.request_id AND ai.state<>'fenced') AS retired
+        ) serves"#;
 
 pub(super) async fn query(
     db: &mut AsyncPgConnection,
@@ -94,7 +153,6 @@ pub(super) async fn query(
     // end is recorded.
     let ended_before = now - CLAIM_WINDOW_MS;
     let mut periods = std::collections::HashMap::new();
-    let mut standing = Vec::new();
     let mut shown_rows = serde_json::Map::new();
     for s in shown {
         let start = match periods.get(&s.assignment_id) {
@@ -103,14 +161,39 @@ pub(super) async fn query(
                 let start =
                     super::super::super::intake::period_start(db, &s.assignment_id, ended_before)
                         .await?;
-                if reservation_stands(db, &s.assignment_id, server, now).await? {
-                    standing.push(s.assignment_id.clone());
-                }
                 periods.insert(s.assignment_id, start);
                 start
             }
         };
         shown_rows.insert(s.id, json!(start));
+    }
+    // Whether the reservation a copy would meet stands, for the Agents of the
+    // messages above and of the encrypted ones that wait or waited for a
+    // daemon (below).
+    let encrypted = sql_query(
+        "SELECT DISTINCT c.assignment_id AS id FROM hagency_agent_v1.management_shared_e2ee_candidates c \
+         JOIN hagency_agent_v1.management_shared_assignments a ON a.id=c.assignment_id \
+         WHERE c.payload::jsonb->>'room_id'=$1 \
+           AND (a.executor_owner_user_id=$2 OR c.payload::jsonb->>'sender_mxid'=$3)",
+    )
+    .bind::<Text, _>(room)
+    .bind::<Text, _>(&p.user_id)
+    .bind::<Text, _>(&p.mxid)
+    .load::<Assignment>(db)
+    .await?;
+    let mut standing = Vec::new();
+    let mut read = std::collections::HashSet::new();
+    for id in periods
+        .keys()
+        .cloned()
+        .chain(encrypted.into_iter().map(|c| c.id))
+    {
+        if let Some(x) = addressee(db, &id).await?
+            && read.insert(x.clone())
+            && reservation_stands(db, &x, server, now).await?
+        {
+            standing.push(x);
+        }
     }
     // RoutedEvent uses snake_case. Do not return message bodies, provider output
     // or other participants' intake. Resource owners need not join the room.
@@ -123,12 +206,15 @@ pub(super) async fn query(
             'eventId', i.event_id,
             'fromViewer', i.event_payload::jsonb->>'sender_mxid'=$2,
             'agentAvailable', serves.available,
-            'agentRuns', control.mode IS NOT DISTINCT FROM 'running',
+            'agentRuns', serves.runs,
+            'agentRetired', serves.retired,
             'endReason', ended.reason,
             -- A copy sent now could run (`copy_blocked`, below).
             'copyCanRun', NOT copy_blocked.usage AND NOT copy_blocked.allowance,
             -- It could not because of its allowance alone.
             'allowanceSpent', copy_blocked.allowance AND NOT copy_blocked.usage,
+            -- The Agent has no periods, so no turn of one lifts that.
+            'noPeriod', shown.period_start::bigint=0,
             'threadRoot', coalesce(i.event_payload::jsonb->>'thread_root', i.event_id),
             'receivedAtMs', i.received_at_ms,
             -- A block on usage has ended the message, in either lane. It
@@ -241,7 +327,9 @@ pub(super) async fn query(
         -- here, nothing is written.
         LEFT JOIN LATERAL (
             SELECT CASE e.reason WHEN 'event_expired' THEN 'expired'
-                                 WHEN 'head_changed' THEN 'blocked' ELSE 'cancelled' END AS state,
+                                 WHEN 'head_changed' THEN 'blocked'
+                                 WHEN 'assignment_authority_changed' THEN 'blocked'
+                                 ELSE 'cancelled' END AS state,
                    e.reason
             FROM (SELECT CASE
                 WHEN i.room_binding_id IS NOT NULL AND NOT EXISTS(
@@ -254,6 +342,11 @@ pub(super) async fn query(
                 -- for an older one.
                 WHEN control.mode IS DISTINCT FROM 'running' OR control.revision<>i.control_revision
                     THEN 'explicit_stop'
+                -- Its reservation is fenced for good. The fence records
+                -- this end of a message that waits (migration 000162); one
+                -- that waits for allowance is recorded as blocked already,
+                -- and its end is read here.
+                WHEN a.state='fenced' THEN 'assignment_authority_changed'
                 -- Started under a protocol an applied budget retired: it can
                 -- neither be bound there nor started in the budget's (the
                 -- budget poll ends it so).
@@ -324,92 +417,22 @@ pub(super) async fn query(
                     AND i.received_at_ms>=shown.period_start::bigint)
                 OR allowance.spent IS TRUE AS allowance
         ) copy_blocked
-        -- The Agent can serve a new message in this room now: its reservation
-        -- stands (neither it nor its intent is fenced, and its time is not
-        -- over: $5, read by the check a new message meets when it arrives
-        -- and the polls make before they offer one), its executor's ledger
-        -- was not replaced, it runs, and it is a verified member of the room.
-        -- An Agent with an applied budget serves too, through its own queue.
-        -- The one definition of an available Agent.
-        LEFT JOIN LATERAL (
-            SELECT a.state='pending_native' AND control.mode='running'
-                AND a.id=ANY($5::text[])
-                AND NOT hagency_agent_v1.executor_ledger_replaced_request(a.request_id)
-                AND EXISTS(SELECT 1 FROM hagency_agent_v1.management_agent_intents ai
-                    WHERE ai.request_id=a.request_id AND ai.state<>'fenced')
-                AND EXISTS(SELECT 1 FROM hagency_agent_v1.shared_room_memberships m
-                    WHERE m.assignment_id=a.id AND m.room_id=i.event_payload::jsonb->>'room_id'
-                      AND m.state='matrix_verified') AS available
-        ) serves ON true
+{serves}
         WHERE a.executor_owner_user_id=$1 OR i.event_payload::jsonb->>'sender_mxid'=$2
         ORDER BY i.received_at_ms DESC, i.id DESC
-    "#)
+    "#.replace("{serves}", &SERVES
+        .replace("{room}", "i.event_payload::jsonb->>'room_id'")
+        .replace("{standing}", "$5")))
     .bind::<Text, _>(&p.user_id)
     .bind::<Text, _>(&p.mxid)
     .bind::<Text, _>(Value::Object(shown_rows).to_string())
     .bind::<BigInt, _>(now)
-    .bind::<Array<Text>, _>(standing)
+    .bind::<Array<Text>, _>(standing.clone())
     .bind::<BigInt, _>(ended_before)
     .load::<ChatStatus>(db).await?;
     let mut values = rows
         .into_iter()
-        .map(|r| {
-            let mut value: Value = decode(&r.payload)?;
-            let block = value
-                .as_object_mut()
-                .and_then(|v| v.remove("budgetBlock"))
-                .unwrap_or(Value::Null);
-            // Publish only the reason, never the private liability digest or
-            // another message's details. A zero balance is not proof of spending.
-            if let Some(state) = budget_state(&block) {
-                value["budgetState"] = json!(state);
-            }
-            let mut take = |key: &str| value.as_object_mut().and_then(|v| v.remove(key));
-            let (sender, available, agent_runs, copy_runs, allowance_spent) = (
-                take("fromViewer") == Some(json!(true)),
-                take("agentAvailable") == Some(json!(true)),
-                take("agentRuns") == Some(json!(true)),
-                take("copyCanRun") == Some(json!(true)),
-                take("allowanceSpent") == Some(json!(true)),
-            );
-            let end = take("endReason").filter(Value::is_string);
-            let review = take("viewerCanReview");
-            // All that an offer needs but its Agent: the reader sent the
-            // message, it ended without a turn, and a copy sent now could run.
-            let offerable = sender && copy_runs && end.is_some();
-            // The client names the Agent it sends the copy to, from its
-            // Matrix ID: a row without one offers nothing.
-            let named = value["agentMxid"].is_string();
-            value["canSendAgain"] = json!(offerable && named && available);
-            // Why such a message is not offered, said only to its sender and
-            // only when nothing but its Agent stands in the way. Which check
-            // of an unavailable Agent failed stays with its owner.
-            if offerable && !(named && available) {
-                value["notOfferedBecause"] = json!(match (named, agent_runs) {
-                    (false, _) => "agent_unnamed",
-                    (true, false) => "agent_stopped",
-                    (true, true) => "agent_unavailable",
-                });
-            }
-            // And to its sender only, when a copy could not run because of
-            // its allowance alone, whatever its Agent: a copy would wait for
-            // the same allowance. It can be sent again once the Agent's
-            // period turns or a budget is applied.
-            if sender && end.is_some() && allowance_spent {
-                value["notOfferedBecause"] = json!("allowance_spent");
-            }
-            if let Some(end) = end {
-                value["endReason"] = end;
-            }
-            // Said where the client offers to review what the work did: its
-            // outcome is unknown.
-            if matches!(value["state"].as_str(), Some("unknown" | "reply_unknown"))
-                && let Some(review) = review
-            {
-                value["viewerCanReview"] = review;
-            }
-            Ok(value)
-        })
+        .map(|r| decode(&r.payload).map(present))
         .collect::<Result<Vec<_>>>()?;
     // An obsolete worker cannot decrypt a candidate to confirm addressing.
     // Expose only this sender's reference (or the resource owner's), never
@@ -418,6 +441,16 @@ pub(super) async fn query(
     // every Agent's row. Matrix keeps a message's thread outside its
     // ciphertext, so a candidate has its thread root, read as an admitted
     // message's is: its row names it, and a read of that thread lists it.
+    //
+    // A candidate that was never admitted has ended once its 24 hours are
+    // over, as admission is refused from then on, or once its reservation is
+    // fenced for good. It is listed so (`expired` with `event_expired`, or
+    // `blocked` with `assignment_authority_changed`) while its record is
+    // kept, and offered again by the rule of every other message, its Agent
+    // read as above and also only where that Agent's computer can now read an
+    // encrypted message. The end of its 24 hours is read one claim window
+    // late, as the end of a message's time is above: a confirmation that
+    // admits it commits within that window of reading its clock.
     let candidates=sql_query(r#"
         WITH listed AS (SELECT c.event_id, c.received_at_ms, jsonb_build_object(
             'agentId',a.agent_id,'agentMxid',m.puppet_mxid,
@@ -438,9 +471,38 @@ pub(super) async fn query(
             a.executor_owner_user_id,a.executor_device_id,a.executor_generation,$4) AS reason) protocol
         WHERE c.payload::jsonb->>'room_id'=$3 AND c.state<>'ignored'
             AND ($5::text IS NULL OR coalesce(c.payload::jsonb->>'thread_root',c.event_id)=$5)
-            AND c.received_at_ms>$4-86400000 AND control.mode='running' AND a.state='pending_native'
+            AND c.received_at_ms>$7-86400000 AND control.mode='running' AND a.state='pending_native'
             AND (a.executor_owner_user_id=$1 OR c.payload::jsonb->>'sender_mxid'=$2)
             AND protocol.reason IS NOT NULL
+            AND NOT EXISTS(SELECT 1 FROM hagency_agent_v1.management_shared_intake i
+                WHERE i.assignment_id=a.id AND i.event_id=c.event_id)
+        UNION ALL
+        SELECT c.event_id, c.received_at_ms, jsonb_build_object(
+            'agentId',a.agent_id,'agentMxid',mx.puppet_mxid,
+            'roomId',c.payload::jsonb->>'room_id',
+            'eventId',c.event_id,
+            'threadRoot',coalesce(c.payload::jsonb->>'thread_root',c.event_id),
+            'receivedAtMs',c.received_at_ms,
+            'state',CASE WHEN o.lapsed THEN 'expired' ELSE 'blocked' END,
+            'reason',ended.reason,'endReason',ended.reason,
+            'fromViewer',c.payload::jsonb->>'sender_mxid'=$2,
+            'agentAvailable',serves.available AND readable.reason IS NULL,
+            'agentRuns',serves.runs,'agentRetired',serves.retired,'copyCanRun',true
+        )::text AS payload
+        FROM hagency_agent_v1.management_shared_e2ee_candidates c
+        JOIN hagency_agent_v1.management_shared_assignments a ON a.id=c.assignment_id
+        LEFT JOIN hagency_agent_v1.management_agent_matrix mx ON mx.assignment_id=a.id
+        CROSS JOIN LATERAL (SELECT c.received_at_ms<=$7-86400000 AS lapsed) o
+        CROSS JOIN LATERAL (SELECT CASE WHEN o.lapsed THEN 'event_expired'
+            ELSE 'assignment_authority_changed' END AS reason) ended
+        {serves}
+        LEFT JOIN LATERAL (SELECT hagency_agent_v1.shared_executor_protocol_reason(
+            x.executor_owner_user_id,x.executor_device_id,x.executor_generation,$4) AS reason
+            FROM hagency_agent_v1.management_shared_assignments x WHERE x.id=addressee.id) readable ON true
+        WHERE c.payload::jsonb->>'room_id'=$3 AND c.state<>'ignored'
+            AND ($5::text IS NULL OR coalesce(c.payload::jsonb->>'thread_root',c.event_id)=$5)
+            AND (o.lapsed OR a.state='fenced')
+            AND (a.executor_owner_user_id=$1 OR c.payload::jsonb->>'sender_mxid'=$2)
             AND NOT EXISTS(SELECT 1 FROM hagency_agent_v1.management_shared_intake i
                 WHERE i.assignment_id=a.id AND i.event_id=c.event_id)
         ), newest AS (
@@ -448,10 +510,15 @@ pub(super) async fn query(
             ORDER BY max(received_at_ms) DESC, event_id DESC LIMIT 16
         )
         SELECT listed.payload FROM listed JOIN newest USING (event_id)
-    "#).bind::<Text,_>(&p.user_id).bind::<Text,_>(&p.mxid).bind::<Text,_>(room)
-        .bind::<BigInt,_>(now).bind::<Nullable<Text>,_>(thread).load::<ChatStatus>(db).await?;
+    "#.replace("{serves}", &SERVES
+        .replace("{room}", "$3")
+        .replace("{standing}", "$6")))
+        .bind::<Text,_>(&p.user_id).bind::<Text,_>(&p.mxid).bind::<Text,_>(room)
+        .bind::<BigInt,_>(now).bind::<Nullable<Text>,_>(thread)
+        .bind::<Array<Text>,_>(standing).bind::<BigInt,_>(ended_before)
+        .load::<ChatStatus>(db).await?;
     for row in candidates {
-        values.push(decode(&row.payload)?);
+        values.push(present(decode(&row.payload)?));
     }
     values.sort_by(|a, b| {
         b["receivedAtMs"]
@@ -475,6 +542,87 @@ pub(super) async fn query(
         true
     });
     Ok(values)
+}
+
+/// The row as its reader is shown it: whether they may send its message
+/// again, and why not, worked out from the facts the query read, which stay
+/// on the server.
+fn present(mut value: Value) -> Value {
+    let block = value
+        .as_object_mut()
+        .and_then(|v| v.remove("budgetBlock"))
+        .unwrap_or(Value::Null);
+    // Publish only the reason, never the private liability digest or
+    // another message's details. A zero balance is not proof of spending.
+    if let Some(state) = budget_state(&block) {
+        value["budgetState"] = json!(state);
+    }
+    let mut take =
+        |key: &str| value.as_object_mut().and_then(|v| v.remove(key)) == Some(json!(true));
+    let (sender, available, agent_runs, retired) = (
+        take("fromViewer"),
+        take("agentAvailable"),
+        take("agentRuns"),
+        take("agentRetired"),
+    );
+    let (copy_runs, allowance_spent, no_period) =
+        (take("copyCanRun"), take("allowanceSpent"), take("noPeriod"));
+    let end = value
+        .as_object_mut()
+        .and_then(|v| v.remove("endReason"))
+        .filter(Value::is_string);
+    let review = value
+        .as_object_mut()
+        .and_then(|v| v.remove("viewerCanReview"));
+    // All that an offer needs but its Agent: the reader sent the
+    // message, it ended without a turn, and a copy sent now could run.
+    let offerable = sender && copy_runs && end.is_some();
+    // The client names the Agent it sends the copy to, from its
+    // Matrix ID: a row without one offers nothing.
+    let named = value["agentMxid"].is_string();
+    value["canSendAgain"] = json!(offerable && named && available);
+    // Why a message that ended is not offered, said only to its sender.
+    // Which check of an unavailable Agent failed stays with its owner.
+    if sender && end.is_some() {
+        let why = if retired {
+            // No reservation of the Agent is left that is not fenced for
+            // good: nothing a copy is sent to can run it.
+            Some("agent_retired")
+        } else if allowance_spent {
+            // A copy could not run because of its allowance alone,
+            // whatever its Agent: it would wait for the same allowance. It
+            // can be sent again once the Agent's period turns or a budget
+            // is applied; for an Agent without periods, only the latter.
+            Some(if no_period {
+                "allowance_spent_no_period"
+            } else {
+                "allowance_spent"
+            })
+        } else if offerable && !(named && available) {
+            // Nothing but its Agent stands in the way.
+            Some(match (named, agent_runs) {
+                (false, _) => "agent_unnamed",
+                (true, false) => "agent_stopped",
+                (true, true) => "agent_unavailable",
+            })
+        } else {
+            None
+        };
+        if let Some(why) = why {
+            value["notOfferedBecause"] = json!(why);
+        }
+    }
+    if let Some(end) = end {
+        value["endReason"] = end;
+    }
+    // Said where the client offers to review what the work did: its
+    // outcome is unknown.
+    if matches!(value["state"].as_str(), Some("unknown" | "reply_unknown"))
+        && let Some(review) = review
+    {
+        value["viewerCanReview"] = review;
+    }
+    value
 }
 
 #[cfg(test)]
