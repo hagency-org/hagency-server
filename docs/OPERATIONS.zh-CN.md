@@ -98,10 +98,12 @@ AS transaction 先持久化再 ACK，客户端离线不阻止 ACK。可信 worke
 事件与新鲜 Matrix facts 路由，只有明文 mention 或已经登记的 thread 跟进触发。
 Room/Space/owner/requester 的成员事实与 active Agent/binding/generation 在投递和
 回复时重验；重放内容不同会冲突，队列有界。加密 Room 由执行端持有 Agent 的
-Matrix 设备并在本地解密；服务器路由元数据，并检查成员与分配授权。资源池 Agent
-始终使用执行端设备，因此资源提供者可以访问明文和 Agent 设备 token。撤销不能收回
-已经收到的密钥或明文。此功能需要兼容的执行端和对应的管理功能开关；这些开关默认
-关闭。服务器测试不等于真实模型往返验收。
+Matrix 设备并在本地解密；服务器路由元数据，并检查成员与分配授权。等待能解密它的
+执行端的资源池消息，要么在 24 小时内被接收，要么永不接收；它的元数据记录保留七天，
+以便 Room 的状态把它列为已结束，只有 24 小时内的记录计入每个 Agent 10,000 条等待
+记录的上限。资源池 Agent 始终使用执行端设备，因此资源提供者可以访问明文和 Agent
+设备 token。撤销不能收回已经收到的密钥或明文。此功能需要兼容的执行端和对应的管理
+功能开关；这些开关默认关闭。服务器测试不等于真实模型往返验收。
 
 个人 Agent 默认使用执行端设备。如需保留服务器中转的个人 Agent 协议，可在 Hagency
 配置中设置 `personal_encrypted_delivery = "ciphertext_inbox"`；这不会改变资源池
@@ -173,9 +175,9 @@ PostgreSQL runner 创建并删除专用随机测试库，不对现有业务库�
 
 资源池 Agent 的进程被作废（fenced）时，同样在 `hagency_agent_v1.management_shared_runtime_fences` 留下一条记录：`fenced_at_ms`；`cause` 为 `dependency`（数据库规则所为：Agent 被停止，或它的预留被收回）或 `service`（服务所为：发现租约已过期，或超时兜底放弃了该进程）；`facts` 记下 `stateBefore`、`stopped`、`leaseEndedMsAgo`（作废时活动租约已过期多久；为负表示租约当时还有时间，即原因不是租约）、`startWindowEndedMsAgo`、`controlMode`、`assignmentState`、`reservationFenced`，以及该进程已拿到但从未开始的消息数（`workNeverStarted`）和结果未知的消息数（`workUnknown`）。据此可以判断是哪个时限结束了一次运行。迁移 `2026-11-26-000156` 的回退只停止写入这两类新记录，已有记录保留。
 
-记录从不妨碍它所记的收回：写不进时，收回照常进行，只是没有记录。从迁移 `2026-11-28-000160` 起，数据库此时会在自己的日志里写一条警告，只写 ID 和错误的 SQLSTATE，不写别的：预留为 `agent_fence_record_failed intent=… request=… sqlstate=…`，进程为 `shared_runtime_fence_record_failed runtime=… assignment=… sqlstate=…`。服务看不到这些警告（它的数据库驱动不转交），请在 PostgreSQL 服务器日志中查找；按默认的 `log_min_messages`，警告会写入该日志。该迁移的回退恢复原来的做法：这类错误不再留下警告。
+记录从不妨碍它所记的收回：写不进时，收回照常进行，只是没有记录。从迁移 `2026-11-28-000160` 起，数据库此时会在自己的日志里写一条警告，只写 ID 和错误的 SQLSTATE，不写别的：预留为 `agent_fence_record_failed intent=… request=… sqlstate=…`，进程为 `shared_runtime_fence_record_failed runtime=… assignment=… sqlstate=…`。服务看不到这些警告（它的数据库驱动不转交），请在 PostgreSQL 服务器日志中查找；按默认的 `log_min_messages`，警告会写入该日志。该迁移的回退恢复原来的做法：这类错误不再留下警告。从迁移 `2026-11-29-000162` 起，收回结束其预留下等待消息的那条规则也这样警告，并且从不妨碍收回：`fenced_assignment_waits_not_ended assignment=… request=… sqlstate=…`。它没能结束的消息在数据库里仍是等待状态，聊天状态照样把它们读作已被收回结束。预留的记录读不出其预留命令何时结束时，照常写入，只是没有 `reserveEndedMsAgo`，并留下 `agent_fence_reserve_end_unread intent=… request=… sqlstate=…`。`000162` 的回退恢复 `000160` 的做法：这类错误不再留下警告。Diesel 先回退最新的迁移：要回退较早的迁移，须先回退比它新的迁移。
 
-离线未开始请求的期限由 `queue.event_ttl_ms` 配置，默认 24 小时，范围 1 秒至 30 天，按可信 AS 入站时间计时，路由重试不延长。发给资源池 Agent 的消息不受此项影响，固定等待 24 小时（见 [Agent 执行的时限](design/hagency-time-limits.md)（英文））。过期请求不能领取、ACK 或开始新的模型/工具动作；已开始任务的已知原结果仍须核验当前权限后结算及发送，unknown 与成本保留不自动释放。设备 poll 必须指定 `bindingId`，只领取明确启动的 Room。发现所有者成员资格或关联失效、傀儡被移除后，撤销受影响 binding 并递增 generation，进入 leaving 并在确认实际退群后 left；重新加入不自动恢复，需显式重新绑定/采纳，旧 dispatch 不复活。发送还核验傀儡当前 `m.room.message` power level；已观测撤权的旧回复不会在恢复权限后自动发送。
+离线未开始请求的期限由 `queue.event_ttl_ms` 配置，默认 24 小时，范围 1 秒至 30 天，按可信 AS 入站时间计时，路由重试不延长。发给资源池 Agent 的消息不受此项影响，固定等待 24 小时（见 [Agent 执行的时限](design/hagency-time-limits.md)（英文））。资源池 Agent 的进程已接受却始终没有开始的任务，同样只在这 24 小时内归该进程：此后它的第一次任务轮询放弃该任务（`cancelled`，时间记在 `hagency_agent_v1.management_shared_work_expiries`），消息显示为已过期（`event_expired`）；之后再来的开始请求会被拒绝。过期请求不能领取、ACK 或开始新的模型/工具动作；已开始任务的已知原结果仍须核验当前权限后结算及发送，unknown 与成本保留不自动释放。设备 poll 必须指定 `bindingId`，只领取明确启动的 Room。发现所有者成员资格或关联失效、傀儡被移除后，撤销受影响 binding 并递增 generation，进入 leaving 并在确认实际退群后 left；重新加入不自动恢复，需显式重新绑定/采纳，旧 dispatch 不复活。发送还核验傀儡当前 `m.room.message` power level；已观测撤权的旧回复不会在恢复权限后自动发送。
 
 
 ## 成员资格丢失与重新绑定
@@ -201,9 +203,10 @@ leaving，实际 Matrix 退群确认后成为 left。后台也检查 suspended�
 那个进程以同一行日志记录、单独回滚，轮询继续进行。
 同一轮还会结束这样的资源池消息：它的启动被放弃时进程从未报告过，此后 180 秒内（若电脑之后才
 首次请求重试，则从该请求起 180 秒内）电脑既没有报告这次启动未开始，也没有启动它请求的重试
-（时限规则 3）。这样的消息以"从未开始"（`never_started`）结束，发送者可以再发一次。某条
-消息结束失败时记入日志（`Shared message wait bound failed`，带需求 ID 和错误码），这一轮
-同样记为失败。
+（时限规则 3）。这样的消息以"从未开始"（`never_started`）结束；若该 Agent 已应用预算，
+其队列把这一结束记为 `head_changed`，与旧协议已启动的每条消息相同。无论哪种情况，只有在
+该 Agent 能接收新消息时，发送者才会被提示可以再发一次。某条消息结束失败时记入日志
+（`Shared message wait bound failed`，带需求 ID 和错误码），这一轮同样记为失败。
 
 SIGTERM 先停止领取新工作，内部 Matrix listener 继续处理已领取的上传/发送，
 最多排空 35 秒并保存原回执，再优雅停止 HTTP 与 Pasion。Compose 停机宽限为

@@ -95,6 +95,27 @@ async fn prepared_pool_terms(
     PendingManagedAssignment,
     MatrixFixture,
 ) {
+    let (f, request, assignment, matrix, _) =
+        Box::pin(prepared_pool_parts(durable, recurring, cap, pool_policy)).await;
+    (f, request, assignment, matrix)
+}
+/// The same, with the admitted pool and, for `recurring`, the grant its
+/// owner published, from which a later period's grant is made.
+async fn prepared_pool_parts(
+    durable: bool,
+    recurring: bool,
+    cap: Option<i64>,
+    pool_policy: bool,
+) -> (
+    Fixture,
+    crate::management_pool_types::PoolAgentRequest,
+    PendingManagedAssignment,
+    MatrixFixture,
+    Option<(
+        crate::management_types::Admission,
+        crate::management_allocation_types::ResourceGrantView,
+    )>,
+) {
     use crate::management_pool_types::DecidePoolAgent;
     use crate::management_tests::allocations::pool_agents;
     let mut f = pool_agents::isolated_fixture().await;
@@ -108,6 +129,7 @@ async fn prepared_pool_terms(
         .with_shared_successors(true)
         .with_shared_durable_intake(durable)
         .with_shared_demands(durable);
+    let mut published = None;
     let pool = if recurring {
         f.policy = f.policy.with_pool_grant_succession(true);
         f.domain.set_pool_grant_succession(true);
@@ -131,10 +153,12 @@ async fn prepared_pool_terms(
         grant.receipt.period_start_ms = period.start_ms as i64;
         grant.receipt.period_end_ms = period.end_ms as i64;
         grant.receipt.delegation_expires_at_ms = period.end_ms as i64;
-        f.domain
+        let grant = f
+            .domain
             .publish_management_grant(&f.owner.p, &f.policy, &pool.contribution.id, grant)
             .await
             .unwrap();
+        published = Some(grant);
         pool
     } else {
         pool_agents::pool(&f, &f.outsider.p).await
@@ -241,7 +265,8 @@ async fn prepared_pool_terms(
     // The service must join before it can invite and join the Agent puppet.
     assert_eq!(calls.iter().filter(|p| p.contains("/join/")).count(), 2);
     assert!(calls.as_slice().first().unwrap().contains("/join/"));
-    (f, request, assignment, matrix)
+    let parts = published.map(|grant| (pool, grant));
+    (f, request, assignment, matrix, parts)
 }
 
 #[tokio::test]

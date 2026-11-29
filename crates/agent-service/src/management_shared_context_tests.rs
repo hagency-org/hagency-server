@@ -1166,3 +1166,47 @@ async fn recurring_context_start_counts_current_period_without_erasing_historica
     }
     assert_eq!(sql_query("SELECT known_consumed_tokens AS count FROM hagency_agent_v1.management_shared_work WHERE id=$1").bind::<Text,_>(&old.id).get_result::<Usage>(&mut db).await.unwrap().count,consumed,"renewal must never erase historical consumption to make room");
 }
+
+/// The context start refuses a work that ended before it began, with the
+/// plain start's code: `newlyStarted: false` answers only a work whose start
+/// was recorded.
+#[tokio::test]
+#[ignore = "requires dedicated PostgreSQL database via HAGENCY_AGENT_TEST_DATABASE_URL"]
+async fn shared_context_start_refuses_a_work_that_ended_before_it_began() {
+    let (mut f, r, _admin, _assignment, m) = Box::pin(prepared()).await;
+    f.policy = f.policy.with_shared_thread_context(true);
+    let (_, a) = qualify(&f).await;
+    let w = queue(&f, &r, &m, &a, "ctx_unbegun", "$unbegun", "Current request").await;
+    f.domain
+        .shared_work_input_mode(&f.owner.p, &w.id, read_input(&w))
+        .await
+        .unwrap();
+    f.domain
+        .acknowledge_shared_work(&f.owner.p, &f.policy, input(&a, &w), &m.gateway)
+        .await
+        .unwrap();
+    let c = f
+        .domain
+        .freeze_shared_context(
+            &f.owner.p,
+            &f.policy,
+            &w.id,
+            context_input(&a, &w),
+            &m.gateway,
+        )
+        .await
+        .unwrap();
+    budget_tests::end_unbegun(&f, &w.id).await;
+    assert!(matches!(
+        f.domain
+            .start_shared_context_work(
+                &f.owner.p,
+                &f.policy,
+                &w.id,
+                start_input(&a, &w, &c),
+                &m.gateway
+            )
+            .await,
+        Err(Error::Conflict("shared_work_not_started"))
+    ));
+}
