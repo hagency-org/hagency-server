@@ -100,7 +100,11 @@ pub(super) fn receipt(body: &str, room: &str) -> Result<Option<String>> {
 }
 /// How long the record of an encrypted message that waits for a daemon able to
 /// read it is kept: its 24 hours, and six days in which the chat status lists
-/// it as ended if it was never admitted.
+/// it as ended if it was never admitted. A daemon is given it to read while
+/// it is kept: one about its Agent is then admitted with the end it reads
+/// (it ran out of time, or the Agent did not run), and one that is not is
+/// set aside, so that it no longer takes a place among the messages the
+/// status lists.
 pub(super) const CANDIDATE_KEPT_MS: i64 = 7 * 86_400_000;
 impl DomainStore {
     pub(crate) async fn retain_shared_encrypted(
@@ -128,10 +132,11 @@ impl DomainStore {
             if event.sender_mxid.starts_with("@_hagency_") {
                 return Ok(());
             }
-            // A candidate is admitted within 24 hours or never. Its record is
-            // kept longer, so that the chat status can list it as ended; only
-            // the ones that can still be admitted count against the room's
-            // capacity.
+            // A candidate can run only when it is admitted within its 24
+            // hours. Its record is kept longer, so that the chat status can
+            // list it as ended and the owner's computer can still admit it
+            // so; only the ones within their 24 hours count against the
+            // room's capacity, whatever their Agent's run control.
             sql_query("DELETE FROM hagency_agent_v1.management_shared_e2ee_candidates WHERE received_at_ms<=$1").bind::<BigInt,_>(now-CANDIDATE_KEPT_MS).execute(db).await?;
             let full=sql_query("SELECT EXISTS(SELECT 1 FROM hagency_agent_v1.management_shared_e2ee_candidates c JOIN hagency_agent_v1.shared_room_memberships m ON m.assignment_id=c.assignment_id WHERE m.room_id=$1 AND c.received_at_ms>$3 AND NOT EXISTS(SELECT 1 FROM hagency_agent_v1.management_shared_e2ee_candidates old WHERE old.assignment_id=c.assignment_id AND old.event_id=$2) GROUP BY c.assignment_id HAVING count(*)>=10000) AS matched").bind::<Text,_>(&event.room_id).bind::<Text,_>(&event.event_id).bind::<BigInt,_>(now-86_400_000).get_result::<Flag>(db).await?.matched;
             if full {
@@ -139,7 +144,15 @@ impl DomainStore {
             }
             // Binding identity, not a model process, selects the candidate. The
             // executor must confirm addressing before durable demand intake.
-            sql_query("INSERT INTO hagency_agent_v1.management_shared_e2ee_candidates(assignment_id,event_id,payload,received_at_ms,room_binding_id,room_binding_generation) SELECT m.assignment_id,$2,$3,$4,m.binding_id,m.binding_generation FROM hagency_agent_v1.shared_room_memberships m JOIN hagency_agent_v1.management_shared_controls c ON c.assignment_id=m.assignment_id WHERE m.room_id=$1 AND m.state='matrix_verified' AND c.mode='running' AND m.puppet_mxid<>$5 ON CONFLICT DO NOTHING")
+            // Every verified member is kept, whatever its run control, as a
+            // message in the clear is kept for each (`retain_shared_event`),
+            // with the run control it arrives under: its revision, and the
+            // reason admission gives a message for it (`receipt_reason`, the
+            // rule of `intake.rs`). A message to an Agent that does not run
+            // ends there, is never run, and tells its sender so. The crypto
+            // poll hands a candidate out only while its Agent runs, and
+            // admission keeps that end.
+            sql_query("INSERT INTO hagency_agent_v1.management_shared_e2ee_candidates(assignment_id,event_id,payload,received_at_ms,room_binding_id,room_binding_generation,control_revision,receipt_reason) SELECT m.assignment_id,$2,$3,$4,m.binding_id,m.binding_generation,c.revision,CASE WHEN c.mode='manual' THEN 'manual_start_required' WHEN c.mode='paused' THEN 'paused_at_receipt' WHEN $4<=c.running_since_ms THEN 'before_running_intent' END FROM hagency_agent_v1.shared_room_memberships m JOIN hagency_agent_v1.management_shared_controls c ON c.assignment_id=m.assignment_id WHERE m.room_id=$1 AND m.state='matrix_verified' AND m.puppet_mxid<>$5 ON CONFLICT DO NOTHING")
                 .bind::<Text,_>(&event.room_id).bind::<Text,_>(&event.event_id).bind::<Text,_>(&payload).bind::<BigInt,_>(received).bind::<Text,_>(&event.sender_mxid).execute(db).await?;
             Ok(())
         }).await
@@ -164,7 +177,7 @@ impl DomainStore {
                     Err(e) => return Err(e),
                 };
                 let rows=sql_query("SELECT * FROM hagency_agent_v1.management_shared_e2ee_candidates WHERE assignment_id=$1 AND state<>'ignored' AND received_at_ms>$2 AND NOT EXISTS(SELECT 1 FROM hagency_agent_v1.management_shared_intake i WHERE i.assignment_id=$1 AND i.event_id=management_shared_e2ee_candidates.event_id) ORDER BY last_polled_ms,received_at_ms,event_id LIMIT 16")
-                    .bind::<Text,_>(&id.id).bind::<BigInt,_>(clock(db).await?-86_400_000).load::<Candidate>(db).await?;
+                    .bind::<Text,_>(&id.id).bind::<BigInt,_>(clock(db).await?-CANDIDATE_KEPT_MS).load::<Candidate>(db).await?;
                 for row in &rows {
                     sql_query("UPDATE hagency_agent_v1.management_shared_e2ee_candidates SET last_polled_ms=$3 WHERE assignment_id=$1 AND event_id=$2").bind::<Text,_>(&id.id).bind::<Text,_>(&row.event_id).bind::<BigInt,_>(clock(db).await?).execute(db).await?;
                 }
@@ -268,7 +281,9 @@ impl DomainStore {
                 authorized(db, p, &input.assignment_id, &self.server).await?;
                 let c=sql_query("SELECT * FROM hagency_agent_v1.management_shared_e2ee_candidates WHERE assignment_id=$1 AND event_id=$2")
                     .bind::<Text,_>(&input.assignment_id).bind::<Text,_>(event_id).get_result::<Candidate>(db).await.map_err(hidden)?;
-                if c.received_at_ms <= clock(db).await? - 86_400_000 {
+                // Read while its record is kept. Past its 24 hours it is
+                // admitted ended, never to wait (`retain_shared_event_for`).
+                if c.received_at_ms <= clock(db).await? - CANDIDATE_KEPT_MS {
                     return Err(Error::Conflict("encrypted_candidate_expired"));
                 }
                 let current=sql_query("SELECT (room_binding_id IS NULL OR EXISTS(SELECT 1 FROM hagency_agent_v1.shared_room_memberships m WHERE m.binding_id=c.room_binding_id AND m.binding_generation=c.room_binding_generation)) AS matched FROM hagency_agent_v1.management_shared_e2ee_candidates c WHERE assignment_id=$1 AND event_id=$2").bind::<Text,_>(&input.assignment_id).bind::<Text,_>(event_id).get_result::<Flag>(db).await?.matched;

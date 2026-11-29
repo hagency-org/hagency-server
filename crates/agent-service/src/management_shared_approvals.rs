@@ -34,6 +34,21 @@ pub struct ApprovalQuery {
     execution_thread: Option<String>,
     room_allowance_after: Option<String>,
 }
+/// That the reader sent `event_id`, a message of theirs in `room_id`, again
+/// to `agents` (their Matrix IDs) as `copy_event_id`.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SentAgain {
+    room_id: String,
+    event_id: String,
+    copy_event_id: String,
+    agents: Vec<String>,
+}
+#[derive(QueryableByName)]
+struct Agent {
+    #[diesel(sql_type=Text)]
+    mxid: String,
+}
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct DecideApproval {
@@ -281,6 +296,74 @@ impl DomainStore {
             }
         }
         Ok(result)
+    }
+
+    /// Records that the reader sent a message of theirs again to some of the
+    /// Agents it was sent to, once the copy is sent: the status then offers it
+    /// to them no more (`sentAgain`). Recorded only for an Agent the server
+    /// kept the message for, as sent by the reader in that room; one record
+    /// for each message and Agent, kept with the first copy named, so that
+    /// asking again changes nothing. The server cannot check that the copy
+    /// exists: a reader can only withdraw offers made to themselves. Answers
+    /// the Agents of the request that the reader has such a record for.
+    pub async fn record_shared_sent_again(&self, p: &Principal, input: SentAgain) -> Result<Value> {
+        let event = |id: &str| {
+            id.starts_with('$')
+                && (2..=255).contains(&id.len())
+                && !id.chars().any(|c| c.is_control() || c.is_whitespace())
+        };
+        if input.room_id.len() > 255
+            || !input.room_id.starts_with('!')
+            || input.room_id.chars().any(char::is_control)
+        {
+            return Err(Error::Invalid("invalid_room"));
+        }
+        if !event(&input.event_id)
+            || !event(&input.copy_event_id)
+            || input.event_id == input.copy_event_id
+        {
+            return Err(Error::Invalid("invalid_event"));
+        }
+        let agents = input
+            .agents
+            .iter()
+            .cloned()
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .collect::<Vec<_>>();
+        if agents.is_empty()
+            || agents.len() > 64
+            || agents.iter().any(|agent| {
+                !agent.starts_with('@')
+                    || agent.len() > 255
+                    || agent.chars().any(|c| c.is_control() || c.is_whitespace())
+            })
+        {
+            return Err(Error::Invalid("invalid_agents"));
+        }
+        self.db.write_transaction(async |db: &mut AsyncPgConnection| {
+            Self::authorize(db, p, 0).await?;
+            let now = clock(db).await?;
+            // The message was kept for the Agent, in the clear or waiting to
+            // be read, and the reader sent it.
+            sql_query("INSERT INTO hagency_agent_v1.management_shared_sent_again(room_id,event_id,agent_mxid,sender_mxid,copy_event_id,recorded_at_ms) SELECT DISTINCT $1,$2,mx.puppet_mxid,$3,$4,$5 FROM hagency_agent_v1.management_agent_matrix mx WHERE mx.puppet_mxid=ANY($6) AND (EXISTS(SELECT 1 FROM hagency_agent_v1.management_shared_intake i WHERE i.assignment_id=mx.assignment_id AND i.event_id=$2 AND i.event_payload::jsonb->>'room_id'=$1 AND i.event_payload::jsonb->>'sender_mxid'=$3) OR EXISTS(SELECT 1 FROM hagency_agent_v1.management_shared_e2ee_candidates c WHERE c.assignment_id=mx.assignment_id AND c.event_id=$2 AND c.payload::jsonb->>'room_id'=$1 AND c.payload::jsonb->>'sender_mxid'=$3)) ON CONFLICT DO NOTHING")
+                .bind::<Text, _>(&input.room_id)
+                .bind::<Text, _>(&input.event_id)
+                .bind::<Text, _>(&p.mxid)
+                .bind::<Text, _>(&input.copy_event_id)
+                .bind::<BigInt, _>(now)
+                .bind::<Array<Text>, _>(&agents)
+                .execute(db)
+                .await?;
+            let recorded = sql_query("SELECT agent_mxid AS mxid FROM hagency_agent_v1.management_shared_sent_again WHERE room_id=$1 AND event_id=$2 AND sender_mxid=$3 AND agent_mxid=ANY($4) ORDER BY 1")
+                .bind::<Text, _>(&input.room_id)
+                .bind::<Text, _>(&input.event_id)
+                .bind::<Text, _>(&p.mxid)
+                .bind::<Array<Text>, _>(&agents)
+                .load::<Agent>(db)
+                .await?;
+            Ok(json!({"recorded": recorded.into_iter().map(|a| a.mxid).collect::<Vec<_>>()}))
+        }).await
     }
 
     pub async fn shared_approvals(&self, p: &Principal, input: ApprovalQuery) -> Result<Value> {
