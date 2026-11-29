@@ -431,6 +431,11 @@ impl DomainStore {
             let newly=w.state=="acknowledged";
             if newly {let busy=sql_query("SELECT EXISTS(SELECT 1 FROM hagency_agent_v1.management_shared_work WHERE runtime_id=$1 AND (state IN('started','unknown') OR (started_at_ms IS NOT NULL AND NOT usage_complete))) AS matched").bind::<Text,_>(&r.id).get_result::<Flag>(db).await?.matched;if busy {return Err(Error::Conflict("shared_work_unsettled"));}
                 sql_query("UPDATE hagency_agent_v1.management_shared_work SET state='started',started_at_ms=$2,start_epoch=$3 WHERE id=$1").bind::<Text,_>(&w.id).bind::<BigInt,_>(now).bind::<BigInt,_>(input.authority.epoch).execute(db).await?;
+            }else if w.started_at_ms.is_none(){
+                // `newlyStarted: false` answers only work whose start was
+                // recorded; work that ended before it began is refused, as
+                // on the context route.
+                return Err(Error::Conflict("shared_work_not_started"));
             }
             Ok(SharedWorkStart {work:v,work_digest:w.digest,activity_epoch:input.authority.epoch,newly_started:newly})
         }).await

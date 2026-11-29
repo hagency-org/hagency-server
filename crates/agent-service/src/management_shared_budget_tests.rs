@@ -572,6 +572,36 @@ async fn a_message_bound_before_a_budget_does_not_start_and_reads_never_started(
         );
     }
 }
+/// Ends a work that was never begun, as the period's turn or a stop does,
+/// without the other checks of a start finding that first.
+pub(super) async fn end_unbegun(f: &Fixture, id: &str) {
+    let mut db = AsyncPgConnection::establish(&f.url).await.unwrap();
+    db.batch_execute(&format!(
+        "ALTER TABLE hagency_agent_v1.management_shared_work DISABLE TRIGGER USER;\
+         UPDATE hagency_agent_v1.management_shared_work SET state='cancelled' WHERE id='{id}' AND started_at_ms IS NULL;\
+         ALTER TABLE hagency_agent_v1.management_shared_work ENABLE TRIGGER USER"
+    ))
+    .await
+    .unwrap();
+    assert_eq!(work_state(f, id).await, ("cancelled".into(), false));
+}
+/// `newlyStarted: false` answers only a work whose start was recorded. The
+/// plain start refuses one that ended before it began, with the code of the
+/// context start, rather than answer as if it had begun.
+#[tokio::test]
+#[ignore = "dedicated PostgreSQL"]
+async fn the_plain_start_refuses_a_work_that_ended_before_it_began() {
+    let (f, _r, _admin, m, a, w, _, _) = Box::pin(bound_and_acknowledged("ended_unbegun")).await;
+    end_unbegun(&f, &w.id).await;
+    // Encrypted work starts through the plain start.
+    assert!(matches!(
+        f.domain
+            .start_current_work(&f.owner.p, &f.policy, input(&a, &w), &m.gateway)
+            .await,
+        Err(crate::Error::Conflict("shared_work_not_started"))
+    ));
+    assert_eq!(work_state(&f, &w.id).await, ("cancelled".into(), false));
+}
 #[tokio::test]
 #[ignore = "dedicated PostgreSQL"]
 async fn a_message_begun_before_a_budget_is_left_alone() {
