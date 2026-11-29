@@ -343,15 +343,16 @@ pub(super) async fn query(
             WHERE bc.request_id=addressee.request_id AND br.state='applied'
         ) copy_applied ON true
         -- Without an applied budget, the Agent's allowance in a period is
-        -- its reservation's tokens, and the demand poll blocks a message
+        -- its reservation's tokens, and the demand poll blocks every message
         -- before offering it once the Agent's known use in the period has
-        -- reached them. Known use only grows, and the reservation does not
-        -- change, so while that holds in the period read here a copy of a
-        -- message blocked on allowance would be blocked the same way. Read
-        -- only for such a message, and on the reservation the copy would
-        -- meet: one the Agent was given again has an allowance of its own.
-        -- Tokens that work still in flight holds are not counted: the
-        -- computer may block a copy on those, but only until that work ends.
+        -- reached them, a copy as well, whatever ended the message it copies.
+        -- Known use only grows, and the reservation does not change, so
+        -- while that holds in the period read here a copy would be blocked
+        -- so. Read on the reservation the copy would meet: one the Agent was
+        -- given again has an allowance of its own. The rule of an encrypted
+        -- message's row too. Tokens that work still in flight holds are not
+        -- counted: the computer may block a copy on those, but only until
+        -- that work ends.
         LEFT JOIN LATERAL (
             SELECT (SELECT coalesce(sum(sw.known_consumed_tokens), 0)
                     FROM hagency_agent_v1.management_shared_work sw
@@ -360,9 +361,7 @@ pub(super) async fn query(
                 >= (SELECT (ri.payload::jsonb->>'requestedTokens')::bigint
                     FROM hagency_agent_v1.management_agent_intents ri
                     WHERE ri.request_id=addressee.request_id) AS spent
-            WHERE copy_applied.revision IS NULL AND EXISTS(
-                SELECT 1 FROM hagency_agent_v1.management_shared_demand_blocks vb
-                WHERE vb.demand_id=d.id AND vb.reason='budget_blocked')
+            WHERE copy_applied.revision IS NULL
         ) allowance ON true
         LEFT JOIN LATERAL (
             SELECT b.payload,b.reason FROM hagency_agent_v1.management_shared_demand_blocks b
@@ -454,13 +453,14 @@ pub(super) async fn query(
         -- What keeps a copy sent now from running. After a block on usage
         -- (`usage`), the Agent's period has not turned since: the calls the
         -- computer could not account for stay in the period they were made
-        -- in, and an Agent without periods has a single one. After a block
-        -- on allowance (`allowance`), the budget it was blocked under is
-        -- still the applied one and the period has not turned: a copy would
-        -- wait for the same allowance, and end the same way a day later (a
-        -- budget applied since lifts it); or, without an applied budget, the
-        -- Agent's allowance is still spent (`spent`), also in a period that
-        -- has turned since. Neither is ever NULL. All of it is read on the
+        -- in, and an Agent without periods has a single one. On allowance
+        -- (`allowance`): after a block on it, the budget it was blocked
+        -- under is still the applied one and the period has not turned, so
+        -- a copy would wait for the same allowance, and end the same way a
+        -- day later (a budget applied since lifts it); or, without an
+        -- applied budget, the Agent's allowance is still spent (`spent`),
+        -- also in a period that has turned since, whatever ended the
+        -- message. Neither is ever NULL. All of it is read on the
         -- reservation a copy would meet (its addressee). A block on usage or
         -- under a budget is a fact of the reservation that blocked the
         -- message, and so holds for a copy only where the Agent still has

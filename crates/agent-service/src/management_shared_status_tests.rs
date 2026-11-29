@@ -1235,6 +1235,94 @@ async fn a_spent_allowance_without_a_budget_offers_no_copy() {
     }
 }
 
+/// A spent allowance withholds the offer whatever ended the message, here a
+/// stop: a copy would meet the same allowance, which blocks every message of
+/// the Agent before it is offered (the demand poll's check of the Agent's
+/// known use against its reservation's tokens), and the sender reads why. It
+/// is offered once a token is left.
+#[tokio::test]
+#[ignore = "requires dedicated PostgreSQL database via HAGENCY_AGENT_TEST_DATABASE_URL"]
+async fn a_spent_allowance_withholds_the_offer_whatever_ended_the_message() {
+    let (f, r, _admin, a, m) = Box::pin(setup()).await;
+    let (d, activity) = qualify(&f).await;
+    retain(&f, &r, &m, "spent_first").await;
+    let w = f
+        .domain
+        .poll_shared_work(
+            &f.owner.p,
+            &f.policy,
+            activity.authority.clone(),
+            &m.gateway,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    let input = SharedWorkInput {
+        authority: activity.authority,
+        work_id: w.id.clone(),
+        work_digest: allocation_digest(&w).unwrap(),
+    };
+    f.domain
+        .acknowledge_shared_work(&f.owner.p, &f.policy, input.clone(), &m.gateway)
+        .await
+        .unwrap();
+    f.domain
+        .start_current_work(&f.owner.p, &f.policy, input, &m.gateway)
+        .await
+        .unwrap();
+    // The work uses exactly the reservation's tokens.
+    let tokens = d.command.reserve_command.requested_tokens;
+    let t = work::ticket(&f, &d, &w).await;
+    let mut result = work::outcome(&d, &w, &t, 211, "completed");
+    result.receipt.known_consumed_tokens = tokens;
+    result.receipt.retained_tokens = Some(tokens);
+    f.domain
+        .record_shared_work_result(&f.owner.p, &f.policy, &w.id, result)
+        .await
+        .unwrap();
+    attempts::stop(&f, &d, 212).await;
+    let room = work::message(&f, &r, "scope").await.room_id;
+    // A message that waits is ended by a stop before any poll blocks it on
+    // its allowance; then the Agent runs again.
+    retain(&f, &r, &m, "spent_stopped").await;
+    for (command, revision, mode) in [("stop_spent", 2, "paused"), ("run_spent", 3, "running")] {
+        f.domain
+            .change_shared_run_control(
+                &f.outsider.p,
+                &f.policy,
+                &a.id,
+                intake_tests::change(command, revision, mode),
+                &m.gateway,
+            )
+            .await
+            .unwrap();
+    }
+    assert_eq!(
+        status_of(&f, &room, &f.outsider.p, "$spent_stopped").await,
+        json!(["cancelled", "explicit_stop", "explicit_stop", false])
+    );
+    // This Agent has no periods: only a budget can lift it.
+    assert_eq!(
+        offer_of(&f, &room, &f.outsider.p, "$spent_stopped").await,
+        json!([false, "allowance_spent_no_period"])
+    );
+    let mut db = AsyncPgConnection::establish(&f.url).await.unwrap();
+    db.batch_execute(&format!(
+        "ALTER TABLE hagency_agent_v1.management_shared_work DISABLE TRIGGER USER;\
+         UPDATE hagency_agent_v1.management_shared_work SET known_consumed_tokens={used},retained_tokens={used} WHERE id='{id}';\
+         ALTER TABLE hagency_agent_v1.management_shared_work ENABLE TRIGGER USER",
+        used = tokens - 1,
+        id = w.id
+    ))
+    .await
+    .unwrap();
+    assert_eq!(
+        offer_of(&f, &room, &f.outsider.p, "$spent_stopped").await,
+        json!([true, null]),
+        "a token is left"
+    );
+}
+
 /// A row whose reply may not have reached the room says whether its reader
 /// may review the Agent's original task records, by the rule of the review's
 /// own list: for a project's Agent, its manager and the project's
