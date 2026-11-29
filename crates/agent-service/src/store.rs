@@ -55,6 +55,10 @@ pub struct SessionGrant {
     pub user_id: String,
     pub mxid: String,
     pub valid_until_ms: i64,
+    /// The server's time, read on the process clock that counted
+    /// `valid_until_ms` and after it, so that a host can count the end from
+    /// its request without the `Date` header (design rule 5).
+    pub observed_at_ms: i64,
 }
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -274,6 +278,7 @@ impl Store {
                     user_id,
                     mxid: identity.mxid,
                     valid_until_ms: identity.valid_until_ms,
+                    observed_at_ms: crate::api::now_ms(),
                 })
             })
             .await
