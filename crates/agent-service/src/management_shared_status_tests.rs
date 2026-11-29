@@ -2890,6 +2890,149 @@ async fn encrypted_messages_about_no_agent_give_their_places_up_once_read() {
     );
 }
 
+/// A message's sender records, once their client has sent it again to an
+/// Agent, that it did: the status offers it to that Agent no more and says
+/// so (`sentAgain`), in the clear and encrypted alike, to its sender only.
+/// Recording it again, also with another copy, changes nothing, and nobody
+/// but its sender records it. An older server has no such route (404).
+#[tokio::test]
+#[ignore = "requires dedicated PostgreSQL database via HAGENCY_AGENT_TEST_DATABASE_URL"]
+async fn a_message_its_sender_sent_again_is_offered_no_more() {
+    let (f, r, _admin, a, m) = Box::pin(setup()).await;
+    f.domain
+        .observe_shared_daemon_protocol(&f.owner.p, true)
+        .await
+        .unwrap();
+    let room = work::message(&f, &r, "scope").await.room_id;
+    let agent = a.agent_id.as_str();
+    let mxid = read_matrix(&f, &r).await.puppet_mxid;
+    in_the_clear(&f, &r, &m, "plain_sent").await;
+    encrypted_room(&m, &room);
+    sealed(&f, &r, &m, &a.id, "sealed_sent").await;
+    // Both end by a stop, and are offered to their sender once the Agent
+    // runs again.
+    for (command, revision, mode) in [("stop_sent", 2, "paused"), ("run_sent", 3, "running")] {
+        f.domain
+            .change_shared_run_control(
+                &f.outsider.p,
+                &f.policy,
+                &a.id,
+                intake_tests::change(command, revision, mode),
+                &m.gateway,
+            )
+            .await
+            .unwrap();
+    }
+    let end =
+        json!({"state": "cancelled", "reason": "explicit_stop", "endReason": "explicit_stop"});
+    assert_eq!(
+        admitted(&f, &room, &f.outsider.p, "$plain_sent", agent).await,
+        json!([end["state"], end["reason"], end["endReason"], true, null])
+    );
+    assert_eq!(
+        if_mentioned(&f, &room, &f.outsider.p, "$sealed_sent", agent).await,
+        json!([true, end])
+    );
+    let service = svc(&f, m.gateway.clone());
+    let record = async |token: &str, body: Value, status: StatusCode| {
+        post(
+            &service,
+            "shared-execution/approvals/sent-again",
+            token,
+            body,
+            status,
+        )
+        .await
+    };
+    let sent = |event: &str, copy: &str| json!({"roomId": room, "eventId": event, "copyEventId": copy, "agents": [mxid, "@nobody:example.test"]});
+    // Nobody but its sender records it.
+    assert_eq!(
+        record(
+            &f.owner.token,
+            sent("$plain_sent", "$copy_one"),
+            StatusCode::OK
+        )
+        .await["recorded"],
+        json!([])
+    );
+    assert_eq!(
+        admitted(&f, &room, &f.outsider.p, "$plain_sent", agent).await[3],
+        true
+    );
+    // Its sender does, for the Agent the message was kept for.
+    for copy in ["$copy_one", "$copy_one", "$copy_two"] {
+        assert_eq!(
+            record(&f.outsider.token, sent("$plain_sent", copy), StatusCode::OK).await["recorded"],
+            json!([mxid]),
+            "{copy}"
+        );
+    }
+    let mut db = AsyncPgConnection::establish(&f.url).await.unwrap();
+    assert_eq!(
+        sql_query("SELECT count(*)::bigint AS count FROM hagency_agent_v1.management_shared_sent_again WHERE event_id='$plain_sent' AND copy_event_id='$copy_one'")
+            .get_result::<Count>(&mut db)
+            .await
+            .unwrap()
+            .count,
+        1,
+        "one record, with the first copy"
+    );
+    let row = agent_row(&f, &room, &f.outsider.p, "$plain_sent", agent).await;
+    assert_eq!(row["sentAgain"], true);
+    assert!(row.get("notOfferedBecause").is_none(), "{row}");
+    assert_eq!(
+        admitted(&f, &room, &f.outsider.p, "$plain_sent", agent).await,
+        json!([end["state"], end["reason"], end["endReason"], false, null])
+    );
+    let owner = agent_row(&f, &room, &f.owner.p, "$plain_sent", agent).await;
+    assert!(
+        owner.get("sentAgain").is_none(),
+        "only its sender is told: {owner}"
+    );
+    // The encrypted one alike.
+    assert_eq!(
+        record(
+            &f.outsider.token,
+            sent("$sealed_sent", "$copy_sealed"),
+            StatusCode::OK
+        )
+        .await["recorded"],
+        json!([mxid])
+    );
+    assert_eq!(
+        if_mentioned(&f, &room, &f.outsider.p, "$sealed_sent", agent).await,
+        json!([false, end])
+    );
+    assert_eq!(
+        agent_row(&f, &room, &f.outsider.p, "$sealed_sent", agent).await["sentAgain"],
+        true
+    );
+    // What it cannot be is refused.
+    for body in [
+        json!({"roomId": "room", "eventId": "$plain_sent", "copyEventId": "$copy", "agents": [mxid]}),
+        json!({"roomId": room, "eventId": "$plain_sent", "copyEventId": "$plain_sent", "agents": [mxid]}),
+        json!({"roomId": room, "eventId": "plain_sent", "copyEventId": "$copy", "agents": [mxid]}),
+        json!({"roomId": room, "eventId": "$plain_sent", "copyEventId": "$copy", "agents": []}),
+        json!({"roomId": room, "eventId": "$plain_sent", "copyEventId": "$copy", "agents": ["agent"]}),
+        json!({"roomId": room, "eventId": "$plain_sent", "copyEventId": "$copy", "agents": [mxid], "thread": "$x"}),
+    ] {
+        record(&f.outsider.token, body, StatusCode::BAD_REQUEST).await;
+    }
+    // A server without the route answers as it does for any route it does
+    // not have.
+    assert_eq!(
+        post(
+            &service,
+            "shared-execution/approvals/sent-again-elsewhere",
+            &f.outsider.token,
+            sent("$plain_sent", "$copy_three"),
+            StatusCode::NOT_FOUND,
+        )
+        .await["code"],
+        "not_found"
+    );
+}
+
 /// The pool's grant for the period after `old`'s, as its owner renews it, and
 /// the database's clock moved into that period, where it stays. Returns
 /// that moment.

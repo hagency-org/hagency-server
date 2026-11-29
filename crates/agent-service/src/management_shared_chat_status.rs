@@ -222,6 +222,11 @@ pub(super) async fn query(
             'roomId', i.event_payload::jsonb->>'room_id',
             'eventId', i.event_id,
             'fromViewer', i.event_payload::jsonb->>'sender_mxid'=$2,
+            -- The reader, its sender, recorded that they sent it again to
+            -- this Agent.
+            'sentAgain', EXISTS(SELECT 1 FROM hagency_agent_v1.management_shared_sent_again s
+                WHERE s.room_id=i.event_payload::jsonb->>'room_id' AND s.event_id=i.event_id
+                  AND s.agent_mxid=mx.puppet_mxid AND s.sender_mxid=$2),
             'agentAvailable', serves.available,
             'agentRuns', serves.runs,
             'agentRetired', serves.retired,
@@ -550,6 +555,9 @@ pub(super) async fn query(
                 ELSE 'pending' END,
             'reason',coalesce(ended.reason,protocol.reason),'endReason',ended.reason,
             'fromViewer',c.payload::jsonb->>'sender_mxid'=$2,
+            'sentAgain',EXISTS(SELECT 1 FROM hagency_agent_v1.management_shared_sent_again s
+                WHERE s.room_id=c.payload::jsonb->>'room_id' AND s.event_id=c.event_id
+                  AND s.agent_mxid=mx.puppet_mxid AND s.sender_mxid=$2),
             'agentAvailable',serves.available AND readable.reason IS NULL,
             'agentRuns',serves.runs,'agentRetired',serves.retired,
             'copyCanRun',NOT copy_blocked.allowance,'allowanceSpent',copy_blocked.allowance,
@@ -675,11 +683,12 @@ fn present(mut value: Value) -> Value {
     }
     let mut take =
         |key: &str| value.as_object_mut().and_then(|v| v.remove(key)) == Some(json!(true));
-    let (sender, available, agent_runs, retired) = (
+    let (sender, available, agent_runs, retired, sent_again) = (
         take("fromViewer"),
         take("agentAvailable"),
         take("agentRuns"),
         take("agentRetired"),
+        take("sentAgain"),
     );
     let (copy_runs, allowance_spent, no_period) =
         (take("copyCanRun"), take("allowanceSpent"), take("noPeriod"));
@@ -696,10 +705,16 @@ fn present(mut value: Value) -> Value {
     // The client names the Agent it sends the copy to, from its
     // Matrix ID: a row without one offers nothing.
     let named = value["agentMxid"].is_string();
-    value["canSendAgain"] = json!(offerable && named && available);
+    value["canSendAgain"] = json!(offerable && named && available && !sent_again);
+    // Its sender has sent it again to this Agent, by their own word: it is
+    // offered no more, and nothing more is said of why. Only its sender can
+    // say so, and only they are told.
+    if sender && sent_again {
+        value["sentAgain"] = json!(true);
+    }
     // Why a message that ended is not offered, said only to its sender.
     // Which check of an unavailable Agent failed stays with its owner.
-    if sender && end.is_some() {
+    if sender && end.is_some() && !sent_again {
         let why = if retired {
             // No reservation of the Agent is left that is not fenced for
             // good: nothing a copy is sent to can run it.

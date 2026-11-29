@@ -1255,6 +1255,17 @@ pub mod hagency_agent_v1 {
     }
 
     diesel::table! {
+        hagency_agent_v1.management_shared_sent_again (room_id, event_id, agent_mxid) {
+            room_id -> Text,
+            event_id -> Text,
+            agent_mxid -> Text,
+            sender_mxid -> Text,
+            copy_event_id -> Text,
+            recorded_at_ms -> Int8,
+        }
+    }
+
+    diesel::table! {
         hagency_agent_v1.management_shared_work (id) {
             id -> Text,
             runtime_id -> Text,
@@ -1840,6 +1851,7 @@ pub mod hagency_agent_v1 {
         management_shared_result_tickets,
         management_shared_runtime_fences,
         management_shared_runtimes,
+        management_shared_sent_again,
         management_shared_work,
         management_shared_work_expiries,
         management_shared_work_receipts,
