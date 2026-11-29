@@ -2296,6 +2296,107 @@ async fn budget_execution_v3_long_reply_http_recovery_and_matrix_delivery() {
     }
 }
 
+/// An encrypted message that its owner's daemon reads only once its 24
+/// hours are over is admitted ended (`expired`), and the Agent's running
+/// process is never given it as work, though the daemon was given it to
+/// read; one read within its day is.
+#[tokio::test]
+#[ignore = "requires dedicated PostgreSQL database via HAGENCY_AGENT_TEST_DATABASE_URL"]
+async fn an_encrypted_message_read_past_its_day_never_becomes_work() {
+    use crate::identity::CLAIM_WINDOW_MS;
+    let (mut f, r, _, m, i) = Box::pin(fixture()).await;
+    f.policy = f
+        .policy
+        .with_shared_durable_intake(true)
+        .with_shared_demands(true)
+        .with_shared_thread_context(true);
+    let control = f
+        .domain
+        .change_shared_run_control(
+            &f.outsider.p,
+            &f.policy,
+            &i.assignment_id,
+            intake_tests::change("encrypted_late_arm", 1, "running"),
+            &m.gateway,
+        )
+        .await
+        .unwrap()
+        .control;
+    let room = read_matrix(&f, &r).await.room_id;
+    m.states.lock().unwrap().get_mut(&room).unwrap().push(json!({"type":"m.room.encryption","state_key":"","content":{"algorithm":"m.megolm.v1.aes-sha2"}}));
+    let assignment = i.assignment_id.clone();
+    let (_d, a) = started(&f, &m, i).await;
+    // Ingress stamps a message by this host's clock, the run by the
+    // database's.
+    while control
+        .running_since_ms
+        .is_some_and(|since| crate::api::now_ms() <= since)
+    {
+        tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+    }
+    let sealed = async |id: &str| {
+        let mut e = work::message(&f, &r, id).await;
+        e.encrypted = true;
+        e.body.clear();
+        e.mentioned_mxids.clear();
+        f.domain
+            .route_shared_event(&f.policy, &e, crate::api::now_ms(), &m.gateway)
+            .await
+            .unwrap();
+        e.event_id
+    };
+    let confirm = async |event: &str| {
+        f.domain.shared_crypto_confirm(&f.owner.p,serde_json::from_value(json!({"assignmentId":assignment,"eventId":event,"addressed":true,"mentioned":true})).unwrap(),&m.gateway).await.unwrap()
+    };
+    let late = sealed("read_late").await;
+    let mut db = AsyncPgConnection::establish(&f.url).await.unwrap();
+    sql_query("UPDATE hagency_agent_v1.management_shared_e2ee_candidates SET received_at_ms=received_at_ms-$2 WHERE event_id=$1")
+        .bind::<Text, _>(&late)
+        .bind::<BigInt, _>(86_400_000 + CLAIM_WINDOW_MS + 1_000)
+        .execute(&mut db)
+        .await
+        .unwrap();
+    let poll = f.domain.shared_crypto_poll(&f.owner.p, None).await.unwrap();
+    assert!(poll.to_string().contains(&late), "{poll}");
+    assert_eq!(confirm(&late).await, json!({"confirmed": true}));
+    let work = async || {
+        f.domain
+            .poll_shared_budget_work(&f.owner.p, &f.policy, a.authority.clone(), &m.gateway)
+            .await
+            .unwrap()
+            .map(|w| w.event_id)
+    };
+    assert_eq!(work().await, None);
+    assert!(
+        f.domain
+            .poll_shared_budget_demand(&f.owner.p, &f.policy, ExecutorPollInput::default())
+            .await
+            .unwrap()
+            .demand
+            .is_none()
+    );
+    let items = f
+        .domain
+        .shared_intake_history(
+            &f.outsider.p,
+            &assignment,
+            crate::management_shared_intake_types::SharedIntakeQuery { after: None },
+        )
+        .await
+        .unwrap()
+        .items;
+    assert_eq!(
+        items
+            .iter()
+            .map(|i| json!([i.event_id, i.state, i.reason]))
+            .collect::<Vec<_>>(),
+        [json!([late, "expired", "event_expired"])]
+    );
+    let fresh = sealed("read_fresh").await;
+    assert_eq!(confirm(&fresh).await, json!({"confirmed": true}));
+    assert_eq!(work().await, Some(fresh));
+}
+
 #[tokio::test]
 #[ignore = "requires dedicated PostgreSQL database via HAGENCY_AGENT_TEST_DATABASE_URL"]
 async fn encrypted_shared_budget_work_keeps_plaintext_out_of_results_and_sends() {

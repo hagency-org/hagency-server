@@ -495,17 +495,17 @@ pub(super) async fn query(
         .map(|r| decode(&r.payload).map(present))
         .collect::<Result<Vec<_>>>()?;
     // A message in an encrypted room is kept, until a daemon of its Agent's
-    // owner reads it, as a candidate of every running Agent that is a
-    // verified member of the room. Whether it is about one of them is in its
-    // ciphertext: the daemon admits it when it mentions the Agent, or when it
-    // is a message of the Agent's manager in the Agent's own pool room with
-    // no one else in it. The server cannot read the first, nor the second
-    // without the room's members, so a candidate's row says neither that it
-    // is about its Agent nor that it is not. Its row says what the message
-    // reads if it is (`ifMentioned`, below in `unaddressed`), and how to tell
-    // (`addressing`): it mentions the Agent (`mention`), or, for a message of
-    // the Agent's manager in the Agent's own room of its pool, that or the
-    // room holding no one but the two of them and the service
+    // owner reads it, as a candidate of every Agent that is a verified member
+    // of the room, whether it runs or not. Whether it is about one of them is
+    // in its ciphertext: the daemon admits it when it mentions the Agent, or
+    // when it is a message of the Agent's manager in the Agent's own pool
+    // room with no one else in it. The server cannot read the first, nor the
+    // second without the room's members, so a candidate's row says neither
+    // that it is about its Agent nor that it is not. Its row says what the
+    // message reads if it is (`ifMentioned`, below in `unaddressed`), and how
+    // to tell (`addressing`): it mentions the Agent (`mention`), or, for a
+    // message of the Agent's manager in the Agent's own room of its pool,
+    // that or the room holding no one but the two of them and the service
     // (`mention_or_direct`). Expose only this sender's reference (or the
     // resource owner's), never pretend that its encrypted body has already
     // been admitted as work. Cut at a message boundary too: the newest 16
@@ -516,20 +516,25 @@ pub(super) async fn query(
     //
     // A candidate that was never admitted waits (`pending`, or `blocked`
     // with the reason an owner's daemon that cannot read it gives) while it
-    // can still be admitted: within its 24 hours, while its room binding
-    // stands. It has ended once its 24 hours are over, as admission is
-    // refused from then on, or once its reservation is fenced for good. It
-    // is listed so (`expired` with `event_expired`, or `blocked` with
-    // `assignment_authority_changed`) while its record is kept, and offered
-    // again by the rule of every other message, its Agent read as above and
-    // also only where that Agent's computer can now read an encrypted
-    // message. A copy meets the allowance of the reservation it reaches: it
-    // is not offered while that reservation has no applied budget and the
-    // Agent's known use in its period covers its tokens, as the demand poll
-    // would block the copy before offering it (`allowance_spent`). The end of
-    // its 24 hours is read one claim window late, as the end of a message's
-    // time is above: a confirmation that admits it commits within that window
-    // of reading its clock.
+    // could still run once admitted: its Agent ran when it arrived and has
+    // not been stopped since, within its 24 hours, while its room binding
+    // stands. Otherwise it has ended, with the end admission would give it,
+    // as a message in the clear ends at the same step: it arrived while its
+    // Agent did not run (`paused`, with `manual_start_required` or
+    // `paused_at_receipt`; `cancelled`, with `before_running_intent`, when
+    // the run began after it arrived), its Agent was stopped since
+    // (`cancelled`, with `explicit_stop`), its 24 hours are over (`expired`,
+    // with `event_expired`), or its reservation is fenced for good
+    // (`blocked`, with `assignment_authority_changed`). It is listed so while
+    // its record is kept, and offered again by the rule of every other
+    // message, its Agent read as above and also only where that Agent's
+    // computer can now read an encrypted message. A copy meets the allowance
+    // of the reservation it reaches: it is not offered while that reservation
+    // has no applied budget and the Agent's known use in its period covers
+    // its tokens, as the demand poll would block the copy before offering it
+    // (`allowance_spent`). The end of its 24 hours is read one claim window
+    // late, as the end of a message's time is above: a confirmation that
+    // admits it commits within that window of reading its clock.
     let candidates=sql_query(r#"
         WITH listed AS (SELECT c.event_id, c.received_at_ms, jsonb_build_object(
             'agentId',a.agent_id,'agentMxid',mx.puppet_mxid,
@@ -539,6 +544,8 @@ pub(super) async fn query(
             'receivedAtMs',c.received_at_ms,
             'addressing',CASE WHEN direct.manager THEN 'mention_or_direct' ELSE 'mention' END,
             'state',CASE WHEN ended.reason='event_expired' THEN 'expired'
+                WHEN ended.reason IN ('manual_start_required','paused_at_receipt') THEN 'paused'
+                WHEN ended.reason IN ('explicit_stop','before_running_intent') THEN 'cancelled'
                 WHEN ended.reason IS NOT NULL OR protocol.reason IS NOT NULL THEN 'blocked'
                 ELSE 'pending' END,
             'reason',coalesce(ended.reason,protocol.reason),'endReason',ended.reason,
@@ -553,7 +560,21 @@ pub(super) async fn query(
         LEFT JOIN hagency_agent_v1.management_agent_matrix mx ON mx.assignment_id=a.id
         -- Where the period of the reservation a copy would meet began.
         CROSS JOIN LATERAL (SELECT coalesce(($8::jsonb->>a.id)::bigint,0) AS copy_start) periods
-        CROSS JOIN LATERAL (SELECT CASE WHEN c.received_at_ms<=$7-86400000 THEN 'event_expired'
+        LEFT JOIN hagency_agent_v1.management_shared_controls control ON control.assignment_id=a.id
+        -- Its end, the first that holds. It arrived while its Agent did not
+        -- run, and was given its end then (`receipt_reason`). Its Agent was
+        -- stopped since: it does not run now, or its run control is not the
+        -- one it arrived under (only a stop and a later run change it; a
+        -- candidate an older binary made, which has no revision, is read by
+        -- whether its run began after the message arrived). A message in
+        -- the clear that waits is ended at the stop itself, and keeps that
+        -- end. Its 24 hours are over. Its reservation is fenced for good.
+        -- Admission gives it the same end (`intake.rs`).
+        CROSS JOIN LATERAL (SELECT CASE WHEN c.receipt_reason IS NOT NULL THEN c.receipt_reason
+            WHEN control.mode IS DISTINCT FROM 'running' OR control.revision<>c.control_revision
+                OR (c.control_revision IS NULL AND control.running_since_ms>=c.received_at_ms)
+                THEN 'explicit_stop'
+            WHEN c.received_at_ms<=$7-86400000 THEN 'event_expired'
             WHEN a.state='fenced' THEN 'assignment_authority_changed' END AS reason) ended
         CROSS JOIN LATERAL (SELECT hagency_agent_v1.shared_executor_protocol_reason(
             a.executor_owner_user_id,a.executor_device_id,a.executor_generation,$4) AS reason) protocol

@@ -1111,6 +1111,8 @@ pub mod hagency_agent_v1 {
             last_polled_ms -> Int8,
             room_binding_id -> Nullable<Text>,
             room_binding_generation -> Nullable<Int8>,
+            control_revision -> Nullable<Int8>,
+            receipt_reason -> Nullable<Text>,
         }
     }
 
