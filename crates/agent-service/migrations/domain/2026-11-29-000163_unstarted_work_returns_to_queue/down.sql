@@ -4,12 +4,17 @@
 -- process's fence goes back to the form of migration 2026-11-28-000160
 -- (that of 2026-11-26-000156 with its warning), and the records already
 -- written keep the facts they have.
+--
+-- The guard on work starts keeps refusing work that was given back: it reads
+-- the kept record, so such work can never be started, whatever became of it,
+-- with or without this migration.
 DROP TRIGGER IF EXISTS fence_shared_release ON hagency_agent_v1.management_shared_runtimes;
 DROP FUNCTION IF EXISTS hagency_agent_v1.release_unstarted_shared_work();
 CREATE OR REPLACE FUNCTION hagency_agent_v1.fence_shared_unissued_work() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN
  IF NEW.started_at_ms IS NOT NULL AND OLD.started_at_ms IS NULL
- AND EXISTS(SELECT 1 FROM hagency_agent_v1.management_shared_work_refusals WHERE work_id=NEW.id)
+ AND (EXISTS(SELECT 1 FROM hagency_agent_v1.management_shared_work_refusals WHERE work_id=NEW.id)
+  OR EXISTS(SELECT 1 FROM hagency_agent_v1.management_shared_demand_released_bindings WHERE work_id=NEW.id))
  THEN RAISE EXCEPTION 'shared_work_definitively_not_started';END IF;
  RETURN NEW;
 END;$$;

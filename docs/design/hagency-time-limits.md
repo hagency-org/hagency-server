@@ -158,10 +158,11 @@ Before the start everything is redone:
   that process stopped, so the next message runs only after it, held or
   not. It ends with that message or that process: when the turn begins, at
   the process's fence (a Stop, the end of the reservation, the end of its
-  activity lease, the time bound once it goes silent), at its first work
-  poll after a pool Agent's period has turned (which ends work from the
-  earlier period) or after the message's 24 hours are over (which gives up
-  work never begun, below), or when a budget is applied to the Agent. So a
+  activity lease, the time bound once it goes silent), at its process's
+  first step (work poll, start or activity renewal) after a pool Agent's
+  period has turned (which ends work from the earlier period) or after the
+  message's 24 hours are over (which gives up work never begun, below), or
+  when a budget is applied to the Agent. So a
   process that keeps renewing its lease and never begins its message (one
   whose room key never arrives, for example) keeps the Agent's later
   messages waiting for at most that message's 24 hours; a Stop of the Agent
@@ -810,7 +811,9 @@ Going back:
   touch nothing of each other: a database that ran `000164` first applies
   `000163` out of version order to the same schema, and their down steps
   give the same schema in either order (Diesel runs the one of `000164`
-  first).
+  first). A test applies and reverts them in both orders and compares the
+  schemas
+  (`shared_demand_reoffer_migration_goes_back_in_either_order_and_keeps_given_back_work_unstarted`).
 - A database that ran an earlier draft of the re-offer, numbered
   `2026-11-28-000161`, lists that version with no migration behind it, and
   Diesel stops there on the way back. The draft made the changes that
@@ -953,10 +956,20 @@ Going back:
    never reported a process until the message's own time ends.
 3. **Then move the binary back**, to the reader release (rule 6) or a later
    one. Going further back needs every start that said `reoffers` finished
-   first: a computer sends a saved start again with its original bytes.
+   first: a computer sends a saved start again with its original bytes, a
+   retry's start included. A release before the reader refuses such a start
+   as a malformed request (`invalid_management_payload`) and records
+   nothing, and Hagency Desktop (#249) ends nothing on that refusal: it
+   sends the same bytes again at each pass, and the server keeps offering
+   the message as the Agent's oldest. So the cost of going back too early
+   is the Agent's queue: it holds behind that message until the message's
+   24 hours are over or the Agent is stopped, and no later message of the
+   Agent runs meanwhile. The messages after it are then offered, and their
+   starts do not carry `reoffers`, as that server does not list it.
 4. **The down migration of `2026-11-29-000163` later, if at all.** It
    removes the trigger that takes messages back, puts the four guards it
-   relaxed and the guard on work starts back as they were, and puts back
+   relaxed back as they were, keeps the guard on work starts refusing work
+   that was taken back (it reads the kept record), and puts back
    the fence record of `2026-11-28-000160` (its warning included) without
    the release counts and the stop source. It keeps the record of what was taken back
    (`management_shared_demand_released_bindings`), that table's guards, and

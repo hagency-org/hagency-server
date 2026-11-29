@@ -1218,6 +1218,159 @@ async fn shared_demand_binding_and_its_event_are_released_only_with_the_proof() 
     assert_eq!(released(&f, &work.id).await, 0);
 }
 
+const REOFFERS_UP: &str =
+    include_str!("../migrations/domain/2026-11-29-000163_unstarted_work_returns_to_queue/up.sql");
+const REOFFERS_DOWN: &str =
+    include_str!("../migrations/domain/2026-11-29-000163_unstarted_work_returns_to_queue/down.sql");
+const WORK_CAUSE_UP: &str =
+    include_str!("../migrations/domain/2026-11-30-000164_work_given_up_at_its_period/up.sql");
+const WORK_CAUSE_DOWN: &str =
+    include_str!("../migrations/domain/2026-11-30-000164_work_given_up_at_its_period/down.sql");
+/// Every function, trigger, column, constraint, index and relation of the
+/// agent schema, one line each, in a fixed order.
+const SCHEMA_OBJECTS: &str = "SELECT x AS value FROM (
+  SELECT 'function '||p.oid::regprocedure::text||' '||md5(pg_get_functiondef(p.oid)) AS x
+   FROM pg_proc p WHERE p.pronamespace='hagency_agent_v1'::regnamespace AND p.prokind IN ('f','p')
+  UNION ALL SELECT 'trigger '||t.tgrelid::regclass::text||' '||pg_get_triggerdef(t.oid)||' '||t.tgenabled::text
+   FROM pg_trigger t JOIN pg_class c ON c.oid=t.tgrelid
+   WHERE c.relnamespace='hagency_agent_v1'::regnamespace AND NOT t.tgisinternal
+  UNION ALL SELECT 'column '||table_name||'.'||column_name||' '||data_type||' '||is_nullable||' '||coalesce(column_default,'')
+   FROM information_schema.columns WHERE table_schema='hagency_agent_v1'
+  UNION ALL SELECT 'constraint '||conrelid::regclass::text||' '||conname||' '||pg_get_constraintdef(oid)
+   FROM pg_constraint WHERE connamespace='hagency_agent_v1'::regnamespace
+  UNION ALL SELECT 'index '||indexdef FROM pg_indexes WHERE schemaname='hagency_agent_v1'
+  UNION ALL SELECT 'relation '||relname::text||' '||relkind::text FROM pg_class
+   WHERE relnamespace='hagency_agent_v1'::regnamespace AND relkind IN ('r','v','m','S','p')
+ ) s ORDER BY x";
+async fn schema_objects(db: &mut AsyncPgConnection) -> Vec<String> {
+    sql_query(SCHEMA_OBJECTS)
+        .load::<Text1>(db)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|row| row.value)
+        .collect()
+}
+fn same_schema(before: &[String], after: &[String], step: &str) {
+    let only = |a: &[String], b: &[String]| {
+        a.iter()
+            .filter(|x| !b.contains(x))
+            .cloned()
+            .collect::<Vec<_>>()
+    };
+    assert!(
+        before == after,
+        "{step}: only before {:?}; only after {:?}",
+        only(before, after),
+        only(after, before)
+    );
+}
+/// The refusal of the guard on work starts when work `id` is started, with
+/// every other rule of the work table set aside (as if the work had somehow
+/// not been cancelled); `None` when the start would be taken. Undone after.
+async fn guarded_start(db: &mut AsyncPgConnection, id: &str) -> Option<String> {
+    db.batch_execute(
+        "SAVEPOINT guarded_start;
+         ALTER TABLE hagency_agent_v1.management_shared_work DISABLE TRIGGER USER;
+         ALTER TABLE hagency_agent_v1.management_shared_work ENABLE TRIGGER fence_shared_unissued_work",
+    )
+    .await
+    .unwrap();
+    let refused = sql_query(
+        "UPDATE hagency_agent_v1.management_shared_work SET started_at_ms=created_at_ms+1 \
+         WHERE id=$1 AND started_at_ms IS NULL",
+    )
+    .bind::<Text, _>(id)
+    .execute(db)
+    .await
+    .map_or_else(
+        |e| Some(e.to_string()),
+        |rows| {
+            assert_eq!(rows, 1, "the work is there, not started");
+            None
+        },
+    );
+    db.batch_execute("ROLLBACK TO SAVEPOINT guarded_start")
+        .await
+        .unwrap();
+    refused
+}
+
+/// Going back. Migrations 000163 and 000164 (main's record of work given up
+/// at its period) touch nothing of each other: applied in either order they
+/// give the same schema, each can run again, and their down steps give the
+/// same schema in either order. A database that has 000164 applies 000163 out
+/// of version order. And the down step of 000163 keeps the guard on work
+/// starts refusing work that was given back, as it keeps that record. All of
+/// it runs in one transaction that is rolled back.
+#[tokio::test]
+#[ignore = "requires dedicated PostgreSQL database via HAGENCY_AGENT_TEST_DATABASE_URL"]
+async fn shared_demand_reoffer_migration_goes_back_in_either_order_and_keeps_given_back_work_unstarted()
+ {
+    let (f, r, _admin, _a, m) = Box::pin(setup()).await;
+    let (d, _) = qualify(&f).await;
+    let stopped = attempts::stop(&f, &d, 201).await;
+    retain(&f, &r, &m, "back_down").await;
+    let (lost, issued, work, _) = given(&f, &m, &d, &stopped, true).await;
+    retry(
+        &f,
+        &lost,
+        &issued,
+        1,
+        attempts::result(&issued, "stopped", 220),
+    )
+    .await
+    .unwrap();
+    assert_eq!(released(&f, &work.id).await, 1);
+    let mut db = AsyncPgConnection::establish(&f.url).await.unwrap();
+    db.batch_execute("BEGIN").await.unwrap();
+    let current = schema_objects(&mut db).await;
+    let refused = |e: &Option<String>| {
+        e.as_deref()
+            .is_some_and(|e| e.contains("shared_work_definitively_not_started"))
+    };
+    assert!(refused(&guarded_start(&mut db, &work.id).await));
+    // Back past both, 000163 first, as by hand.
+    db.batch_execute(REOFFERS_DOWN).await.unwrap();
+    db.batch_execute(WORK_CAUSE_DOWN).await.unwrap();
+    let down = schema_objects(&mut db).await;
+    let has = |line: &str| down.iter().any(|x| x.starts_with(line));
+    assert!(has("relation management_shared_demand_released_bindings r"));
+    assert!(has(
+        "function hagency_agent_v1.shared_agent_serves(text,text,bigint)"
+    ));
+    assert!(!has(
+        "trigger hagency_agent_v1.management_shared_runtimes CREATE TRIGGER fence_shared_release"
+    ));
+    assert!(!has("column management_shared_work_expiries.cause"));
+    // The work that was given back still cannot start.
+    assert!(refused(&guarded_start(&mut db, &work.id).await));
+    // Up again as on a database that has main first: 000164, then 000163,
+    // and each once more.
+    for step in [WORK_CAUSE_UP, REOFFERS_UP, WORK_CAUSE_UP, REOFFERS_UP] {
+        db.batch_execute(step).await.unwrap();
+    }
+    same_schema(
+        &current,
+        &schema_objects(&mut db).await,
+        "000164 then 000163",
+    );
+    // Back in Diesel's order, 000164 first: the same schema.
+    db.batch_execute(WORK_CAUSE_DOWN).await.unwrap();
+    db.batch_execute(REOFFERS_DOWN).await.unwrap();
+    same_schema(&down, &schema_objects(&mut db).await, "down, 000164 first");
+    // Up in version order: the schema the database had.
+    db.batch_execute(REOFFERS_UP).await.unwrap();
+    db.batch_execute(WORK_CAUSE_UP).await.unwrap();
+    same_schema(
+        &current,
+        &schema_objects(&mut db).await,
+        "000163 then 000164",
+    );
+    db.batch_execute("ROLLBACK").await.unwrap();
+    assert_eq!(released(&f, &work.id).await, 1);
+}
+
 #[derive(QueryableByName)]
 struct Text1 {
     #[diesel(sql_type=Text)]
