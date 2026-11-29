@@ -300,10 +300,27 @@ async fn shared_protocol_scope_freshness_and_encrypted_pending_visibility() {
         .route_shared_event(&f.policy, &event, now_ms(), &matrix.gateway)
         .await
         .unwrap();
+    // A message of the pool Agent's manager in the Agent's own room: about
+    // the Agent if it mentions it, or if no one else is in the room. The
+    // server reads neither, so the row says only what it would be.
+    let candidate = |status: &Value, waiting: Value| {
+        let row = &status["executions"][0];
+        assert_eq!(
+            json!([
+                row["state"],
+                row["addressing"],
+                row["canSendAgain"],
+                row.get("reason")
+            ]),
+            json!(["addressing_unknown", "mention_or_direct", false, null]),
+            "{status}"
+        );
+        assert_eq!(row["ifMentioned"], waiting);
+    };
     let status = notice(&f, &f.outsider.p, &request.room_id).await;
-    assert_eq!(
-        status["executions"][0]["reason"],
-        "owner_daemon_update_required"
+    candidate(
+        &status,
+        json!({"state": "blocked", "reason": "owner_daemon_update_required"}),
     );
     assert!(status["executions"][0].get("body").is_none());
     assert_eq!(
@@ -316,15 +333,16 @@ async fn shared_protocol_scope_freshness_and_encrypted_pending_visibility() {
         .observe_shared_daemon_protocol(&f.owner.p, true)
         .await
         .unwrap();
-    assert_eq!(
-        notice(&f, &f.outsider.p, &request.room_id).await["executions"],
-        json!([])
+    // A daemon that can read it has not confirmed it yet.
+    candidate(
+        &notice(&f, &f.outsider.p, &request.room_id).await,
+        json!({"state": "pending", "reason": null}),
     );
     sql_query("UPDATE hagency_agent_v1.management_shared_executor_protocols SET observed_at_ms=1,expires_at_ms=2 WHERE device_id=$1")
         .bind::<Text,_>(f.owner.p.device_id.as_ref().unwrap()).execute(&mut db).await.unwrap();
-    assert_eq!(
-        notice(&f, &f.outsider.p, &request.room_id).await["executions"][0]["reason"],
-        "owner_daemon_unavailable"
+    candidate(
+        &notice(&f, &f.outsider.p, &request.room_id).await,
+        json!({"state": "blocked", "reason": "owner_daemon_unavailable"}),
     );
     f.domain
         .observe_shared_daemon_protocol(&f.owner.p, true)
@@ -332,9 +350,9 @@ async fn shared_protocol_scope_freshness_and_encrypted_pending_visibility() {
         .unwrap();
     sql_query("UPDATE hagency_agent_v1.management_shared_executor_protocols SET generation=generation+1 WHERE device_id=$1")
         .bind::<Text,_>(f.owner.p.device_id.as_ref().unwrap()).execute(&mut db).await.unwrap();
-    assert_eq!(
-        notice(&f, &f.outsider.p, &request.room_id).await["executions"][0]["reason"],
-        "owner_daemon_update_required"
+    candidate(
+        &notice(&f, &f.outsider.p, &request.room_id).await,
+        json!({"state": "blocked", "reason": "owner_daemon_update_required"}),
     );
     f.domain
         .observe_shared_daemon_protocol(&f.owner.p, true)
@@ -343,9 +361,9 @@ async fn shared_protocol_scope_freshness_and_encrypted_pending_visibility() {
     db.batch_execute("INSERT INTO hagency_agent_v1.sessions(id,user_id,token_hash,client_id,valid_until_ms) SELECT id||'_protocol_old',user_id,token_hash||'_protocol_old',client_id,valid_until_ms FROM hagency_agent_v1.sessions WHERE id=(SELECT session_id FROM hagency_agent_v1.management_shared_executor_protocols LIMIT 1)").await.unwrap();
     sql_query("UPDATE hagency_agent_v1.management_shared_executor_protocols SET session_id=session_id||'_protocol_old' WHERE device_id=$1")
         .bind::<Text,_>(f.owner.p.device_id.as_ref().unwrap()).execute(&mut db).await.unwrap();
-    assert_eq!(
-        notice(&f, &f.outsider.p, &request.room_id).await["executions"][0]["reason"],
-        "owner_daemon_update_required"
+    candidate(
+        &notice(&f, &f.outsider.p, &request.room_id).await,
+        json!({"state": "blocked", "reason": "owner_daemon_update_required"}),
     );
     f.domain
         .observe_shared_daemon_protocol(&f.owner.p, true)
