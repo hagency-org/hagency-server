@@ -1,8 +1,9 @@
 -- Back to permanent bindings. Messages that are waiting again stay waiting;
 -- the record of released bindings is kept, with its guards and the functions
 -- they use, because the bindings it replaced are gone. The record of a
--- process's fence goes back to the form of migration 2026-11-26-000156, and
--- the records already written keep the facts they have.
+-- process's fence goes back to the form of migration 2026-11-28-000160
+-- (that of 2026-11-26-000156 with its warning), and the records already
+-- written keep the facts they have.
 DROP TRIGGER IF EXISTS fence_shared_release ON hagency_agent_v1.management_shared_runtimes;
 DROP FUNCTION IF EXISTS hagency_agent_v1.release_unstarted_shared_work();
 CREATE OR REPLACE FUNCTION hagency_agent_v1.fence_shared_unissued_work() RETURNS trigger LANGUAGE plpgsql AS $$
@@ -94,7 +95,10 @@ BEGIN
   LEFT JOIN hagency_agent_v1.management_shared_controls c ON c.assignment_id=NEW.assignment_id
   LEFT JOIN hagency_agent_v1.management_agent_intents i ON i.request_id=a.request_id
   ON CONFLICT(runtime_id) DO NOTHING;
- EXCEPTION WHEN OTHERS THEN NULL;
+ EXCEPTION WHEN OTHERS THEN
+  -- Ids and the error's code only, as migration 2026-11-28-000160 has it:
+  -- an error's message can repeat values.
+  RAISE WARNING 'shared_runtime_fence_record_failed runtime=% assignment=% sqlstate=%',NEW.id,NEW.assignment_id,SQLSTATE;
  END;
  RETURN NEW;
 END;

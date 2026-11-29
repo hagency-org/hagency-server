@@ -415,47 +415,80 @@ async fn refresh(
     if h.state != "stopped" {
         return Ok(());
     }
-    if s.reoffers {
-        // An executor that takes messages back is waited for, whether or not
-        // the attempt had reported a process: with its evidence that the
-        // process stopped it may ask for the event to be retried (time-limit
-        // rule 3), and then start the retry. The wait is bounded, so a
-        // message never waits for an executor that does not come back.
-        if timeouts::reoffer_lapsed(db, &d.id, now).await? {
+    // The message waits for its executor: for the start of a retry it asked
+    // for; for an executor that takes messages back (time-limit rule 3),
+    // whether or not the attempt had reported a process, for its evidence
+    // that the process stopped, with which it may ask for the event to be
+    // retried; and for an attempt that never reported a process, stopped by
+    // the time bound, for the executor's evidence: not_started may still
+    // retry its event, and only the executor can prove it (ADR-193
+    // amendment). It is one wait, bounded once per message, so that a
+    // message never waits for an executor that does not come back
+    // (`timeouts::STOPPED_WAIT_MS`).
+    let waits = retries::offered(db, &d.id).await?.is_some()
+        || if s.reoffers {
+            timeouts::awaiting_evidence(db, h).await?
+        } else {
+            h.process_digest.is_none()
+                && h.activity_epoch == 0
+                && attempts::latest_evidence(db, &h.id, None).await?.is_none()
+        };
+    if waits {
+        if timeouts::wait_over(db, &d.id, now).await? {
             return end_wait(db, d, q).await;
         }
-        if retries::offered(db, &d.id).await?.is_some()
-            || timeouts::awaiting_evidence(db, h).await?
-        {
-            return Ok(());
-        }
-    } else {
-        if retries::offered(db, &d.id).await?.is_some() {
-            return Ok(());
-        }
-        // An attempt that never reported a process, stopped by the time
-        // bound, waits for the executor's evidence: not_started may still
-        // retry its event, and only the executor can prove it (ADR-193
-        // amendment).
-        if h.process_digest.is_none()
-            && h.activity_epoch == 0
-            && attempts::latest_evidence(db, &h.id, None).await?.is_none()
-        {
-            return Ok(());
-        }
+        return Ok(());
     }
     // Evidence that came without a request to retry ends the event: the
     // process had reported, or its executor proved the stop and did not ask
     // for the retry (`retry_not_requested`).
     block(db, d, q, "head_changed", "\"retry_not_requested\"").await
 }
+/// End a message whose wait for its executor is over. No turn of it began:
+/// it is not bound to a process, the one it was started for stopped, and
+/// work of it that a process gave back had not begun there. Its cause names
+/// the case refresh waited in: a message whose latest start said that its
+/// executor takes messages back ends by its wait (`retry_lapsed`), given
+/// back or not; any other waited for the evidence of an attempt that never
+/// reported a process, or for a retry asked for with it, and ends as never
+/// started (`never_started`). Either way its sender may send it again. Once
+/// a budget was applied to its Agent, it ends as every message the earlier
+/// protocol had started when the budget was applied (`budget_applied`, see
+/// block), which its status has read since then and the budget's queue
+/// records as it moves on.
+async fn end_wait(db: &mut AsyncPgConnection, d: &Demand, q: &Queued) -> Result<()> {
+    let reoffers = retries::latest_start(db, &d.id)
+        .await?
+        .is_some_and(|s| s.reoffers);
+    let cause = if reoffers {
+        "\"retry_lapsed\""
+    } else {
+        "\"never_started\""
+    };
+    block(db, d, q, "head_changed", cause).await
+}
+/// What the next poll would record for demand `id`, once its wait for its
+/// executor is over (`timeouts::wait_over`, checked again in refresh in
+/// this transaction): the time limits of its intake first, as the poll
+/// applies them, then its end. The queue then moves on.
+pub(super) async fn lapse(db: &mut AsyncPgConnection, id: &str, now: i64) -> Result<()> {
+    let d = load(db, id).await?;
+    let q = queued(db, &d.intake_id).await?;
+    intake::expire(db, &q.assignment_id, now).await?;
+    let q = queued(db, &d.intake_id).await?;
+    let Some(h) = head(db, &q.assignment_id).await? else {
+        return Ok(());
+    };
+    refresh(db, &d, &q, &h, now).await
+}
 /// The time bound stopped `runtime` without a work binding. If it reported a
 /// process, end the demand that started it now (as a later poll would), unless
 /// that start said its executor takes messages back: such a demand waits for
 /// the executor's evidence, a bounded time (see refresh). A v2 attempt that
-/// never reported a process keeps its demand for the executor's evidence:
-/// only that evidence may retry the event. A budget demand has no retry and
-/// ends now. Only a still-current, unbound, unblocked demand changes.
+/// never reported a process keeps its demand for the executor's evidence, a
+/// bounded time too: only that evidence may retry the event. A budget demand
+/// has no retry and ends now. Only a still-current, unbound, unblocked demand
+/// changes.
 pub(super) async fn interrupt(db: &mut AsyncPgConnection, runtime: &str) -> Result<()> {
     let v2 = sql_query("SELECT s.demand_id AS id FROM (SELECT demand_id,runtime_id FROM hagency_agent_v1.management_shared_demand_starts UNION ALL SELECT demand_id,runtime_id FROM hagency_agent_v1.management_shared_demand_retry_starts) s JOIN hagency_agent_v1.management_shared_demands d ON d.id=s.demand_id JOIN hagency_agent_v1.management_shared_intake q ON q.id=d.intake_id JOIN hagency_agent_v1.management_shared_runtimes r ON r.id=s.runtime_id WHERE s.runtime_id=$1 AND (r.process_digest IS NOT NULL OR r.activity_epoch>0) AND NOT hagency_agent_v1.shared_start_reoffers(s.demand_id,s.runtime_id) AND q.state='pending' AND NOT EXISTS(SELECT 1 FROM hagency_agent_v1.management_shared_demand_bindings b WHERE b.demand_id=d.id) AND NOT EXISTS(SELECT 1 FROM hagency_agent_v1.management_shared_demand_blocks k WHERE k.demand_id=d.id) AND EXISTS(SELECT 1 FROM hagency_agent_v1.management_shared_controls c WHERE c.assignment_id=q.assignment_id AND c.mode='running' AND c.revision=q.control_revision)")
         .bind::<Text, _>(runtime)
@@ -477,22 +510,6 @@ pub(super) async fn interrupt(db: &mut AsyncPgConnection, runtime: &str) -> Resu
         budget::terminal(db, &d, "head_changed").await?;
     }
     Ok(())
-}
-/// The bounded wait of a message given back has ended (see
-/// `timeouts::reoffer_lapsed`, checked again by the caller in this
-/// transaction): the event ends, and the queue moves on.
-pub(super) async fn lapse(db: &mut AsyncPgConnection, id: &str) -> Result<()> {
-    let d = load(db, id).await?;
-    let q = queued(db, &d.intake_id).await?;
-    end_wait(db, &d, &q).await
-}
-/// End a message given back whose wait is over. It ends by its wait
-/// (`retry_lapsed`), unless a budget was applied to its Agent since: then it
-/// ends as every message the earlier protocol had started when the budget
-/// was applied (`budget_applied`, see block), which its status has read
-/// since then and the budget's queue records as it moves on.
-async fn end_wait(db: &mut AsyncPgConnection, d: &Demand, q: &Queued) -> Result<()> {
-    block(db, d, q, "head_changed", "\"retry_lapsed\"").await
 }
 // Restriction remains effective when the feature is disabled; old linked
 // processes/work cannot fall back to legacy authority after Stop or rearming.
@@ -732,15 +749,15 @@ async fn start_refusal(
     if has_applied_budget(db, &w.request_id).await? {
         return Ok(Some("shared_budget_execution_required"));
     }
-    // A message given back whose wait is over gets no new attempt
-    // (`timeouts::REOFFER_GRACE_MS`): it ends at the next read or sweep.
+    // A message whose wait for its executor is over gets no new attempt
+    // (`timeouts::STOPPED_WAIT_MS`): it ends at the next read or sweep.
     if q.state != "pending"
         || q.expires_at_ms <= now
         || oldest(db, &q.assignment_id, q.control_revision)
             .await?
             .is_none_or(|v| v.id != q.id)
         || binding(db, &d.id).await?.is_some()
-        || timeouts::reoffer_lapsed(db, &d.id, now).await?
+        || timeouts::wait_over(db, &d.id, now).await?
     {
         return Ok(Some("shared_demand_not_current"));
     }

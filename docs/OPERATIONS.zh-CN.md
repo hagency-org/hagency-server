@@ -167,13 +167,13 @@ PostgreSQL runner 创建并删除专用随机测试库，不对现有业务库�
 - `matrix_readiness`：Matrix 工作之前的检查发现预留已不再有效（例如时间已到），且没有任何东西保留这个 Agent。`matrix_membership`：它的 Matrix 成员资格已被作废。`matrix_identity`：Agent 本身或它的房间和空间已与预留不符。`matrix_observation`：它的房间已不能再作为项目或资源池的房间读取。`matrix_pool_invitation`：资源池房间对服务的邀请被拒绝。
 - `executor_delivery`、`executor_result`、`executor_acknowledgement`、`assignment_read`：电脑收到命令、报告结果、得到确认或读取分配时，这个预留已经不再被保留。
 - `request_cancelled`：管理者取消了请求。
-- `ledger_replaced`：电脑的账本被替换。
+- `ledger_replaced`：电脑的账本被替换。仍在等待该电脑上资源池 Agent 的消息随之结束（`assignment_authority_changed`，与之后才到达的消息相同），发送者立即就能看到它已结束。
 
 数据库规则所做的收回没有 `source`，迁移 `2026-11-27-000158` 之前的服务器所做的收回也没有。该迁移的回退保留所有记录；回退期间新写的记录既没有 `source`，也没有这四个时间。
 
 资源池 Agent 的进程被作废（fenced）时，同样在 `hagency_agent_v1.management_shared_runtime_fences` 留下一条记录：`fenced_at_ms`；`cause` 为 `dependency`（数据库规则所为：Agent 被停止，或它的预留被收回）或 `service`（服务所为：发现租约已过期，或超时兜底放弃了该进程）；以及 `facts`。预留的记录在 `source` 中写明是服务的哪一部分作废了它；与之对应，进程的记录在 `stopSource` 中写明是谁结束了该进程：`computer` 表示它的电脑报告了停止，`time_bound` 表示服务器的超时兜底放弃了它，`server` 表示服务或数据库规则的其他决定。紧挨着它，`released` 记下该进程有几条消息被放回队列，`releaseFailed` 记下有几条满足放回条件却未能放回（这三项从迁移 `2026-11-28-000161` 起才有）。其余的 `facts` 为 `stateBefore`、`stopped`、`leaseEndedMsAgo`（作废时活动租约已过期多久；为负表示租约当时还有时间，即原因不是租约）、`startWindowEndedMsAgo`、`controlMode`、`assignmentState`、`reservationFenced`，以及该进程已拿到但从未开始的消息数（`workNeverStarted`）和结果未知的消息数（`workUnknown`）。据此可以判断是哪个时限结束了一次运行。迁移 `2026-11-26-000156` 的回退只停止写入这两类新记录，已有记录保留。
 
-进程在轮次开始之前就结束时，它拿到的消息只有在 `[management]` 下设置了 `enable_shared_demand_reoffers` 时才会被放回队列并再次提供（[Agent 执行的时限](design/hagency-time-limits.md) 规则 3）。该开关默认关闭，并且只在需求重试的各开关都打开时生效；它关闭时需求重试照常工作。只有在能读取电脑 `reoffers` 字段的版本已经上线之后才打开它。消息只有在其 Agent 能为它服务时才会被放回：判断规则与聊天状态决定是否向发送者提供“再次发送”的规则相同（预留仍然有效且未到期、执行端的账本未被替换、Agent 正在运行并且是该房间已验证的成员；`shared_agent_serves()`），并且只在该 Agent 没有已应用的预算时；停止（Stop）不会放回任何消息。打开期间，发现接口列出 `shared-demand-retry-v2`，服务只按 ID 和原因记录日志：每条被放回的消息（`message given back to the queue at its process's fence`），以及每条未能放回的消息：一条警告 `message could not be given back to the queue; it ends as before`，带该消息的 `demand` 和 `work` ID、它的进程（`runtime`）以及 SQLSTATE（`kind` 为 `release_failed`；若查找这类消息本身失败，则为 `release_search_failed`，只带进程）。这样的消息随后照旧结束，其进程的作废记录在 `releaseFailed` 中计入它。无论开关是否打开，被放回的消息之后若被队列在未开始轮次的情况下结束，也会记一行（`message that was given back to the queue ended`，原因取自它的阻止记录：`retry_lapsed`、`retry_not_requested`、`retry_exhausted`、`reoffer_unsupported`、`retry_unsupported`、`time_bound_stopped`、`budget_applied` 或 `head_changed`）；被停止或过期的消息与任何等待中的消息一样结束，不记这一行。回退时：先关闭开关并重启服务；等到不再有消息在等待一个会收回消息的执行端（它的进程声明了这一点并已结束，消息被放回过或从未交给它），即下面的查询返回 0。无论开关是否打开，每条都会在其有界的等待结束时、几分钟内结束；较旧的程序则会一直等待执行端的证据，直到消息自己的时限结束：
+进程在轮次开始之前就结束时，它拿到的消息只有在 `[management]` 下设置了 `enable_shared_demand_reoffers` 时才会被放回队列并再次提供（[Agent 执行的时限](design/hagency-time-limits.md) 规则 3）。该开关默认关闭，并且只在需求重试的各开关都打开时生效；它关闭时需求重试照常工作。只有在能读取电脑 `reoffers` 字段的版本已经上线之后才打开它。消息只有在其 Agent 能为它服务时才会被放回：判断规则与聊天状态决定是否向发送者提供“再次发送”的规则相同（预留仍然有效且未到期、执行端的账本未被替换、Agent 正在运行并且是该房间已验证的成员；`shared_agent_serves()`），并且只在该 Agent 没有已应用的预算时；停止（Stop）不会放回任何消息。打开期间，发现接口列出 `shared-demand-retry-v2`，服务只按 ID 和原因记录日志：每条被放回的消息（`message given back to the queue at its process's fence`），以及每条未能放回的消息：一条警告 `message could not be given back to the queue; it ends as before`，带该消息的 `demand` 和 `work` ID、它的进程（`runtime`）以及 SQLSTATE（`kind` 为 `release_failed`；若查找这类消息本身失败，则为 `release_search_failed`，只带进程）。这样的消息随后照旧结束，其进程的作废记录在 `releaseFailed` 中计入它。无论开关是否打开，被放回的消息之后若被队列在未开始轮次的情况下结束，也会记一行（`message that was given back to the queue ended`，原因取自它的阻止记录：`retry_lapsed`、`retry_not_requested`、`retry_exhausted`、`reoffer_unsupported`、`retry_unsupported`、`time_bound_stopped`、`budget_applied` 或 `head_changed`）；被停止或过期的消息与任何等待中的消息一样结束，不记这一行。回退时：先关闭开关并重启服务；等到不再有消息在其进程结束后仍等待执行端（被放回过的消息、进程声明会收回消息却在拿到它之前就已结束的消息，以及尝试从未报告过进程的消息），即下面的查询返回 0。无论开关是否打开，每条都会在它唯一一次有界的等待结束时、几分钟内结束。较旧的程序会立即结束进程已报告过（被放回过的消息也在其中）且尚未打开重试的消息，不等执行端可能仍会请求的重试；早于迁移 `2026-11-28-000160` 的程序还会一直等待从未报告进程的启动的证据，直到消息自己的时限结束：
 
 ```sql
 SELECT count(*) FROM hagency_agent_v1.management_shared_intake q
@@ -186,7 +186,6 @@ JOIN LATERAL (
   ) x ORDER BY retry DESC LIMIT 1) s ON true
 JOIN hagency_agent_v1.management_shared_runtimes r ON r.id = s.runtime_id
 WHERE q.state = 'pending' AND r.state = 'stopped'
-  AND hagency_agent_v1.shared_start_reoffers(d.id, r.id)
   AND NOT EXISTS (SELECT 1 FROM hagency_agent_v1.management_shared_demand_bindings b WHERE b.demand_id = d.id)
   AND NOT EXISTS (SELECT 1 FROM hagency_agent_v1.management_shared_demand_blocks k WHERE k.demand_id = d.id);
 ```
@@ -205,6 +204,8 @@ JOIN hagency_agent_v1.management_shared_intake q ON q.id = d.intake_id
 WHERE (f.facts::jsonb ->> 'releaseFailed')::bigint > 0
   AND w.started_at_ms IS NULL;
 ```
+
+记录从不妨碍它所记的收回：写不进时，收回照常进行，只是没有记录。从迁移 `2026-11-28-000160` 起，数据库此时会在自己的日志里写一条警告，只写 ID 和错误的 SQLSTATE，不写别的：预留为 `agent_fence_record_failed intent=… request=… sqlstate=…`，进程为 `shared_runtime_fence_record_failed runtime=… assignment=… sqlstate=…`。服务看不到这些警告（它的数据库驱动不转交），请在 PostgreSQL 服务器日志中查找；按默认的 `log_min_messages`，警告会写入该日志。迁移 `2026-11-28-000161` 重建进程的这条规则时保留同样的警告，它的回退恢复 `000160` 的规则。`000160` 的回退恢复原来的做法：这类错误不再留下警告。
 
 离线未开始请求的期限由 `queue.event_ttl_ms` 配置，默认 24 小时，范围 1 秒至 30 天，按可信 AS 入站时间计时，路由重试不延长。发给资源池 Agent 的消息不受此项影响，固定等待 24 小时（见 [Agent 执行的时限](design/hagency-time-limits.md)（英文））。过期请求不能领取、ACK 或开始新的模型/工具动作；已开始任务的已知原结果仍须核验当前权限后结算及发送，unknown 与成本保留不自动释放。设备 poll 必须指定 `bindingId`，只领取明确启动的 Room。发现所有者成员资格或关联失效、傀儡被移除后，撤销受影响 binding 并递增 generation，进入 leaving 并在确认实际退群后 left；重新加入不自动恢复，需显式重新绑定/采纳，旧 dispatch 不复活。发送还核验傀儡当前 `m.room.message` power level；已观测撤权的旧回复不会在恢复权限后自动发送。
 
@@ -230,6 +231,14 @@ leaving，实际 Matrix 退群确认后成为 left。后台也检查 suspended�
 和错误码），这一轮记为失败（`shared_attempt_timeouts_failed`），下一轮再试。
 执行端的尝试轮询也会在自己的事务里先以同样方式放弃该电脑上无消息的进程：放弃失败的
 那个进程以同一行日志记录、单独回滚，轮询继续进行。
+同一轮还会结束在进程未开始轮次就结束后仍等待电脑的资源池消息（时限规则 3）：启动被放弃时进程
+从未报告过的消息，以及启动时声明其电脑会收回消息的消息。两者都只等待一次、且有界：从进程被放弃起
+180 秒（若电脑之后才首次请求重试，则从该请求起 180 秒）。届时仍在等待电脑的报告、或等待它所请求
+的重试启动的消息就此结束：以"从未开始"（`never_started`）结束；若其启动声明电脑会收回
+消息，则以等待结束（`retry_lapsed`）结束；若其 Agent 已应用预算，则两者都因该预算结束
+（`budget_applied`）。只要其 Agent 还能为新消息服务，发送者就可以再发一次。某条
+消息结束失败时记入日志（`Shared message wait bound failed`，带需求 ID 和错误码），这一轮
+同样记为失败。
 
 SIGTERM 先停止领取新工作，内部 Matrix listener 继续处理已领取的上传/发送，
 最多排空 35 秒并保存原回执，再优雅停止 HTTP 与 Pasion。Compose 停机宽限为

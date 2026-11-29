@@ -88,9 +88,16 @@ async fn open(
     }
     let q = queued(db, &d.intake_id).await?;
     let now = clock(db).await?;
-    // A message given back whose wait is over ends now, as a read or the
-    // sweep would end it, and nothing is opened for it.
-    if timeouts::reoffer_lapsed(db, &d.id, now).await? {
+    // A message whose wait for its executor is over ends now, as the sweep
+    // would end it: by the time limits of its intake first (its 24 hours or
+    // its period end it as `event_expired`), then by its wait. Nothing is
+    // opened for it.
+    if timeouts::wait_over(db, &d.id, now).await? {
+        intake::expire(db, &q.assignment_id, now).await?;
+        let q = queued(db, &d.intake_id).await?;
+        if q.state != "pending" {
+            return Ok(());
+        }
         return end_wait(db, d, &q).await;
     }
     let Ok(w) = authorize(db, p, &q, server, now, true).await else {

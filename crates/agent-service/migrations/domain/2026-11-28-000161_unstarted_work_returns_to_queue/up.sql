@@ -24,16 +24,18 @@
 -- process stopped, and only where its start would be accepted. An executor
 -- that reports the stop without asking ends the message at its next poll; one
 -- that does not come back for it, or for the retry it asked for, ends it
--- through a time bound kept by the server (`REOFFER_GRACE_MS`, the block
--- payload `retry_lapsed`). So does a budget change applied to the Agent
+-- through a time bound kept by the server (`STOPPED_WAIT_MS`, the one wait
+-- of a message whose process stopped before its turn; the block payload
+-- `retry_lapsed`). So does a budget change applied to the Agent
 -- since: the message is no longer offered.
 --
 -- The proof is the server's record and one premise. A start is recorded only
 -- for a process with a live lease, a fence ends the lease, and writes are
 -- serialized; work given back can never be started (the work-start guard
--- below). The premise: an executor begins a turn only when the answer to its
--- start request says that the start was recorded now. Then a fenced process
--- whose work has no start never began that work.
+-- below). The premise: a turn begins only for a start the server recorded
+-- for this work, under this process's activity lease; the executor takes an
+-- earlier record only after its own ask of the same attempt got no answer.
+-- Then a fenced process whose work has no start never began that work.
 --
 -- Four guards made a binding permanent. Each is relaxed for exactly this
 -- proven case and nothing else, and the guard on work starts is tightened.
@@ -376,8 +378,10 @@ BEGIN
  RETURN NEW;
 END;$$;
 
--- The record of a process's fence (migration 2026-11-26-000156) also says
--- who ended the process and what became of the work it had not begun.
+-- The record of a process's fence (migrations 2026-11-26-000156 and
+-- 2026-11-28-000160, whose warning on a record that cannot be written it
+-- keeps) also says who ended the process and what became of the work it had
+-- not begun.
 -- `stopSource`: `computer` when its computer reported the stop (the stop or
 -- not-started receipt recorded with this fence), `time_bound` when the
 -- server's time bound gave the process up (the service names the process in
@@ -421,7 +425,10 @@ BEGIN
   LEFT JOIN hagency_agent_v1.management_shared_controls c ON c.assignment_id=NEW.assignment_id
   LEFT JOIN hagency_agent_v1.management_agent_intents i ON i.request_id=a.request_id
   ON CONFLICT(runtime_id) DO NOTHING;
- EXCEPTION WHEN OTHERS THEN NULL;
+ EXCEPTION WHEN OTHERS THEN
+  -- Ids and the error's code only, as migration 2026-11-28-000160 has it:
+  -- an error's message can repeat values.
+  RAISE WARNING 'shared_runtime_fence_record_failed runtime=% assignment=% sqlstate=%',NEW.id,NEW.assignment_id,SQLSTATE;
  END;
  RETURN NEW;
 END;

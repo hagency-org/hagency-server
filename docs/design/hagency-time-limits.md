@@ -113,8 +113,9 @@ nothing is running on that client yet.
 The line between the two is **the start of the turn**: the record the server
 makes, at the computer's request and before the Agent's program is given the
 message, that work on it begins. The rule rests on one premise about the
-computer: it starts the turn only when the answer to its request says that
-the record was made now.
+computer: a turn begins only for a start the server recorded for this work,
+under this process's activity lease; the computer takes an earlier record
+only after its own ask of the same attempt got no answer.
 
 Before the start everything is redone:
 
@@ -174,19 +175,31 @@ that the earlier process stopped, and before it asks for its next message.
 The server never hands a message to a computer a second time unasked: a
 computer that did not ask has its own record of that message, and would
 refuse it. Nor does a message wait for a computer that does not come back.
-Its wait has one bound, counted once: 3 minutes after the later of the end of
-the grace before its first process is given up (see the table below) and the
-computer's first request to run it again. A message that is waiting for its
-computer when the bound has passed ends then, and no new attempt is started
-for it after that; later attempts do not move the bound. That end is one
-that a write records (`retry_lapsed`): the sweep, the demand poll and the
-work poll, or the computer's request for a retry records it once the bound
-has passed, and a start of the retry is refused from the bound on. The status never works it out from the clock, so it is
-read as soon as it is recorded, with no claim window added (an end that a
-poll recorded, below); until then the message reads as waiting. Its own
-time and its period end a message taken back as any waiting message, one
-claim window late in the status. An attempt that
-started in time and then ends without its turn ends the message at once. A
+A message waits for its computer after its process stopped without its turn
+in two cases, under one rule: its attempt never reported a process, and the
+computer may still report it as `not_started`; or its start said that the
+computer takes messages back, and the computer may still report the stop,
+whether or not the process had reported. Either report may ask for the
+event to be run again, and then the message waits for that retry's start.
+The wait has one bound, counted once from the message's first process: 3
+minutes after the later of the end of the grace before that process is
+given up (see the table below) and the computer's first request to run it
+again. A message that is waiting for its computer when the bound has passed
+ends then, and no new attempt is started for it after that; later attempts
+do not move the bound. A message that was given to a process is never ended
+so. That end is one that a write records: the sweep, the demand poll and
+the work poll, or the computer's request for a retry records it once the
+bound has passed, and a start of the retry is refused from the bound on.
+It names its case: a message whose start said that its computer takes
+messages back ends by its wait (`retry_lapsed`), any other as never started
+(`never_started`), and either reads `budget_applied` once a budget was
+applied to its Agent (below). The status never works it out from the
+clock, so it is read as soon as it is recorded, with no claim window added
+(an end that a poll recorded, below); until then the message reads as
+waiting. Its own time and its period end a message taken back as any
+waiting message, one claim window late in the status. An attempt that
+started in time is not ended while it runs; if it then ends without its
+turn, the message ends at once. A
 computer that does not take messages back never reads one that was taken
 back: for it the message ends, as before. Three kinds of start are therefore
 not tried again and end the message: any failed start of an Agent with an
@@ -220,9 +233,13 @@ Agent they own), or in the thread when the read names one, so a thread's
 read lists its own 16. Each message comes with every Agent's row of it, so
 that no message is listed, nor offered, for only some of its Agents; a
 message that waits for a computer that can read it (an encrypted one)
-counts among the 16 as well. An older message is not offered by that read.
-Hagency Desktop keeps what an earlier read offered of a message that a
-later read does not list. The server takes a message
+counts among the 16 as well, and is listed in its thread too (Matrix keeps
+a message's thread outside its ciphertext). An older message is not offered
+by that read. Hagency Desktop keeps the offers of the latest read of each
+scope (the room, or one of its threads): a later read of the same scope
+replaces them, and so drops an offer of a message that it no longer lists;
+a later read of another scope replaces what they say only of the messages
+it lists. The server takes a message
 back only from an Agent that serves by this same rule, and only while no
 budget was applied to it. The rule is written once, in the database
 (`shared_agent_serves()`), the reservation's time included; the status also
@@ -234,8 +251,10 @@ Every message that ended without a turn ends the same way for this rule,
 whichever record ended it: work that was given to a process that never
 began it, a message that was stopped while it waited or arrived while the
 Agent was stopped, one whose start failed for good (for an Agent with an
-applied budget too), one that was taken back and then ended, one blocked on
-usage (below), and one that waited out its 24 hours or its period. The status derives that end when it is read, from every record that
+applied budget too), one whose start the computer did not report on in
+time and one that was taken back and then ended (both above), one that was
+waiting when its Agent's executor ledger was replaced, one blocked on usage
+(below), and one that waited out its 24 hours or its period. The status derives that end when it is read, from every record that
 can end a message, and writes nothing: a message whose time is over reads as
 ended before any poll has recorded it, one claim window (30 s) after its
 time is over. A poll binds a message only while its own clock is before
@@ -321,14 +340,17 @@ Beside its state and reason, a row of the status says:
   has one taken back while it waits to be offered again. A message of the
   earlier protocol that ended while it waited has the cause its block
   records: `head_changed` (a later process took the Agent's queue),
+  `never_started` (its computer did not report on a start whose process
+  never reported, or did not start the retry it asked for, in time),
   `retry_not_requested` (its process stopped, and its computer reported
   that without asking for a retry, or the process had reported before it
   stopped), `time_bound_stopped` (the server's time bound gave up its
   process, which had reported), `retry_exhausted`, `retry_unsupported`,
   `usage_unrepresentable`, `budget_applied` (a budget was applied to the
   Agent after the message had started: read so from then on, whether the
-  budget's queue or a block records the end), and, for one taken back,
-  `retry_lapsed` or `reoffer_unsupported`. Its state stays `blocked` and
+  budget's queue or a block records the end), and, for one whose computer
+  takes messages back, `retry_lapsed` (its computer did not come back for
+  it in time) or `reoffer_unsupported`. Its state stays `blocked` and
   its reason `head_changed` for each of them but `usage_unrepresentable`
   (above), and a computer reads the demand's state `head_changed`: those
   are what computers and Hagency Desktop read. Of these values Hagency
@@ -339,18 +361,27 @@ Beside its state and reason, a row of the status says:
   (`agentMxid`). The client sends the copy to the Agent the row names, so
   a row without that ID offers nothing.
 - `notOfferedBecause`: present only on a row of the reader's own message
-  that ended without a turn and whose copy could run, when nothing but
-  its Agent keeps it from being offered; `canSendAgain` is then false. Its
-  value is `agent_unnamed` when the row has no Matrix ID for the Agent;
-  otherwise `agent_stopped` when the Agent does not run (it was stopped,
-  or waits to be started); otherwise `agent_unavailable` (its assignment
-  ended, its reservation does not stand, its executor's ledger was
-  replaced, or it is not a verified member of the room). A row without
-  the field is offered, or is not offered for the message itself (it has
-  not ended, or a copy could not run), or is read by someone who did not
-  send the message. The field says no more than that: whether an Agent is
-  available is the server's decision, not worked out by a client from the
-  facts behind it, and which check failed stays with the Agent's owner.
+  that ended without a turn and is not offered, in two cases;
+  `canSendAgain` is then false. When a copy could not run because of the
+  message's allowance, whatever its Agent, the value is
+  `allowance_spent`: it was blocked on allowance, and either no budget is
+  applied and the Agent's known use in its period still covers its
+  reservation's tokens, or the budget it was blocked under is still the
+  applied one and its period has not turned. A copy would wait for the
+  same allowance; it can be sent again once the period turns or a budget
+  is applied. Otherwise, when a copy could run and nothing but its Agent
+  keeps it from being offered, the value is `agent_unnamed` when the row
+  has no Matrix ID for the Agent; otherwise `agent_stopped` when the
+  Agent does not run (it was stopped, or waits to be started); otherwise
+  `agent_unavailable` (its assignment ended, its reservation does not
+  stand, its executor's ledger was replaced, or it is not a verified
+  member of the room). A row without the field is offered, or is not
+  offered for the message itself (it has not ended, or a copy could not
+  run after a block on usage, which `endReason` names), or is read by
+  someone who did not send the message. The field says no more than that:
+  whether an Agent is available is the server's decision, not worked out
+  by a client from the facts behind it, and which check failed stays with
+  the Agent's owner.
 - `viewerCanReview`: present only on a row whose outcome is unknown
   (`unknown` or `reply_unknown`). True when the reader manages the Agent,
   or administers its project or its pool: the rule by which the review of
@@ -497,7 +528,7 @@ own (see "Bringing the re-offer into service, and back").
 | Token refresh | as soon as a proof has lost 10 s of the window, at most once a minute for that reason; and always when a proof has 20 s or less left | — | computer |
 | Local session of the daemon | 60 s, reused while 30 s are left, at most 16 at a time | bounds a request | computer |
 | Grace before a silent process is given up | 180 s after the end of its last lease or start window, or after its last recorded step when that is later. The server gives such processes up in the background and in its computer's attempt polls; in both, one it cannot give up is logged and does not hold back the others | recovery | server |
-| How long a message taken back from a process waits for its computer | 180 s after that grace ends for its first process, or after the computer first asked for its retry when that is later; counted once per message, so later attempts do not extend it, and an attempt started before then that ends without its turn ends the message at once | recovery | server |
+| How long a message waits for its computer after its process stopped without its turn (its attempt never reported a process, or its start said that the computer takes messages back) | 180 s after that grace ends for its first process, or after the computer first asked for its retry when that is later; one wait for both cases, counted once per message, so later attempts do not extend it, and an attempt started before then that ends without its turn ends the message at once. Then it ends as never started (`never_started`), or by its wait (`retry_lapsed`) when its start said that the computer takes messages back, and the next message is offered (rule 3) | recovery | server |
 | A tool request waiting for its sender's answer | as long as the computer asks, 120 s at most | bounds a request | computer, capped by the server |
 | A worker's declaration of what it can run | trusted for 300 s | — | server |
 | A reservation for one encryption exchange | 15 s, of which 12 s are for the exchange | offered | server |
@@ -529,9 +560,9 @@ renewal offers (7 days).
 | 1. Held follows the window | the session and Agent execution leases do. Activity leases are still 30 s; following the window is in review (#97), and renewing them early enough for it to matter is in review in Hagency Desktop (#243, #251) |
 | 6. A window over 30 s only for a client that says it can hold one | implemented: granted only through `x-hagency-authorization-window-v2-ms`; the first header gives 30 s |
 | 1. Offered keeps 30 s | holds today for every start command, ticket and poll |
-| 3. A start that was never claimed is tried again | implemented (demand retries, `shared-demand-retry-v1`) |
-| 3. A process that ended before the turn began is tried again | implemented on the server (migration `2026-11-28-000161`, `shared-demand-retry-v2`), off unless the operator sets `enable_shared_demand_reoffers`, for a computer that says, in each demand start and read, that it takes messages back (`reoffers`): the message is a waiting message again at the fence, a retry is opened by the evidence that the process stopped, a message whose computer does not come back for it ends after one bound counted from its first process (`retry_lapsed`), and while a process holds a message before its turn the next one is not offered. A computer says it from the Hagency Desktop change that is in review; an earlier daemon does not, and for it the message ends as before |
-| 3. A message that ended without a turn can be sent again | implemented. Every message that ended without a turn (one given to a process that never began it, one that was stopped while it waited, one that arrived while the Agent was stopped, one that waited out its 24 hours or its period, one whose start failed for good, also for an Agent with an applied budget, one taken back that then ended, and one blocked on usage) says whether its reader can send it again (`canSendAgain`: the reader sent it, a copy could run, the Agent can serve a new message, and the row names it; see rule 3), which record ended it (`endReason`, present only then: for example `never_started`, `explicit_stop`, `event_expired` (also for one blocked on allowance once its time was over), `head_changed`, `retry_not_requested`, `retry_exhausted`, `budget_applied`, `usage_unrepresentable` or, for one taken back, `retry_lapsed`; the list is under `endReason` above), and, to its sender only, why it is not offered when nothing but its Agent stands in the way (`notOfferedBecause`: `agent_stopped`, `agent_unavailable` or `agent_unnamed`). A row whose outcome is unknown says whether its reader may review the Agent's original task records (`viewerCanReview`). The status lists the reader's 16 newest messages, each with every Agent's row. Hagency Desktop names the Agent in the room from the row's `agentMxid` and offers the sender "Send again" where `canSendAgain` is true |
+| 3. A start that was never claimed is tried again | implemented (demand retries, `shared-demand-retry-v1`). A message whose computer does not report on such a start in time ends as never started (see the table of time limits) |
+| 3. A process that ended before the turn began is tried again | implemented on the server (migration `2026-11-28-000161`, `shared-demand-retry-v2`), off unless the operator sets `enable_shared_demand_reoffers`, for a computer that says, in each demand start and read, that it takes messages back (`reoffers`): the message is a waiting message again at the fence, a retry is opened by the evidence that the process stopped, a message whose computer does not come back for it ends after the same one bound as a start that never reported a process, counted from its first process (`retry_lapsed`), and while a process holds a message before its turn the next one is not offered. A computer says it from the Hagency Desktop change that is in review; an earlier daemon does not, and for it the message ends as before |
+| 3. A message that ended without a turn can be sent again | implemented. Every message that ended without a turn (one given to a process that never began it, one that was stopped while it waited, one that arrived while the Agent was stopped, one that waited out its 24 hours or its period, one whose start failed for good, also for an Agent with an applied budget, one taken back that then ended, one whose computer did not report on its start in time, and one blocked on usage) says whether its reader can send it again (`canSendAgain`: the reader sent it, a copy could run, the Agent can serve a new message, and the row names it; see rule 3), which record ended it (`endReason`, present only then: for example `never_started`, `explicit_stop`, `event_expired` (also for one blocked on allowance once its time was over), `head_changed`, `retry_not_requested`, `retry_exhausted`, `budget_applied`, `assignment_authority_changed` (its Agent's executor ledger was replaced while it waited), `usage_unrepresentable` or, for one whose computer takes messages back, `retry_lapsed`; the list is under `endReason` above), and, to its sender only, why it is not offered when its allowance or nothing but its Agent stands in the way (`notOfferedBecause`: `allowance_spent`, `agent_stopped`, `agent_unavailable` or `agent_unnamed`). A row whose outcome is unknown says whether its reader may review the Agent's original task records (`viewerCanReview`). The status lists the reader's 16 newest messages, each with every Agent's row. Hagency Desktop names the Agent in the room from the row's `agentMxid` and offers the sender "Send again" where `canSendAgain` is true |
 | 4. Three classes of failure on the computer | in review in Hagency Desktop |
 | 5. A lease ends when the server's lease ends | in review in Hagency Desktop |
 | 5. The wall clock only ends a lease early | holds for a ticket and a start window. Not yet for the session's proof: Hagency Desktop refuses a proof that comes without a date it can read when the proof's end lies more than 31 s away on its wall clock, which a clock behind by more than a second makes of every such proof under the default window (rule 5); in review in Hagency Desktop (#246). Not yet for the activity lease: its store still refuses an activity lease that reads longer than allowed by the wall clock, which a slow clock makes of every fresh lease; in review in Hagency Desktop (#243, #251). Not yet for the Agent execution lease, which Hagency Desktop reads without the answer's date (rule 5); in review in Hagency Desktop (#246) |
@@ -570,7 +601,10 @@ Each of these is a bound that was looked at and left, with its reason.
   that process's next work poll ends it without a turn (`cancelled`, which
   the status reads as `never_started`, as for work given to a process that
   never began it), and an acknowledgement or a start of it is refused
-  (`shared_work_definitively_not_started`). Only the budget's process is
+  (`shared_work_definitively_not_started`). A released Hagency Desktop, up
+  to 0.5.0-rc.19, ends its run on that refusal as on any refused step of a
+  run: it stops the process, reports the stop, and asks for nothing of that
+  run again. Only the budget's process is
   held to the budget's head and ceiling. Work that had begun is left alone:
   its end is unknown, and it is never run again.
 - **A block on usage is not settled.** A message that the computer blocked
@@ -636,6 +670,15 @@ Going back:
   down leaves a record without `source` and without the times that had
   ended. A server that names its fences runs on such a database unchanged:
   the earlier rule does not read the name. Its up step can run again.
+- The down migration of `2026-11-28-000160` puts back the record rules of
+  `000158` (for a reservation) and `000156` (for a process): a record that
+  cannot be written is again dropped without the warning. The fences and
+  the records are unchanged, and its up step can run again.
+- A message that the wait for its computer ended (rule 3) is ended by an
+  ordinary block (`head_changed`, whose cause `never_started` or
+  `retry_lapsed` is its payload), and a message that a replaced ledger ended is blocked as one
+  that arrived after it. An older binary reads both as ended; it waits
+  again up to a message's 24 hours for a computer that does not report.
 - Migration `2026-11-26-000154`, which comes with activity leases that follow
   the window (in review, #97), has a lower number than `000155` and `000156`. A
   database that already has those applies it out of version order, because
@@ -681,21 +724,25 @@ Going back:
    retry was asked for (`retry_not_requested`). A retry that was already
    opened may still be started; if that process also ends before its turn, the
    message ends as for any start, as before.
-2. **Let those answers settle**: until no message still waits for a
-   computer that takes messages back, whether it was taken back or its
-   process stopped before it was given the message. Each one ends by its
-   bound (the table above), on or off, so this takes minutes; the
-   operations guide's query counts them by the bound's own condition. An
-   older binary would wait for such a message's evidence until its own
-   time ends.
+2. **Let those answers settle**: until no message still waits for its
+   computer after its process stopped (rule 3): one taken back, one whose
+   process said that its computer takes messages back and stopped before
+   it was given the message, and one whose attempt never reported a
+   process. Each one ends by its one bound (the table above), on or off,
+   so this takes minutes; the operations guide's query counts them by the
+   bound's own condition. An older binary would end at once a message whose
+   process had reported (one taken back among them) and for which no retry
+   was opened yet, without the retry its computer may still ask for; one older than migration
+   `2026-11-28-000160` would also wait for the evidence of a start that
+   never reported a process until the message's own time ends.
 3. **Then move the binary back**, to the reader release (rule 6) or a later
    one. Going further back needs every start that said `reoffers` finished
    first: a computer sends a saved start again with its original bytes.
 4. **The down migration of `2026-11-28-000161` later, if at all.** It
    removes the trigger that takes messages back, puts the four guards it
    relaxed and the guard on work starts back as they were, and puts back
-   the fence record of `2026-11-26-000156` without the release counts and
-   the stop source. It keeps the record of what was taken back
+   the fence record of `2026-11-28-000160` (its warning included) without
+   the release counts and the stop source. It keeps the record of what was taken back
    (`management_shared_demand_released_bindings`), that table's guards, and
    the functions `shared_work_never_began()`, `shared_start_reoffers()`,
    `shared_agent_serves()` and `shared_agent_budget_applied()`, which that
