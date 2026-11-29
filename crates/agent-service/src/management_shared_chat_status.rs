@@ -6,6 +6,15 @@ struct ChatStatus {
     #[diesel(sql_type = Text)]
     payload: String,
 }
+/// A row of an encrypted message never admitted, and whether its message
+/// is one that takes no place among the 16 (`query`).
+#[derive(QueryableByName)]
+struct Candidate {
+    #[diesel(sql_type = Text)]
+    payload: String,
+    #[diesel(sql_type = Bool)]
+    unread: bool,
+}
 #[derive(QueryableByName)]
 struct Shown {
     #[diesel(sql_type = Text)]
@@ -19,6 +28,7 @@ struct Assignment {
     id: String,
 }
 
+use super::super::super::e2ee::CANDIDATE_KEPT_MS;
 use crate::identity::CLAIM_WINDOW_MS;
 use crate::management_pool_types::budget_state;
 
@@ -63,6 +73,30 @@ async fn addressee(db: &mut AsyncPgConnection, id: &str) -> Result<Option<String
     .await
     .optional()?
     .map(|x| x.id))
+}
+
+/// Where the two periods of a message to the Agent of assignment `id` began
+/// as of `at` (0: it has none), each Agent's read once (`read`): the Agent's
+/// own, in which the message is answered, and that of the reservation a copy
+/// of it would meet (its `addressee`), by which whether a copy could run is
+/// read.
+async fn starts(
+    db: &mut AsyncPgConnection,
+    read: &mut std::collections::HashMap<String, (i64, i64)>,
+    id: &str,
+    at: i64,
+) -> Result<(i64, i64)> {
+    use super::super::super::intake::period_start;
+    if let Some(starts) = read.get(id) {
+        return Ok(*starts);
+    }
+    let own = period_start(db, id, at).await?;
+    let copy = match addressee(db, id).await? {
+        Some(x) if x != id => period_start(db, &x, at).await?,
+        _ => own,
+    };
+    read.insert(id.to_owned(), (own, copy));
+    Ok((own, copy))
 }
 
 /// Whether the Agent of a row (assignment `a`) can serve a new message in the
@@ -159,48 +193,34 @@ pub(super) async fn query(
     let mut periods = std::collections::HashMap::new();
     let mut shown_rows = serde_json::Map::new();
     for s in shown {
-        let starts = match periods.get(&s.assignment_id) {
-            Some(starts) => *starts,
-            None => {
-                use super::super::super::intake::period_start;
-                let own = period_start(db, &s.assignment_id, ended_before).await?;
-                let copy = match addressee(db, &s.assignment_id).await? {
-                    Some(x) if x != s.assignment_id => period_start(db, &x, ended_before).await?,
-                    _ => own,
-                };
-                periods.insert(s.assignment_id, (own, copy));
-                (own, copy)
-            }
-        };
-        shown_rows.insert(s.id, json!([starts.0, starts.1]));
+        let (own, copy) = starts(db, &mut periods, &s.assignment_id, ended_before).await?;
+        shown_rows.insert(s.id, json!([own, copy]));
     }
     // Whether the reservation a copy would meet stands, for the Agents of the
     // messages above and of the encrypted ones that wait or waited for a
-    // daemon (below).
+    // daemon (below), whose records are kept for seven days.
     let encrypted: Vec<String> = sql_query(
         "SELECT DISTINCT c.assignment_id AS id FROM hagency_agent_v1.management_shared_e2ee_candidates c \
          JOIN hagency_agent_v1.management_shared_assignments a ON a.id=c.assignment_id \
-         WHERE c.payload::jsonb->>'room_id'=$1 \
+         WHERE c.payload::jsonb->>'room_id'=$1 AND c.received_at_ms>$4 \
            AND (a.executor_owner_user_id=$2 OR c.payload::jsonb->>'sender_mxid'=$3)",
     )
     .bind::<Text, _>(room)
     .bind::<Text, _>(&p.user_id)
     .bind::<Text, _>(&p.mxid)
+    .bind::<BigInt, _>(now - CANDIDATE_KEPT_MS)
     .load::<Assignment>(db)
     .await?
     .into_iter()
     .map(|c| c.id)
     .collect();
-    // For the encrypted messages, where the period of the reservation a copy
-    // would meet began (0: it has none), read as for the others above.
-    let mut copy_starts = serde_json::Map::new();
+    // For the encrypted messages, the same two periods: their Agent's own,
+    // which ends one that still waits as it ends one in the clear, and that
+    // of the reservation a copy would meet.
+    let mut candidate_starts = serde_json::Map::new();
     for id in &encrypted {
-        use super::super::super::intake::period_start;
-        let start = match addressee(db, id).await? {
-            Some(x) => period_start(db, &x, ended_before).await?,
-            None => period_start(db, id, ended_before).await?,
-        };
-        copy_starts.insert(id.clone(), json!(start));
+        let (own, copy) = starts(db, &mut periods, id, ended_before).await?;
+        candidate_starts.insert(id.clone(), json!([own, copy]));
     }
     let mut standing = Vec::new();
     let mut read = std::collections::HashSet::new();
@@ -495,7 +515,7 @@ pub(super) async fn query(
     .bind::<Array<Text>, _>(standing.clone())
     .bind::<BigInt, _>(ended_before)
     .load::<ChatStatus>(db).await?;
-    let mut values = rows
+    let values = rows
         .into_iter()
         .map(|r| decode(&r.payload).map(present))
         .collect::<Result<Vec<_>>>()?;
@@ -517,7 +537,22 @@ pub(super) async fn query(
     // such messages, each with every Agent's row. Matrix keeps a message's
     // thread outside its ciphertext, so a candidate has its thread root, read
     // as an admitted message's is: its row names it, and a read of that
-    // thread lists it.
+    // thread lists it. Its record is kept for seven days, and it is listed
+    // while it is kept, never after that (`CANDIDATE_KEPT_MS`, whether or
+    // not a later message has deleted it yet).
+    //
+    // A candidate leaves the list once a computer of its Agent's owner has
+    // read it. One that no such computer may ever read stays for its seven
+    // days: its Agent did not run when it arrived, or was stopped since, or
+    // its reservation is fenced for good (`unread`). The crypto poll hands a
+    // candidate out only while its Agent runs and its reservation stands,
+    // and an Agent run again after a stop is given a new device, which has
+    // no keys for messages sent before it existed: its computer leaves such
+    // a candidate unread. A message whose rows are all such candidates takes
+    // no place among the 16, so that while an Agent of the room is stopped,
+    // messages about no Agent do not push the others out; the newest 16 of
+    // them are listed besides. A message with any other row, a candidate
+    // that may still be read or one admitted, counts among the 16.
     //
     // A candidate that was never admitted waits (`pending`, or `blocked`
     // with the reason an owner's daemon that cannot read it gives) while it
@@ -528,8 +563,9 @@ pub(super) async fn query(
     // Agent did not run (`paused`, with `manual_start_required` or
     // `paused_at_receipt`; `cancelled`, with `before_running_intent`, when
     // the run began after it arrived), its Agent was stopped since
-    // (`cancelled`, with `explicit_stop`), its 24 hours are over (`expired`,
-    // with `event_expired`), or its reservation is fenced for good
+    // (`cancelled`, with `explicit_stop`), its 24 hours or its Agent's period
+    // are over (`expired`, with `event_expired`; a message is answered in the
+    // period it arrived in), or its reservation is fenced for good
     // (`blocked`, with `assignment_authority_changed`). It is listed so while
     // its record is kept, and offered again by the rule of every other
     // message, its Agent read as above and also only where that Agent's
@@ -537,11 +573,12 @@ pub(super) async fn query(
     // of the reservation it reaches: it is not offered while that reservation
     // has no applied budget and the Agent's known use in its period covers
     // its tokens, as the demand poll would block the copy before offering it
-    // (`allowance_spent`). The end of its 24 hours is read one claim window
-    // late, as the end of a message's time is above: a confirmation that
-    // admits it commits within that window of reading its clock.
+    // (`allowance_spent`). The end of its 24 hours, and of its period, is read
+    // one claim window late, as the end of a message's time is above: a
+    // confirmation that admits it commits within that window of reading its
+    // clock.
     let candidates=sql_query(r#"
-        WITH listed AS (SELECT c.event_id, c.received_at_ms, jsonb_build_object(
+        WITH listed AS (SELECT c.event_id, c.received_at_ms, unread.never AS unread, jsonb_build_object(
             'agentId',a.agent_id,'agentMxid',mx.puppet_mxid,
             'roomId',c.payload::jsonb->>'room_id',
             'eventId',c.event_id,
@@ -566,24 +603,36 @@ pub(super) async fn query(
         FROM hagency_agent_v1.management_shared_e2ee_candidates c
         JOIN hagency_agent_v1.management_shared_assignments a ON a.id=c.assignment_id
         LEFT JOIN hagency_agent_v1.management_agent_matrix mx ON mx.assignment_id=a.id
-        -- Where the period of the reservation a copy would meet began.
-        CROSS JOIN LATERAL (SELECT coalesce(($8::jsonb->>a.id)::bigint,0) AS copy_start) periods
+        -- Where its Agent's own period began, and that of the reservation a
+        -- copy would meet (0: it has none).
+        CROSS JOIN LATERAL (SELECT coalesce(($8::jsonb->a.id->>0)::bigint,0) AS own_start,
+            coalesce(($8::jsonb->a.id->>1)::bigint,0) AS copy_start) periods
         LEFT JOIN hagency_agent_v1.management_shared_controls control ON control.assignment_id=a.id
+        -- Its Agent was stopped since it arrived: it does not run now, or its
+        -- run control is not the one it arrived under (only a stop and a
+        -- later run change it; a candidate an older binary made, which has no
+        -- revision, is read by whether its run began after the message
+        -- arrived).
+        CROSS JOIN LATERAL (SELECT coalesce(control.mode IS DISTINCT FROM 'running'
+            OR control.revision<>c.control_revision
+            OR (c.control_revision IS NULL AND control.running_since_ms>=c.received_at_ms),
+            false) AS since) stopped
         -- Its end, the first that holds. It arrived while its Agent did not
         -- run, and was given its end then (`receipt_reason`). Its Agent was
-        -- stopped since: it does not run now, or its run control is not the
-        -- one it arrived under (only a stop and a later run change it; a
-        -- candidate an older binary made, which has no revision, is read by
-        -- whether its run began after the message arrived). A message in
-        -- the clear that waits is ended at the stop itself, and keeps that
-        -- end. Its 24 hours are over. Its reservation is fenced for good.
-        -- Admission gives it the same end (`intake.rs`).
+        -- stopped since. A message in the clear that waits is ended at the
+        -- stop itself, and keeps that end. Its 24 hours, or its Agent's
+        -- period, are over. Its reservation is fenced for good. Admission
+        -- gives it the same end (`intake.rs`).
         CROSS JOIN LATERAL (SELECT CASE WHEN c.receipt_reason IS NOT NULL THEN c.receipt_reason
-            WHEN control.mode IS DISTINCT FROM 'running' OR control.revision<>c.control_revision
-                OR (c.control_revision IS NULL AND control.running_since_ms>=c.received_at_ms)
-                THEN 'explicit_stop'
-            WHEN c.received_at_ms<=$7-86400000 THEN 'event_expired'
+            WHEN stopped.since THEN 'explicit_stop'
+            WHEN c.received_at_ms<=$7-86400000 OR c.received_at_ms<periods.own_start
+                THEN 'event_expired'
             WHEN a.state='fenced' THEN 'assignment_authority_changed' END AS reason) ended
+        -- No computer of its Agent's owner has read it, and none may ever:
+        -- its Agent did not run when it arrived, was stopped since, or its
+        -- reservation is fenced for good.
+        CROSS JOIN LATERAL (SELECT c.state='pending'
+            AND (c.receipt_reason IS NOT NULL OR stopped.since OR a.state='fenced') AS never) unread
         CROSS JOIN LATERAL (SELECT hagency_agent_v1.shared_executor_protocol_reason(
             a.executor_owner_user_id,a.executor_device_id,a.executor_generation,$4) AS reason) protocol
         -- Its sender is the Agent's manager, in the Agent's own room of its
@@ -618,7 +667,7 @@ pub(super) async fn query(
                     FROM hagency_agent_v1.management_agent_intents ri
                     WHERE ri.request_id=addressee.request_id), false) AS allowance
         ) copy_blocked
-        WHERE c.payload::jsonb->>'room_id'=$3 AND c.state<>'ignored'
+        WHERE c.payload::jsonb->>'room_id'=$3 AND c.state<>'ignored' AND c.received_at_ms>$9
             AND ($5::text IS NULL OR coalesce(c.payload::jsonb->>'thread_root',c.event_id)=$5)
             AND (a.executor_owner_user_id=$1 OR c.payload::jsonb->>'sender_mxid'=$2)
             AND NOT EXISTS(SELECT 1 FROM hagency_agent_v1.management_shared_intake i
@@ -628,23 +677,42 @@ pub(super) async fn query(
             AND (ended.reason IS NOT NULL OR c.room_binding_id IS NULL OR EXISTS(
                 SELECT 1 FROM hagency_agent_v1.shared_room_memberships b
                 WHERE b.binding_id=c.room_binding_id AND b.binding_generation=c.room_binding_generation))
+        ), messages AS (
+            -- A message whose rows are all candidates no computer may ever
+            -- read, and that has no admitted row this reader is shown (any
+            -- the query above may list, so that this cut and that one agree),
+            -- takes no place among the 16; the newest 16 such are listed
+            -- besides.
+            SELECT event_id, max(received_at_ms) AS received_at_ms, bool_and(unread) AND NOT EXISTS(
+                SELECT 1 FROM hagency_agent_v1.management_shared_intake i
+                JOIN hagency_agent_v1.management_shared_assignments ia ON ia.id=i.assignment_id
+                WHERE i.event_id=listed.event_id AND i.event_payload::jsonb->>'room_id'=$3
+                  AND ($5::text IS NULL OR coalesce(i.event_payload::jsonb->>'thread_root', i.event_id)=$5)
+                  AND (ia.executor_owner_user_id=$1 OR i.event_payload::jsonb->>'sender_mxid'=$2)
+            ) AS unread
+            FROM listed GROUP BY event_id
         ), newest AS (
-            SELECT event_id FROM listed GROUP BY event_id
-            ORDER BY max(received_at_ms) DESC, event_id DESC LIMIT 16
+            SELECT event_id, unread FROM (SELECT event_id, unread, row_number() OVER (
+                PARTITION BY unread ORDER BY received_at_ms DESC, event_id DESC) AS place
+                FROM messages) m
+            WHERE place<=16
         )
-        SELECT listed.payload FROM listed JOIN newest USING (event_id)
+        SELECT listed.payload, newest.unread FROM listed JOIN newest USING (event_id)
     "#.replace("{serves}", &SERVES
         .replace("{room}", "$3")
         .replace("{standing}", "$6")))
         .bind::<Text,_>(&p.user_id).bind::<Text,_>(&p.mxid).bind::<Text,_>(room)
         .bind::<BigInt,_>(now).bind::<Nullable<Text>,_>(thread)
         .bind::<Array<Text>,_>(standing).bind::<BigInt,_>(ended_before)
-        .bind::<Text,_>(Value::Object(copy_starts).to_string())
-        .load::<ChatStatus>(db).await?;
+        .bind::<Text,_>(Value::Object(candidate_starts).to_string())
+        .bind::<BigInt,_>(now - CANDIDATE_KEPT_MS)
+        .load::<Candidate>(db).await?;
+    // Whether each row's message is one that takes no place among the 16.
+    let mut values: Vec<(bool, Value)> = values.into_iter().map(|v| (false, v)).collect();
     for row in candidates {
-        values.push(present(decode(&row.payload)?));
+        values.push((row.unread, present(decode(&row.payload)?)));
     }
-    values.sort_by(|a, b| {
+    values.sort_by(|(_, a), (_, b)| {
         b["receivedAtMs"]
             .as_i64()
             .cmp(&a["receivedAtMs"].as_i64())
@@ -652,9 +720,13 @@ pub(super) async fn query(
     });
     // At most 16 messages, the newest first, each with every row of it: a
     // message is never listed for only some of its Agents, here where the
-    // messages that wait for a daemon to read them meet the others.
-    let mut messages: Vec<String> = Vec::new();
-    values.retain(|row| {
+    // messages that wait for a daemon to read them meet the others. Besides
+    // them, at most the 16 newest of the messages that no computer may ever
+    // read (above). All rows of a message are of one kind: a message with an
+    // admitted row the reader is shown is never of the second.
+    let (mut messages, mut unread): (Vec<String>, Vec<String>) = Default::default();
+    values.retain(|(never, row)| {
+        let messages = if *never { &mut unread } else { &mut messages };
         let event = row["eventId"].as_str().unwrap_or_default();
         if messages.iter().any(|m| m == event) {
             return true;
@@ -665,7 +737,7 @@ pub(super) async fn query(
         messages.push(event.to_owned());
         true
     });
-    Ok(values)
+    Ok(values.into_iter().map(|(_, row)| row).collect())
 }
 
 /// The row as its reader is shown it: whether they may send its message
@@ -699,6 +771,11 @@ fn present(mut value: Value) -> Value {
     let review = value
         .as_object_mut()
         .and_then(|v| v.remove("viewerCanReview"));
+    // Its sender has sent it again to this Agent, by their own word, and it
+    // ended without a turn: only an offer is withdrawn by that word. A record
+    // made while the message waits says nothing until it ends: what it says
+    // of a message that then runs, or replies, would not be true.
+    let sent_again = sent_again && end.is_some();
     // All that an offer needs but its Agent: the reader sent the
     // message, it ended without a turn, and a copy sent now could run.
     let offerable = sender && copy_runs && end.is_some();
@@ -706,9 +783,8 @@ fn present(mut value: Value) -> Value {
     // Matrix ID: a row without one offers nothing.
     let named = value["agentMxid"].is_string();
     value["canSendAgain"] = json!(offerable && named && available && !sent_again);
-    // Its sender has sent it again to this Agent, by their own word: it is
-    // offered no more, and nothing more is said of why. Only its sender can
-    // say so, and only they are told.
+    // A message sent again is offered no more, and nothing more is said of
+    // why. Only its sender can say so, and only they are told.
     if sender && sent_again {
         value["sentAgain"] = json!(true);
     }

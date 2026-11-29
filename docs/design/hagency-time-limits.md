@@ -180,16 +180,33 @@ After acceptance:
   waits, and the budget queue records its end on the message as well as in
   its own record. The status reads the budget queue's end before the
   message's own record, so a message that an older server ended again later
-  reads as the queue ended it. One end is worked out rather than recorded:
-  that of a message blocked on allowance (`budget_blocked`), whose record
-  is its block, which no later end changes. The status reads its end, when
-  it is read, in a fixed order: its room binding gone
-  (`room_authority_changed`), its 24 hours or its period over
-  (`event_expired`), its Agent stopped (`explicit_stop`), its reservation
-  fenced for good (`assignment_authority_changed`). Its reason can
-  therefore change between reads, to one earlier in that order: a message
-  whose reservation was fenced reads `assignment_authority_changed`, and
-  `event_expired` once its 24 hours or its period are over.
+  reads as the queue ended it. An end no poll has recorded yet is read all
+  the same (the status works it out, below). A stop ends what still waits
+  (migration `000119`), and first records the ends that a poll would record
+  at that moment: the budget queue's, its room binding gone, its 24 hours
+  or its period over. So a stop ends only the messages that still wait,
+  and never turns an end the status already read into its own. Two ends
+  are worked out rather than recorded. One is that of a message blocked on
+  allowance (`budget_blocked`), whose record is its block, which no later
+  end changes. The status reads its end, when it is read, in a fixed order:
+  its room binding gone (`room_authority_changed`), its 24 hours or its
+  period over (`event_expired`), its Agent stopped (`explicit_stop`), its
+  reservation fenced for good (`assignment_authority_changed`). Its reason
+  can therefore change between reads, to one earlier in that order: a
+  message whose reservation was fenced reads
+  `assignment_authority_changed`, and `event_expired` once its 24 hours or
+  its period are over. The other is that of an encrypted message that no
+  computer has admitted yet (a candidate, below), whose record holds only
+  the run control it arrived under. Its end is read in the order admission
+  gives it: its Agent did not run when it arrived (the reason given then),
+  its Agent was stopped since (`explicit_stop`), its 24 hours or its period
+  are over (`event_expired`), its reservation is fenced for good. A stop
+  after its 24 hours or its period were over therefore turns its reason
+  from `event_expired` into `explicit_stop`; what its sender is offered is
+  the same (nothing, `agent_stopped`, while the Agent is stopped). Keeping
+  the first end would need the moment of the first stop after the message
+  arrived, and its Agent's period then, for each such message; the server
+  keeps neither.
 - **Work that was accepted and never began** when its process ended is the one
   case this design leaves open. The owner's policy is that what is confirmed
   not to have run is run again without anyone asking. The confirmation exists:
@@ -238,7 +255,22 @@ After acceptance:
     thread is its own event ID) still lists it, and once the computer has
     read them, also past their 24 hours (below), those about no Agent are
     set aside and leave the 16. An older message is not offered by that
-    read. Hagency Desktop keeps the offers of the latest
+    read. A computer may never read some of them: those for an Agent that
+    did not run when they arrived or was stopped since (a computer is given
+    a message to read only while its Agent runs, and an Agent run again
+    after a stop has a new device, which has no keys for the messages sent
+    before it existed: Hagency Desktop then leaves such a message unread),
+    and those for a reservation fenced for good. A message whose rows are
+    all such unread ones takes no place among the 16; the read lists the
+    newest 16 of them besides, so a read lists at most 32 messages. So while
+    an Agent of the room is stopped, or waits to be started, messages about
+    no Agent leave the 16 once the computers of the Agents that run have
+    read them, as they do in a room without such an Agent. The cost: a
+    message about the stopped Agent alone, which the server cannot tell
+    from one about no Agent, is listed only while it is among the newest 16
+    of them (a read of its own thread still lists it), and a message that
+    a running Agent's computer cannot decrypt keeps its place among the 16
+    for its seven days. Hagency Desktop keeps the offers of the latest
     read of each scope (the room, or one of its threads): a later read of
     the same scope replaces them, and so drops an offer of a message that it
     no longer lists; a later read of another scope replaces what they say
@@ -260,39 +292,41 @@ After acceptance:
     does, it reads `agent_retired`.
   - An encrypted message that waits for a computer that can read it is not
     yet a message of the Agent's: its record is a candidate, kept for every
-    verified member Agent of its room whatever its run control, as a
-    message in the clear is kept for each. The candidate records the run
-    control it arrived under (migration `2026-11-30-000165`), and the
-    message ends at the step at which a message in the clear ends, and
-    reads so before the owner's computer has read it. One that arrived
-    while its Agent did not run ended then: `paused` (`paused_at_receipt`,
-    or `manual_start_required` for an Agent that waits to be started), or
+    verified member Agent of its room whatever its run control, as a message
+    in the clear is kept for each. The candidate records the run control it
+    arrived under (migration `2026-11-30-000165`), and the message ends at
+    the step at which a message in the clear ends, and reads so before the
+    owner's computer has read it. One that arrived while its Agent did not
+    run ended then: `paused` (`paused_at_receipt`, or
+    `manual_start_required` for an Agent that waits to be started), or
     `cancelled` (`before_running_intent`) when its Agent's run began after
     it arrived. One whose Agent was stopped while it waited ended at the
-    stop (`cancelled`, `explicit_stop`), also once the Agent runs again:
-    its run control is then not the one it arrived under, and only a stop
-    and a later run change that. One that waited out its 24 hours ends
-    then, read one claim window late as above, and is listed as `expired`
-    (`event_expired`); one whose reservation is fenced for good ends at
-    once, as above. Its record is kept for seven days, and the status lists
-    it while it is kept, never after that; only the candidates still within
-    their 24 hours count against a room's capacity, whatever their Agent's
-    run control. The owner's computer is given a candidate to read only
-    while its Agent runs, and then for as long as its record is kept: it
-    admits one about the Agent with the end above, if it has one, and sets
-    one about no Agent aside. A message admitted with an end never runs, so
-    only one read within its 24 hours, whose Agent has run since it
-    arrived, can run. A copy can run (it is a new message), so its sender
-    is offered to send it again by the rule of every other message, and
-    only while the Agent's computer can now read an encrypted message. For
-    an Agent that waits to be started, what its manager can do is start
-    it: the message itself is never run, as in the clear, and its sender
-    is then offered to send it again. Whether the message is about the
-    Agent is in its ciphertext, which the server does not read, so its row
-    says what it would be if it is, and how a client tells (`addressing`,
-    below). It is listed while it waits as well: within its 24 hours, while
-    its room binding stands and until the owner's computer has found it is
-    not about the Agent.
+    stop (`cancelled`, `explicit_stop`), also once the Agent runs again: its
+    run control is then not the one it arrived under, and only a stop and a
+    later run change that. One that waited out its 24 hours, or whose
+    Agent's period has turned since it arrived (a message is answered in the
+    period it arrived in), ends then, read one claim window late as above,
+    and is listed as `expired` (`event_expired`); one whose reservation is
+    fenced for good ends at once, as above. Its record is kept for seven
+    days, and the status lists it while it is kept, never after that, also
+    while no later message has deleted the record yet; only the candidates
+    still within their 24 hours count against a room's capacity, whatever
+    their Agent's run control. The owner's computer is given a candidate to
+    read only while its Agent runs, and then for as long as its record is
+    kept: it admits one about the Agent with the end above, if it has one,
+    and sets one about no Agent aside. A message admitted with an end never
+    runs, so only one read within its 24 hours and its period, whose Agent
+    has run since it arrived, can run. A copy can run (it is a new message),
+    so its sender is offered to send it again by the rule of every other
+    message, and only while the Agent's computer can now read an encrypted
+    message. For an Agent that waits to be started, what its manager can do
+    is start it: the message itself is never run, as in the clear, and its
+    sender is then offered to send it again. Whether the message is about
+    the Agent is in its ciphertext, which the server does not read, so its
+    row says what it would be if it is, and how a client tells
+    (`addressing`, below). It is listed while it waits as well: within its
+    24 hours, while its room binding stands and until the owner's computer
+    has found it is not about the Agent.
   - An Agent without periods has no turn that lifts a block on allowance
     (below).
 
@@ -387,12 +421,16 @@ After acceptance:
     to that Agent (`sentAgain`, below). The client sends the copy to the
     Agent the row names, so a row without that ID offers nothing.
   - `sentAgain`: true, on its sender's row only, once the sender has
-    recorded that they sent the message again to the row's Agent. The row
-    is then offered no more (`canSendAgain`, and `canSendAgainIfMentioned`
+    recorded that they sent the message again to the row's Agent and the
+    message has ended without a turn (it has an `endReason`). The row is
+    then offered no more (`canSendAgain`, and `canSendAgainIfMentioned`
     below, are false) and has no `notOfferedBecause`; the copy has a row
     of its own. Every device of the sender reads it, also one that has not
     yet loaded the copy, so a second device does not offer the message
-    again. See "Recording a message sent again" below.
+    again. A record made while the message waits says nothing, and changes
+    nothing, until the message ends: a message that then runs, or replies,
+    is not said to have been sent again. See "Recording a message sent
+    again" below.
   - `notOfferedBecause`: present only on a row of the reader's own message
     that ended without a turn and is not offered, in three cases, the first
     that holds; `canSendAgain` is then false. When no reservation of its
@@ -497,8 +535,21 @@ After acceptance:
   sender who records a copy that was never sent only withdraws offers made
   to themselves: only the sender is shown `sentAgain`, and nothing else of
   the message, of its rows or of any other reader's offers changes. The
-  records (`management_shared_sent_again`, migration `2026-11-30-000166`)
-  refer to no other table.
+  server records a message whatever its state, also one that still waits,
+  as the client may have sent a copy of it anyway: such a record is shown,
+  and withdraws the offer, only once the message has ended without a turn
+  (`sentAgain`, above). No execution reads the record: a message that waits
+  runs as it would without it. A client posts each copy it still knows of
+  again after a restart; a request that would record nothing new (each
+  Agent it may be recorded for has the record already) is answered from a
+  read, without the domain writer, so such posts do not wait behind, or
+  hold up, the renewals of running work. The records
+  (`management_shared_sent_again`, migration `2026-11-30-000166`) refer to
+  no other table, and are kept without end, as the message's own rows are:
+  a message in the clear is listed for as long as it is among its reader's
+  16 newest, whatever its age, and would be offered again if its record
+  were gone. Nothing deletes them; the table grows by one row for each
+  message and Agent a sender sends again (see `docs/OPERATIONS.md`).
 
 ### 4. A check that cannot be made is not a refusal
 
@@ -662,7 +713,7 @@ back").
 | A waiting message at the turn of a pool's period | ended as expired (`event_expired`): a message is answered in the period it arrived in. One blocked on allowance ends the same way. One blocked on usage has ended already, with or without an applied budget (rule 3); from the turn on, its sender can send it again. The status reads this end when it is read, one claim window (30 s) after the turn, whether or not a poll has recorded it (none records it for a blocked message: no poll offers it again). Work given to a process that had not begun it is given up at the first step of that process after the turn that could begin it, its work poll, a start or a renewal of its activity lease, and reads as expired too (rule 3) | recovery | server |
 | Attempts for one message | the first and at most 3 more | recovery | server |
 | How long a message waits for its computer after an attempt that never reported a process was given up | 180 s after that, or after the computer's first request for a retry when that is later; once per message. Then it ends as never started (`never_started`) and the next message is offered (rule 3) | recovery | server |
-| How long a message waits for an Agent | 24 h, fixed (not `queue.event_ttl_ms`, which is for an owner's own Agents), read like the period's end: the status shows the message as expired one claim window (30 s) after its time is over, whether or not a poll has recorded it. A message blocked on usage does not wait (rule 3). An encrypted message never admitted is listed as expired after its 24 hours while its record is kept, seven days, and its owner's computer, reading it then, admits it so: it never runs (rule 3). Work given to a process that never began it is given up at the first step of that process after its message's 24 hours that could begin it, its work poll, a start or a renewal of its activity lease, and the message reads as expired (rule 3) | recovery | server |
+| How long a message waits for an Agent | 24 h, fixed (not `queue.event_ttl_ms`, which is for an owner's own Agents), read like the period's end: the status shows the message as expired one claim window (30 s) after its time is over, whether or not a poll has recorded it. A message blocked on usage does not wait (rule 3). An encrypted message never admitted is listed as expired after its 24 hours, or once its Agent's period has turned, while its record is kept, seven days, and its owner's computer, reading it then, admits it so: it never runs (rule 3). Work given to a process that never began it is given up at the first step of that process after its message's 24 hours that could begin it, its work poll, a start or a renewal of its activity lease, and the message reads as expired (rule 3) | recovery | server |
 
 What must stay ordered:
 
@@ -689,7 +740,7 @@ renewal offers (7 days).
 | 6. A window over 30 s only for a client that says it can hold one | implemented: granted only through `x-hagency-authorization-window-v2-ms`; the first header gives 30 s |
 | 1. Offered keeps 30 s | holds today for every start command, ticket and poll |
 | 3. A failed start is tried again | implemented for a start that never reported a process (demand retries); see rule 3 for the three that are not. A message whose computer does not report on such a start in time ends as never started (see the table of time limits) |
-| 3. Accepted work that never began is run again | open decision, see rule 3. Today it is not run again. The server reads the field by which a computer would say that it takes such a message back (`reoffers`) and acts on nothing in it (rule 6). Its status has the reason `never_started` and names the Agent. Every message that ended without a turn (this one, one that was stopped while it waited, one that arrived while the Agent was stopped, one that waited out its 24 hours or its period, one whose start failed for good, also for an Agent with an applied budget, one blocked on usage) says whether its reader can send it again (`canSendAgain`: the reader sent it, a copy could run, the Agent can serve a new message, and the row names it; see rule 3), which record ended it (`endReason`, present only then: for example `never_started`, `explicit_stop`, `event_expired` (also for one blocked on allowance once its time was over), `head_changed`, `retry_exhausted`, `assignment_authority_changed` (its Agent's executor ledger was replaced while it waited) or `usage_unrepresentable`), and, to its sender only, why it is not offered when no reservation of its Agent is left, its allowance, or nothing but its Agent stands in the way (`notOfferedBecause`: `agent_retired`, `allowance_spent`, `allowance_spent_no_period`, `agent_stopped`, `agent_unavailable` or `agent_unnamed`). The row of an encrypted message that was never admitted says only what it would say if the message is about its Agent (`addressing`, `ifMentioned`, `canSendAgainIfMentioned`; rule 3), also of one that arrived while its Agent was stopped or waited to be started, or whose Agent was stopped while it waited (migration `2026-11-30-000165`). A message its sender has recorded as sent again to an Agent says so to them (`sentAgain`) and is offered no more for that Agent (migration `2026-11-30-000166`). A row whose outcome is unknown says whether its reader may review the Agent's original task records (`viewerCanReview`). The status lists the reader's 16 newest messages, each with every Agent's row. Hagency Desktop names the Agent in the room from the row's `agentMxid` and offers the sender "Send again" where `canSendAgain` is true |
+| 3. Accepted work that never began is run again | open decision, see rule 3. Today it is not run again. The server reads the field by which a computer would say that it takes such a message back (`reoffers`) and acts on nothing in it (rule 6). Its status has the reason `never_started` and names the Agent. Every message that ended without a turn (this one, one that was stopped while it waited, one that arrived while the Agent was stopped, one that waited out its 24 hours or its period, one whose start failed for good, also for an Agent with an applied budget, one blocked on usage) says whether its reader can send it again (`canSendAgain`: the reader sent it, a copy could run, the Agent can serve a new message, and the row names it; see rule 3), which record ended it (`endReason`, present only then: for example `never_started`, `explicit_stop`, `event_expired` (also for one blocked on allowance once its time was over), `head_changed`, `retry_exhausted`, `assignment_authority_changed` (its Agent's executor ledger was replaced while it waited) or `usage_unrepresentable`), and, to its sender only, why it is not offered when no reservation of its Agent is left, its allowance, or nothing but its Agent stands in the way (`notOfferedBecause`: `agent_retired`, `allowance_spent`, `allowance_spent_no_period`, `agent_stopped`, `agent_unavailable` or `agent_unnamed`). The row of an encrypted message that was never admitted says only what it would say if the message is about its Agent (`addressing`, `ifMentioned`, `canSendAgainIfMentioned`; rule 3), also of one that arrived while its Agent was stopped or waited to be started, or whose Agent was stopped while it waited (migration `2026-11-30-000165`). A message that ended without a turn, and that its sender has recorded as sent again to an Agent, says so to them (`sentAgain`) and is offered no more for that Agent (migration `2026-11-30-000166`; the record is kept without end). A row whose outcome is unknown says whether its reader may review the Agent's original task records (`viewerCanReview`). The status lists the reader's 16 newest messages, each with every Agent's row, and besides them the 16 newest of those whose rows are all encrypted messages no computer may ever read (rule 3). Hagency Desktop names the Agent in the room from the row's `agentMxid` and offers the sender "Send again" where `canSendAgain` is true |
 | 4. Three classes of failure on the computer | implemented in Hagency Desktop (#242, #247; an owned Agent's steps and the session's renewal: #246) |
 | 5. A lease ends when the server's lease ends | implemented in Hagency Desktop: the Agent execution lease and the activity lease (#243, #251, #246) |
 | 5. The wall clock only ends a lease early | implemented in Hagency Desktop: for a ticket, a start window and every command of a managed Agent (#268, #271); the activity lease (#243, #251); the Agent execution lease, a reply's authorization and the session's proof, each of which is held to 30 s from its request when it comes without a date, rather than refused (#246, #279; rule 5). Two commands still wait for the computer's clock to reach a period's start, and the coordinator protocol's approvals and top-ups are still refused while issued ahead of it (rule 5). Hagency Desktop 0.5.0-rc.19 refuses a proof without a date that reads longer than 31 s, and an activity lease that reads longer than allowed by its wall clock |
@@ -887,6 +938,14 @@ Going back:
   `000166`: such a binary neither makes nor reads them, and its status
   offers such a message to its sender again until a device of theirs has
   loaded the copy. Its up step can run again.
+- The release that reads an encrypted message's end at its Agent's period
+  turn adds no migration, and going back from it undoes nothing in the
+  database. The binary before it reads such a message as waiting until its
+  24 hours are over, counts a message that no computer may read among the
+  16, lists a candidate past its seven days until a later encrypted
+  message deletes it, shows `sentAgain` on a message that still waits, and
+  writes `explicit_stop` at a stop over an end of time that no poll had
+  recorded yet.
 - A message that the wait for its computer ended (rule 3) is ended by an
   ordinary block (`head_changed`, whose cause `never_started` is its
   payload), and a message that a replaced ledger ended is blocked as one
