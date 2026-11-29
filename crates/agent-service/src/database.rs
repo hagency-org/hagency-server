@@ -109,9 +109,13 @@ impl Database {
                                     "off"
                                 }
                             };
+                            // The terms of a release are set by the
+                            // service for one fence it makes, and by
+                            // nothing else (migration 2026-11-29-000163).
                             conn.batch_execute(&format!(
                                 "SET LOCAL hagency.pool_chain_lifetime = '{}';\
-                                 SET LOCAL hagency.shared_demand_reoffers = '{}'",
+                                 SET LOCAL hagency.shared_demand_reoffers = '{}';\
+                                 SET LOCAL hagency.shared_release = ''",
                                 on(&self.pool_chain_lifetime),
                                 on(&self.shared_demand_reoffers)
                             ))

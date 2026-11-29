@@ -35,25 +35,18 @@ async fn reservation_stands(
     server: &str,
     now: i64,
 ) -> Result<bool> {
-    use super::super::super::intake;
-    let stands = match intake::assignment(db, id).await {
-        Ok(w) => intake::retainable(db, id, &w, server, now).await,
-        Err(e) => Err(e),
-    };
-    match stands {
-        Err(Error::Conflict(_) | Error::NotFound(_)) => Ok(false),
-        stands => stands,
-    }
+    super::super::super::intake::stands(db, id, server, now).await
 }
 
 #[cfg(test)]
 impl DomainStore {
-    /// Both reads of whether the Agent of `assignment` serves a new message
-    /// in `room` at `now`, in one of the service's transactions: the rule
-    /// written once in the database, which the release at a process's fence
-    /// reads alone, on the message's own reservation, and the service's check
-    /// of the reservation, with which this status reads the rule on the
-    /// reservation a copy would meet (`addressee`, `SERVES`).
+    /// The two parts of the one rule of whether the Agent of `assignment`
+    /// serves a new message in `room` at `now`, read in one of the service's
+    /// transactions: the database's (`shared_agent_serves()`) and the
+    /// service's check of the reservation. The Agent serves when both say
+    /// so. This status reads both on the reservation a copy would meet
+    /// (`addressee`, `SERVES`), and the release at a process's fence on the
+    /// message's own (`demands::release_terms`).
     pub(crate) async fn shared_agent_serves_at(
         &self,
         assignment: &str,
@@ -102,15 +95,18 @@ async fn addressee(db: &mut AsyncPgConnection, id: &str) -> Result<Option<String
 /// room `{room}` at `{now}`. A copy goes to the Agent by its Matrix ID, so this
 /// is read on the reservation the copy would meet (`addressee`, the Agent's
 /// live assignment), not on the one the message was given, by the rule that
-/// also decides whether a message is given back at its process's fence
+/// also decides whether a message is given back at its process's fence. The
+/// rule has two parts, and the Agent serves when both say so. The database's
 /// (`shared_agent_serves()`, migration 2026-11-29-000163): the reservation
 /// stands (neither it nor its intent is fenced, and its time is not over), its
 /// executor's ledger was not replaced, it runs, and it is a verified member of
 /// the room. An Agent with an applied budget serves too, through its own
-/// queue. The rule is read together with `{standing}`, the check a new message
-/// meets when it arrives and the polls make before they offer one, which also
-/// holds the reservation to the command, the people and the device it was
-/// approved for. The one definition of an available Agent.
+/// queue. And the service's (`{standing}`, `intake::stands`): the check a new
+/// message meets when it arrives and the polls make before they offer one,
+/// which also holds the reservation to the command, the people and the device
+/// it was approved for. The release reads the same two parts, the service's
+/// through the terms it sets for the fence (`demands::release_terms`). The one
+/// definition of an available Agent.
 /// The Agent is retired when it has no reservation that is not fenced for
 /// good: nothing a copy is sent to then can run it, unless the Agent is
 /// reserved again (a pool Agent's successor keeps its Matrix ID).

@@ -1557,24 +1557,26 @@ async fn shared_demand_v2_message_given_back_is_blocked_once_it_is_offered_again
     );
 }
 
-// Whether the Agent of `assignment` serves in `room` now, by the rule the
-// chat status reads; the status also makes the service's check of the
-// reservation, which agrees.
-async fn serves(f: &Fixture, assignment: &str, room: &str) -> bool {
-    let (serves, stands) = f
-        .domain
+// The two parts of the rule by which the Agent of `assignment` serves in
+// `room` now: the database's (`shared_agent_serves()`) and the service's
+// check of the reservation. It serves when both say so.
+async fn serves(f: &Fixture, assignment: &str, room: &str) -> (bool, bool) {
+    f.domain
         .shared_agent_serves_at(assignment, room, db_now(f).await)
         .await
-        .unwrap();
-    assert!(stands || !serves, "the rule serves where the check refuses");
-    serves
+        .unwrap()
 }
 
 /// One rule decides whether a message is given back at its process's fence
-/// and whether its sender is offered to send it again: the Agent serves
-/// (`shared_agent_serves()`, which the chat status calls). In each case the
-/// message is given back exactly when the Agent serves by that rule and no
-/// budget was applied to it, and the status reads the same rule.
+/// and whether its sender is offered to send it again: the Agent serves, by
+/// the database's part of it (`shared_agent_serves()`) and the service's
+/// check of the reservation, both of which the release and the chat status
+/// read. In each case the message is given back exactly when the Agent serves
+/// by that rule and no budget was applied to it, and the status reads the
+/// same rule. Where the database's part refuses, so does the service's; the
+/// case `check` is one that only the service's check refuses (a condition
+/// the database's part does not read, with the rules that guard it set
+/// aside), and then nothing is given back either.
 #[tokio::test]
 #[ignore = "requires dedicated PostgreSQL database via HAGENCY_AGENT_TEST_DATABASE_URL"]
 async fn shared_demand_v2_agent_that_no_longer_serves_gets_nothing_back() {
@@ -1587,6 +1589,7 @@ async fn shared_demand_v2_agent_that_no_longer_serves_gets_nothing_back() {
         ("withdrawn", false, false),
         ("ledger", false, false),
         ("budget", true, false),
+        ("check", false, false),
     ] {
         let (mut f, r, admin, a, m) = Box::pin(setup()).await;
         f.policy = f.policy.clone().with_agent_budget_deltas(true);
@@ -1665,15 +1668,37 @@ async fn shared_demand_v2_agent_that_no_longer_serves_gets_nothing_back() {
                     ("stopped".into(), true)
                 );
             }
-            _ => {
+            "budget" => {
                 // A budget change is applied to the Agent; then its process
                 // ends.
                 budget_tests::apply_delta(&f, &r, &admin, 25, 230).await;
                 time_bound(&f, &issued).await;
                 f.domain.reset_management_test_clock().await.unwrap();
             }
+            _ => {
+                // The resource its reservation was approved for is no longer
+                // at the revision of its command, which only the service's
+                // check reads (the rules that guard the resource are set
+                // aside). Then its process ends.
+                let mut db = AsyncPgConnection::establish(&f.url).await.unwrap();
+                db.batch_execute(&format!(
+                    "ALTER TABLE hagency_agent_v1.management_contributions DISABLE TRIGGER USER;\
+                     UPDATE hagency_agent_v1.management_contributions SET resource_revision=repeat('e',64) \
+                      WHERE id=(SELECT g.contribution_id FROM hagency_agent_v1.management_agent_requests r \
+                       JOIN hagency_agent_v1.management_allocations al ON al.id=r.allocation_id \
+                       JOIN hagency_agent_v1.management_resource_grants g ON g.id=al.grant_id WHERE r.id='{}');\
+                     ALTER TABLE hagency_agent_v1.management_contributions ENABLE TRIGGER USER",
+                    r.id
+                ))
+                .await
+                .unwrap();
+                time_bound(&f, &issued).await;
+                f.domain.reset_management_test_clock().await.unwrap();
+            }
         }
-        assert_eq!(serves(&f, &a.id, &first.room_id).await, serving, "{case}");
+        let (part, stands) = serves(&f, &a.id, &first.room_id).await;
+        assert_eq!(part && stands, serving, "{case}");
+        assert_eq!(part, case == "check" || serving, "{case}");
         assert_eq!(released(&f, &first.id).await, i64::from(back), "{case}");
         let status = status_of(&f, &first.room_id, &f.outsider.p, &event).await;
         if back {
@@ -2263,7 +2288,7 @@ async fn shared_demand_v2_next_message_is_held_while_its_agent_briefly_does_not_
         .execute(&mut db)
         .await
         .unwrap();
-    assert!(!serves(&f, &a.id, &first.room_id).await);
+    assert!(!serves(&f, &a.id, &first.room_id).await.0);
     let early = poll_for(&f, true).await;
     // It is confirmed again before the process ends: the first message is
     // given back, and runs in the next process.
@@ -2275,7 +2300,7 @@ async fn shared_demand_v2_next_message_is_held_while_its_agent_briefly_does_not_
     .execute(&mut db)
     .await
     .unwrap();
-    assert!(serves(&f, &a.id, &first.room_id).await);
+    assert_eq!(serves(&f, &a.id, &first.room_id).await, (true, true));
     let reply = retry(
         &f,
         &lost,
@@ -2639,8 +2664,9 @@ async fn shared_demand_v2_budget_applied_after_a_release_opens_no_retry_and_the_
         if queue_first {
             queue().await;
             // A message has one end, its first: the queue records it on the
-            // message as well.
+            // message as well, and it is logged as a block of it would be.
             assert_eq!(intake_of(&f, &demand).await, "blocked/head_changed");
+            assert_eq!(logged(&demand).len(), 2);
         }
         // Its wait for its executor is over at its bound. It ends there with
         // the budget's reason, unless the queue ended it first: then nothing
@@ -2656,17 +2682,12 @@ async fn shared_demand_v2_budget_applied_after_a_release_opens_no_retry_and_the_
             queue().await;
         }
         assert_eq!(intake_of(&f, &demand).await, "blocked/head_changed");
-        let (state, block, log) = if queue_first {
-            ("blocked", None, vec![("released".into(), None)])
+        // Its executor reads the queue's end as the message's state
+        // (`blocked`), and a block's as `head_changed`.
+        let (state, block) = if queue_first {
+            ("blocked", None)
         } else {
-            (
-                "head_changed",
-                Some("\"budget_applied\""),
-                vec![
-                    ("released".into(), None),
-                    ("ended".into(), Some("budget_applied".into())),
-                ],
-            )
+            ("head_changed", Some("\"budget_applied\""))
         };
         assert_eq!(recovered(&f, &lost).await.state, state, "{queue_first}");
         assert_eq!(
@@ -2675,7 +2696,15 @@ async fn shared_demand_v2_budget_applied_after_a_release_opens_no_retry_and_the_
             "{queue_first}"
         );
         assert_eq!(reading().await, ended);
-        assert_eq!(logged(&demand), log, "{queue_first}");
+        // Logged once, the same way, whichever came first.
+        assert_eq!(
+            logged(&demand),
+            vec![
+                ("released".into(), None),
+                ("ended".into(), Some("budget_applied".into())),
+            ],
+            "{queue_first}"
+        );
     }
 }
 

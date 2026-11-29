@@ -192,14 +192,19 @@ async fn block(
     // release was: by ids and the block's reason. (A budget block is not an
     // end: the message goes on when allowance is granted.)
     if reason == "head_changed" && released(db, &d.id).await? {
-        crate::database::after_commit(crate::database::ReofferNote {
-            kind: "ended".into(),
-            demand: Some(d.id.clone()),
-            reason: serde_json::from_str::<String>(payload).ok(),
-            ..Default::default()
-        });
+        note_end(&d.id, serde_json::from_str::<String>(payload).ok());
     }
     Ok(())
+}
+/// Reports the end of a message given back to the queue, by its demand id and
+/// the cause, once the transaction commits.
+fn note_end(demand: &str, reason: Option<String>) {
+    crate::database::after_commit(crate::database::ReofferNote {
+        kind: "ended".into(),
+        demand: Some(demand.into()),
+        reason,
+        ..Default::default()
+    });
 }
 async fn status(db: &mut AsyncPgConnection, d: &Demand) -> Result<SharedDemandStatus> {
     let q = queued(db, &d.intake_id).await?;
@@ -277,6 +282,53 @@ async fn visible(
 async fn released(db: &mut AsyncPgConnection, id: &str) -> Result<bool> {
     Ok(sql_query("SELECT EXISTS(SELECT 1 FROM hagency_agent_v1.management_shared_demand_released_bindings WHERE demand_id=$1) AS matched")
         .bind::<Text, _>(id).get_result::<Flag>(db).await?.matched)
+}
+#[derive(QueryableByName)]
+struct Holder {
+    #[diesel(sql_type = Nullable<Text>)]
+    assignment: Option<String>,
+}
+/// Sets the terms on which the database gives back the messages of process
+/// `runtime` that never began, at the fence the caller makes next (migration
+/// 2026-11-29-000163). A message is given back only while its Agent serves by
+/// the one rule the chat status reads, on the reservation the message was
+/// given. The rule has two parts: the database reads its own
+/// (`shared_agent_serves()`), at the time the terms carry, and the service's
+/// part is its check of the reservation (`intake::stands`), which the terms
+/// say held at that time. So the terms are the process, the reservation and
+/// the service's clock, set only while the switch is on, the process holds a
+/// message and the reservation stands; otherwise they are empty, and nothing
+/// is given back. A fence that the service does not make after setting them
+/// (a Stop, a withdrawal, a replaced ledger, all of which end the Agent's
+/// service first) gives nothing back. A failed check gives nothing back
+/// either, and never stands in the way of the fence.
+pub(super) async fn release_terms(
+    db: &mut AsyncPgConnection,
+    runtime: &str,
+    server: &str,
+) -> Result<()> {
+    let holder = sql_query(
+        "SELECT (SELECT r.assignment_id FROM hagency_agent_v1.management_shared_runtimes r \
+          WHERE r.id=$1 AND current_setting('hagency.shared_demand_reoffers',true)='on' \
+           AND EXISTS(SELECT 1 FROM hagency_agent_v1.management_shared_demand_bindings b \
+            WHERE b.runtime_id=r.id)) AS assignment",
+    )
+    .bind::<Text, _>(runtime)
+    .get_result::<Holder>(db)
+    .await?
+    .assignment;
+    let mut terms = String::new();
+    if let Some(assignment) = holder {
+        let now = clock(db).await?;
+        if let Ok(true) = intake::stands(db, &assignment, server, now).await {
+            terms = format!("{runtime} {assignment} {now}");
+        }
+    }
+    sql_query("SELECT set_config('hagency.shared_release',$1,true)")
+        .bind::<Text, _>(terms)
+        .execute(db)
+        .await?;
+    Ok(())
 }
 async fn authorize(
     db: &mut AsyncPgConnection,

@@ -119,7 +119,19 @@ pub(super) async fn terminal(db: &mut AsyncPgConnection, d: &Demand, reason: &st
     let payload = wire(&json!({"demandDigest":d.digest,"reason":reason}))?;
     sql_query("INSERT INTO hagency_agent_v1.management_shared_budget_demand_terminals SELECT d.id,$2,$3,$4 FROM hagency_agent_v1.management_shared_demands d JOIN hagency_agent_v1.management_shared_intake q ON q.id=d.intake_id WHERE d.id=$1 AND (q.state='pending' OR (q.state='blocked' AND (q.reason='budget_blocked' OR EXISTS(SELECT 1 FROM hagency_agent_v1.management_shared_demand_blocks b WHERE b.demand_id=d.id AND b.reason<>'budget_blocked')))) ON CONFLICT(demand_id) DO NOTHING")
         .bind::<Text,_>(&d.id).bind::<Text,_>(reason).bind::<Text,_>(&payload).bind::<Text,_>(hash(&payload)).execute(db).await?;
-    intake::record_budget_end(db, &d.intake_id).await
+    let waited = queued(db, &d.intake_id).await?.state == "pending";
+    intake::record_budget_end(db, &d.intake_id).await?;
+    // A message given back to the queue (migration 2026-11-29-000163) that
+    // this end is the first end of is reported as a block of it would be:
+    // v2 had started it, and a budget was applied (`budget_applied`).
+    if waited
+        && reason == "head_changed"
+        && queued(db, &d.intake_id).await?.state != "pending"
+        && super::released(db, &d.id).await?
+    {
+        super::note_end(&d.id, Some("budget_applied".into()));
+    }
+    Ok(())
 }
 pub(super) async fn status(
     db: &mut AsyncPgConnection,

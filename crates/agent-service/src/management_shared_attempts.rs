@@ -82,6 +82,7 @@ pub(super) async fn attempt_delivery(
     let expired = r.state == "qualified" && r.activity_until_ms <= now
         || matches!(r.state.as_str(), "pending" | "issued") && c.expires_at_ms <= now;
     if !live || expired {
+        demands::release_terms(db, &r.id, server).await?;
         fence_runtime(db, &r.id).await?;
     }
     let recorded = recorded(db, &r.id, observation).await?;
@@ -389,7 +390,7 @@ impl DomainStore {
         }
         self.db.write_transaction(async|db:&mut AsyncPgConnection|{
             Self::authorize(db,p,0).await?;let (device,_)=device(p)?;let now=clock(db).await?;sweep(db,p,now).await?;
-            timeouts::sweep(db,Some((p.user_id.as_str(),device)),now).await?;
+            timeouts::sweep(db,Some((p.user_id.as_str(),device)),now,&self.server).await?;
             // A process stop does not acknowledge its work receipt. Recover
             // missing accounting with a history ticket, never execution authority.
             // A time-bound stop stays discoverable until its explicit evidence.
@@ -502,6 +503,9 @@ pub(super) async fn record_in(
                     || input.receipt.state != "qualified"
                     || now >= c.expires_at_ms && r.activity_epoch == 0
                     || !live);
+        if fenced && !r.permanent_fence {
+            demands::release_terms(db, id, server).await?;
+        }
         // A not_started attempt is stopped; a stopped attempt never
         // reopens, including one stopped by the time bound.
         let state = if r.state == "stopped" || input.receipt.state == "not_started" {

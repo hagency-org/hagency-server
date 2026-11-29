@@ -82,6 +82,7 @@ pub(super) async fn sweep(
     db: &mut AsyncPgConnection,
     executor: Option<(&str, &str)>,
     now: i64,
+    server: &str,
 ) -> Result<()> {
     let ids = candidates(db, executor, now).await?;
     for id in ids {
@@ -89,7 +90,9 @@ pub(super) async fn sweep(
         // alone and logged as the background sweep logs it, and neither the
         // other attempts nor the poll that sweeps are held back by it.
         let stopped = db
-            .transaction::<_, Error, _>(async |db: &mut AsyncPgConnection| stop(db, &id.id).await)
+            .transaction::<_, Error, _>(async |db: &mut AsyncPgConnection| {
+                stop(db, &id.id, server).await
+            })
             .await;
         if let Err(error) = stopped {
             tracing::warn!(runtime_id = %id.id, code = %error, "Shared attempt time bound failed");
@@ -140,13 +143,14 @@ async fn waits_over(db: &mut AsyncPgConnection, demand: Option<&str>, now: i64) 
         .await?)
 }
 
-async fn stop(db: &mut AsyncPgConnection, id: &str) -> Result<()> {
+async fn stop(db: &mut AsyncPgConnection, id: &str, server: &str) -> Result<()> {
     // The fence's record says that the time bound gave this process up
     // (`stopSource`, migration 2026-11-29-000163).
     sql_query("SELECT set_config('hagency.time_bound_stop',$1,true)")
         .bind::<Text, _>(id)
         .execute(db)
         .await?;
+    demands::release_terms(db, id, server).await?;
     sql_query("UPDATE hagency_agent_v1.management_shared_runtimes SET state='stopped',permanent_fence=true,activity_until_ms=0 WHERE id=$1")
         .bind::<Text,_>(id).execute(db).await?;
     demands::interrupt(db, id).await
@@ -175,7 +179,7 @@ impl DomainStore {
                 .write_transaction(async |db| {
                     let now = clock(db).await?;
                     if due(db, &id.id, now).await? {
-                        stop(db, &id.id).await?;
+                        stop(db, &id.id, &self.server).await?;
                     }
                     Ok(())
                 })

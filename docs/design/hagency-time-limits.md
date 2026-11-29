@@ -259,11 +259,14 @@ a later read of another scope replaces what they say only of the messages
 it lists. The server takes a message
 back only from an Agent that serves by this same rule, read on the
 reservation the message was given, and only while no budget was applied to
-it. The rule is written once, in the database
-(`shared_agent_serves()`), the reservation's time included; the status also
-makes the check a new message meets when it arrives, which in addition holds
-the reservation to the command, the people and the device it was approved
-for.
+it. The rule has two parts, and both readers read both: the database's
+(`shared_agent_serves()`), the reservation's time included, and the check a
+new message meets when it arrives, which in addition holds the reservation
+to the command, the people and the device it was approved for. For a
+message it takes back, the server makes that check just before it fences
+the process and hands the result, with its clock, to the database, which
+reads its own part at that time; a fence the server does not make so (a
+Stop, a withdrawn request, a replaced ledger) takes nothing back.
 
 A message that ended without a turn is offered by this rule, whichever
 record ended it: work that was given to a process that never began it, a
@@ -738,6 +741,13 @@ Going back:
 - Diesel reverts the newest migration first: to undo an older migration,
   undo the newer ones first. The re-offer's migration `2026-11-29-000163`
   (below) is newer than every one here.
+- A database that ran an earlier draft of the re-offer, numbered
+  `2026-11-28-000161`, lists that version with no migration behind it, and
+  Diesel stops there on the way back. The draft made the changes that
+  `000163` makes again and whose down step undoes them, so once that down
+  step has run, delete the draft's row by hand
+  (`DELETE FROM public.__diesel_schema_migrations WHERE version =
+  '20261128000161';`) and go on.
 - Lowering the window again is safe once step 1 is done.
 - Moving the server back to an older binary is safe for what it reads: the
   older binary reads everything a newer one wrote, because an offer never
@@ -860,7 +870,8 @@ Going back:
    the release counts and the stop source. It keeps the record of what was taken back
    (`management_shared_demand_released_bindings`), that table's guards, and
    the functions `shared_work_never_began()`, `shared_start_reoffers()`,
-   `shared_agent_serves()` and `shared_agent_budget_applied()`, which that
+   `shared_agent_serves()`, `shared_agent_budget_applied()` and
+   `shared_release_terms()`, which that
    table's guards use (and this release's chat status). Run it only after
    the binary went back: this release applies the migration again when it
    next starts. Without the down migration, an older binary takes nothing

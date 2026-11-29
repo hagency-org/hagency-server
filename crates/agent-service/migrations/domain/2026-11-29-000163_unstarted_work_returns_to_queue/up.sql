@@ -13,12 +13,14 @@
 -- on; nothing else sets it) and three things hold. The executor said, in the
 -- start that began the process, that it takes messages back (`reoffers`); an
 -- executor that did not say so keeps the terminal behaviour, byte for byte.
--- The Agent still serves, by the rule by which the chat status offers to
--- send a message again (`shared_agent_serves()` below, read here on the
--- message's own reservation), and no budget change was applied to it. And
--- the work was still to run: work that a decision had already ended (its
--- period turned, its budget changed, or its message's 24 hours were over,
--- migration 2026-11-29-000162) stays ended.
+-- The Agent still serves, by the one rule by which the chat status offers to
+-- send a message again, read here on the message's own reservation: its
+-- database part (`shared_agent_serves()` below) and the service's check of
+-- the reservation, which the service passes, with its clock, in its terms for
+-- the fence (`shared_release_terms()` below); and no budget change was
+-- applied to it. And the work was still to run: work that a decision had
+-- already ended (its period turned, its budget changed, or its message's 24
+-- hours were over, migration 2026-11-29-000162) stays ended.
 --
 -- A message given back is a waiting message: it keeps its place, its attempts
 -- are counted (the first and at most three more), a Stop cancels it with the
@@ -72,8 +74,11 @@ $$;
 -- fenced, and its time is not over), its executor's ledger was not replaced,
 -- it runs (it was not stopped), and it is a verified member of the room. An
 -- Agent with an applied budget serves too, through its own queue. This is
--- the one rule for both: the chat status offers to send a message again by
--- it, and a message is given back only to an Agent that serves by it.
+-- the database's part of the one rule for both: the chat status offers to
+-- send a message again by it, and a message is given back only to an Agent
+-- that serves by it. The other part is the service's whole check of the
+-- reservation, which also holds it to the command, the people and the
+-- device it was approved for; the Agent serves when both say so.
 --
 -- The reservation's time is read as the service reads it before it offers a
 -- message (`retainable` and `reserve_lifetime`): the end of its reserve
@@ -84,14 +89,12 @@ $$;
 -- also a grant of its pool in force then that continues the one its command
 -- was issued under (that grant itself, unless it was reserved); and for a
 -- project Agent also the end of its allocation and of that allocation's
--- grant. The chat status makes the service's whole check besides, which
--- also holds the reservation to the command, the people and the device it
--- was approved for.
+-- grant.
 --
--- The time is an argument, so that the reader decides on one clock: the
--- service passes the time it read, and the triggers below the service's
--- clock, which only its tests set (`hagency.test_clock_ms`), and otherwise
--- the database's. The earlier form without it is replaced.
+-- The time is an argument, so that the reader decides on one clock, the
+-- service's: the chat status passes the time it read, and the triggers
+-- below the time the service's terms for the fence carry (below). The
+-- earlier form without it is replaced.
 DROP FUNCTION IF EXISTS hagency_agent_v1.shared_agent_serves(text,text);
 CREATE OR REPLACE FUNCTION hagency_agent_v1.shared_agent_serves(assignment text, room text, at_ms bigint) RETURNS boolean LANGUAGE sql STABLE AS $$
  SELECT EXISTS(SELECT 1 FROM hagency_agent_v1.management_shared_assignments a
@@ -145,23 +148,38 @@ CREATE TABLE IF NOT EXISTS hagency_agent_v1.management_shared_demand_released_bi
  released_at_ms bigint NOT NULL CHECK(released_at_ms>0)
 );
 CREATE INDEX IF NOT EXISTS shared_demand_released_bindings_demand ON hagency_agent_v1.management_shared_demand_released_bindings(demand_id);
+-- The service's terms for the release at the fence it makes next, set in
+-- that transaction (`hagency.shared_release`, which the service clears at
+-- the start of each of its transactions): the process, the reservation its
+-- messages were given, which stood by the service's own check of the
+-- reservation (the part of the rule this database does not read), and the
+-- service's clock, at which the database's part is read. Nothing else sets
+-- them, and without them nothing is released.
+CREATE OR REPLACE FUNCTION hagency_agent_v1.shared_release_terms() RETURNS text[] LANGUAGE sql STABLE AS $$
+ SELECT string_to_array(coalesce(current_setting('hagency.shared_release',true),''),' ')
+$$;
 CREATE OR REPLACE FUNCTION hagency_agent_v1.validate_shared_demand_release() RETURNS trigger LANGUAGE plpgsql AS $$
--- The service's clock, which only its tests set; the reservation's time is
--- read by it, as the service reads it.
-DECLARE serves_at bigint := COALESCE(NULLIF(current_setting('hagency.test_clock_ms',true),'')::bigint,
- (extract(epoch from clock_timestamp())*1000)::bigint);
+-- The service's terms for this fence (`shared_release_terms`, below).
+DECLARE terms text[] := hagency_agent_v1.shared_release_terms();
+ serves_at bigint;
 BEGIN
  -- The release's own conditions, checked again: the exact binding of a
- -- message that is still bound, an Agent that still serves, a start that
- -- said it takes messages back, and work of a fenced process that never
- -- began and was still to run. Work that a decision had already ended (its
- -- period turned, its budget changed, its message's 24 hours were over) is
- -- not released.
+ -- message that is still bound, a fence for which the service set its
+ -- terms, an Agent that still serves by both parts of the rule, a start
+ -- that said it takes messages back, and work of a fenced process that
+ -- never began and was still to run. Work that a decision had already ended
+ -- (its period turned, its budget changed, its message's 24 hours were
+ -- over) is not released.
+ IF terms[1] IS DISTINCT FROM NEW.runtime_id THEN
+  RAISE EXCEPTION 'shared_demand_release_unproven';
+ END IF;
+ serves_at := terms[3]::bigint;
  IF NOT EXISTS(SELECT 1 FROM hagency_agent_v1.management_shared_demand_bindings b
    JOIN hagency_agent_v1.management_shared_demands d ON d.id=b.demand_id
    JOIN hagency_agent_v1.management_shared_intake q ON q.id=d.intake_id
    WHERE b.demand_id=NEW.demand_id AND b.work_id=NEW.work_id AND b.runtime_id=NEW.runtime_id AND b.payload=NEW.payload AND b.digest=NEW.digest
-    AND q.state='bound' AND hagency_agent_v1.shared_agent_serves(q.assignment_id,q.event_payload::jsonb->>'room_id',serves_at)
+    AND q.state='bound' AND q.assignment_id=terms[2]
+    AND hagency_agent_v1.shared_agent_serves(q.assignment_id,q.event_payload::jsonb->>'room_id',serves_at)
     AND NOT hagency_agent_v1.shared_agent_budget_applied(q.assignment_id))
   OR NOT hagency_agent_v1.shared_start_reoffers(NEW.demand_id,NEW.runtime_id)
   OR NOT hagency_agent_v1.shared_work_never_began(NEW.work_id)
@@ -305,15 +323,18 @@ $$;
 -- held ends as before).
 CREATE OR REPLACE FUNCTION hagency_agent_v1.release_unstarted_shared_work() RETURNS trigger LANGUAGE plpgsql AS $$
 DECLARE b record; at_ms bigint := (extract(epoch from clock_timestamp())*1000)::bigint;
- -- The service's clock, which only its tests set; the reservation's time is
- -- read by it, as the service reads it.
- serves_at bigint := COALESCE(NULLIF(current_setting('hagency.test_clock_ms',true),'')::bigint,at_ms);
+ terms text[] := hagency_agent_v1.shared_release_terms();
+ serves_at bigint;
 BEGIN
  -- The operator's switch. The service sets it in every transaction of its
  -- agent domain store, `on` only while the switch is on; a binary that does
  -- not know it (an older release) never sets it, and then nothing is
  -- released.
  IF current_setting('hagency.shared_demand_reoffers',true) IS DISTINCT FROM 'on' THEN
+  RETURN NEW;
+ END IF;
+ -- The service's terms for this fence: without them nothing is released.
+ IF terms[1] IS DISTINCT FROM NEW.id THEN
   RETURN NEW;
  END IF;
  -- Nothing here may stand in the way of the fence. An error in one release
@@ -327,13 +348,15 @@ BEGIN
   -- already (it is re-entrant); a fence made in any other transaction waits
   -- for them here.
   PERFORM pg_advisory_xact_lock(5210750088328904);
+  serves_at := terms[3]::bigint;
   FOR b IN
    SELECT x.demand_id,x.work_id,x.runtime_id,x.payload,x.digest,d.intake_id
    FROM hagency_agent_v1.management_shared_demand_bindings x
    JOIN hagency_agent_v1.management_shared_demands d ON d.id=x.demand_id
    JOIN hagency_agent_v1.management_shared_intake q ON q.id=d.intake_id
    JOIN hagency_agent_v1.management_shared_work w ON w.id=x.work_id
-   WHERE x.runtime_id=NEW.id AND q.state='bound' AND w.state IN('queued','acknowledged')
+   WHERE x.runtime_id=NEW.id AND q.state='bound' AND q.assignment_id=terms[2]
+    AND w.state IN('queued','acknowledged')
     AND hagency_agent_v1.shared_work_never_began(x.work_id)
     AND hagency_agent_v1.shared_start_reoffers(x.demand_id,NEW.id)
     AND hagency_agent_v1.shared_agent_serves(q.assignment_id,q.event_payload::jsonb->>'room_id',serves_at)
