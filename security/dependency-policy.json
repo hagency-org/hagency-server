@@ -1,7 +1,7 @@
 {
   "version": 2,
-  "reviewed_on": "2026-11-20",
-  "expires_on": "2026-11-29",
+  "reviewed_on": "2026-11-30",
+  "expires_on": "2026-12-29",
   "reviewed_sources": {
     "pasion-jose": "git+https://github.com/meldry-com/pasion.git?rev=596596d27109ee344f8aca6c2a9f4bbb5aba7693#596596d27109ee344f8aca6c2a9f4bbb5aba7693"
   },

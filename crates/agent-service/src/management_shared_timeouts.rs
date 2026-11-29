@@ -145,7 +145,7 @@ async fn waits_over(db: &mut AsyncPgConnection, demand: Option<&str>, now: i64) 
 
 async fn stop(db: &mut AsyncPgConnection, id: &str, server: &str) -> Result<()> {
     // The fence's record says that the time bound gave this process up
-    // (`stopSource`, migration 2026-11-29-000163).
+    // (`stopSource`, migration 2026-12-01-000169).
     sql_query("SELECT set_config('hagency.time_bound_stop',$1,true)")
         .bind::<Text, _>(id)
         .execute(db)

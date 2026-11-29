@@ -12,7 +12,7 @@
 //! whether a turn began is the server's own record, not the executor's claim:
 //! a start is recorded before the turn and refused once the process is
 //! fenced. If the event had been given to that process, the database released
-//! it at the fence (migration 2026-11-29-000163), so it is a waiting event
+//! it at the fence (migration 2026-12-01-000169), so it is a waiting event
 //! again here. A `stopped` receipt for any other start is refused on this
 //! route, as before.
 use super::*;
@@ -106,6 +106,12 @@ async fn open(
     let Ok(w) = authorize(db, p, &q, server, now, true).await else {
         return Ok(());
     };
+    // Sent again by its sender: the copy runs, and the message ends now as
+    // if no retry had been asked for, rather than being retried or waiting
+    // out its wait.
+    if sent_again(db, &d.intake_id).await? {
+        return block(db, d, &q, "head_changed", "\"retry_not_requested\"").await;
+    }
     if start_refusal(db, d, &q, &w, now).await?.is_some()
         || status(db, d).await?.state != "start_committed"
         || head(db, &q.assignment_id)

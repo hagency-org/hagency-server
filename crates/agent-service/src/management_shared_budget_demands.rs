@@ -121,7 +121,7 @@ pub(super) async fn terminal(db: &mut AsyncPgConnection, d: &Demand, reason: &st
         .bind::<Text,_>(&d.id).bind::<Text,_>(reason).bind::<Text,_>(&payload).bind::<Text,_>(hash(&payload)).execute(db).await?;
     let waited = queued(db, &d.intake_id).await?.state == "pending";
     intake::record_budget_end(db, &d.intake_id).await?;
-    // A message given back to the queue (migration 2026-11-29-000163) that
+    // A message given back to the queue (migration 2026-12-01-000169) that
     // this end is the first end of is reported as a block of it would be:
     // v2 had started it, and a budget was applied (`budget_applied`).
     if waited

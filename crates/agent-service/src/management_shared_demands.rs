@@ -244,10 +244,15 @@ async fn status(db: &mut AsyncPgConnection, d: &Demand) -> Result<SharedDemandSt
 /// The status an executor can read. One that does not take messages back
 /// never sees one that was (a downgrade): an unbound message that a process
 /// gave back ends as before (head_changed, `reoffer_unsupported`), whether or
-/// not a retry was opened or started for it. One that does not run retries
-/// never sees `retry_offered` or `retry`: an unbound retry it cannot finish
-/// ends the event as before (head_changed, `retry_unsupported`), and a bound
-/// one reads as bound. A status of a stopped Run is left as it is.
+/// not a retry was opened or started for it. Nor does any executor see one
+/// given back, or with a retry offered, whose sender has recorded that they
+/// sent it again to its Agent (`sent_again`): it ends as if its executor had
+/// not asked for the retry (head_changed, `retry_not_requested`), as the
+/// copy runs instead.
+/// One that does not run retries never sees `retry_offered` or `retry`: an
+/// unbound retry it cannot finish ends the event as before (head_changed,
+/// `retry_unsupported`), and a bound one reads as bound. A status of a
+/// stopped Run is left as it is.
 async fn visible(
     db: &mut AsyncPgConnection,
     d: &Demand,
@@ -258,6 +263,10 @@ async fn visible(
     if s.binding.is_none() && matches!(s.state.as_str(), "retry_offered" | "start_committed") {
         let end = if !reoffers && released(db, &d.id).await? {
             Some("\"reoffer_unsupported\"")
+        } else if (s.state == "retry_offered" || released(db, &d.id).await?)
+            && sent_again(db, &d.intake_id).await?
+        {
+            Some("\"retry_not_requested\"")
         } else if !retries && s.retry.is_some() {
             Some("\"retry_unsupported\"")
         } else {
@@ -283,6 +292,24 @@ async fn released(db: &mut AsyncPgConnection, id: &str) -> Result<bool> {
     Ok(sql_query("SELECT EXISTS(SELECT 1 FROM hagency_agent_v1.management_shared_demand_released_bindings WHERE demand_id=$1) AS matched")
         .bind::<Text, _>(id).get_result::<Flag>(db).await?.matched)
 }
+/// The sender of the message of intake `id` has recorded that they sent it
+/// again to its Agent (migration 2026-11-30-000166): a copy is on its way to
+/// the Agent as a new message, so the message itself is never retried. It is
+/// not given back at its process's fence (`release_terms`), and no retry is
+/// opened for it: it ends as if its executor had not asked for one
+/// (`retry_not_requested`). One given back, or with a retry offered, before
+/// the record ends so when it is next read, and its retry's start is refused.
+/// The status offers a copy only of a message that has ended, which none of
+/// these has, so such a record was made outside that offer. The record is
+/// read on the Agent's Matrix ID, as the status reads it.
+async fn sent_again(db: &mut AsyncPgConnection, id: &str) -> Result<bool> {
+    Ok(sql_query("SELECT EXISTS(SELECT 1 FROM hagency_agent_v1.management_shared_intake i \
+        JOIN hagency_agent_v1.management_agent_matrix mx ON mx.assignment_id=i.assignment_id \
+        JOIN hagency_agent_v1.management_shared_sent_again s ON s.room_id=i.event_payload::jsonb->>'room_id' \
+          AND s.event_id=i.event_id AND s.agent_mxid=mx.puppet_mxid AND s.sender_mxid=i.event_payload::jsonb->>'sender_mxid' \
+        WHERE i.id=$1) AS matched")
+        .bind::<Text, _>(id).get_result::<Flag>(db).await?.matched)
+}
 #[derive(QueryableByName)]
 struct Holder {
     #[diesel(sql_type = Nullable<Text>)]
@@ -290,15 +317,16 @@ struct Holder {
 }
 /// Sets the terms on which the database gives back the messages of process
 /// `runtime` that never began, at the fence the caller makes next (migration
-/// 2026-11-29-000163). A message is given back only while its Agent serves by
+/// 2026-12-01-000169). A message is given back only while its Agent serves by
 /// the one rule the chat status reads, on the reservation the message was
 /// given. The rule has two parts: the database reads its own
 /// (`shared_agent_serves()`), at the time the terms carry, and the service's
 /// part is its check of the reservation (`intake::stands`), which the terms
 /// say held at that time. So the terms are the process, the reservation and
 /// the service's clock, set only while the switch is on, the process holds a
-/// message and the reservation stands; otherwise they are empty, and nothing
-/// is given back. A fence that the service does not make after setting them
+/// message that its sender has not recorded as sent again to its Agent
+/// (`sent_again`: the copy runs instead), and the reservation stands;
+/// otherwise they are empty, and nothing is given back. A fence that the service does not make after setting them
 /// (a Stop, a withdrawal, a replaced ledger, all of which end the Agent's
 /// service first) gives nothing back. A failed check gives nothing back
 /// either, and never stands in the way of the fence.
@@ -318,7 +346,9 @@ pub(super) async fn release_terms(
     .await?
     .assignment;
     let mut terms = String::new();
-    if let Some(assignment) = holder {
+    if let Some(assignment) = holder
+        && !held_sent_again(db, runtime).await?
+    {
         let now = clock(db).await?;
         if let Ok(true) = intake::stands(db, &assignment, server, now).await {
             terms = format!("{runtime} {assignment} {now}");
@@ -329,6 +359,25 @@ pub(super) async fn release_terms(
         .execute(db)
         .await?;
     Ok(())
+}
+/// The message process `runtime` holds was sent again by its sender to its
+/// Agent (`sent_again`): it is not given back.
+async fn held_sent_again(db: &mut AsyncPgConnection, runtime: &str) -> Result<bool> {
+    #[derive(QueryableByName)]
+    struct Held {
+        #[diesel(sql_type = Text)]
+        intake_id: String,
+    }
+    let held = sql_query("SELECT d.intake_id FROM hagency_agent_v1.management_shared_demand_bindings b JOIN hagency_agent_v1.management_shared_demands d ON d.id=b.demand_id WHERE b.runtime_id=$1")
+        .bind::<Text, _>(runtime)
+        .load::<Held>(db)
+        .await?;
+    for h in held {
+        if sent_again(db, &h.intake_id).await? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 async fn authorize(
     db: &mut AsyncPgConnection,
@@ -798,7 +847,9 @@ pub(super) async fn promote(
 /// Why a start of `d`'s event would be refused now, if it would be: a budget
 /// was applied to the Agent (its messages then run under the budget
 /// protocol), or the event is no longer the next waiting one of the current
-/// period. A retry is opened only where its start would be accepted.
+/// period, or it was given back, or has a retry offered, and was sent again
+/// (`sent_again`; its next read ends it). A retry is opened only where its
+/// start would be accepted.
 async fn start_refusal(
     db: &mut AsyncPgConnection,
     d: &Demand,
@@ -818,6 +869,8 @@ async fn start_refusal(
             .is_none_or(|v| v.id != q.id)
         || binding(db, &d.id).await?.is_some()
         || timeouts::wait_over(db, &d.id, now).await?
+        || (released(db, &d.id).await? || retries::offered(db, &d.id).await?.is_some())
+            && sent_again(db, &d.intake_id).await?
     {
         return Ok(Some("shared_demand_not_current"));
     }

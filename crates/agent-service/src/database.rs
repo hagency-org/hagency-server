@@ -111,7 +111,7 @@ impl Database {
                             };
                             // The terms of a release are set by the
                             // service for one fence it makes, and by
-                            // nothing else (migration 2026-11-29-000163).
+                            // nothing else (migration 2026-12-01-000169).
                             conn.batch_execute(&format!(
                                 "SET LOCAL hagency.pool_chain_lifetime = '{}';\
                                  SET LOCAL hagency.shared_demand_reoffers = '{}';\
@@ -130,7 +130,7 @@ impl Database {
                             let outcome = callback(conn).await?;
                             // What the database gave back to the queue, or
                             // could not, it notes only while the re-offer is
-                            // on (migration 2026-11-29-000163).
+                            // on (migration 2026-12-01-000169).
                             if self.shared_demand_reoffers.load(Ordering::Acquire) {
                                 for note in database_notes(conn).await? {
                                     after_commit(note);
@@ -257,7 +257,7 @@ use tokio::sync::{Mutex, MutexGuard};
 /// What a write did to a message that was given back to the queue at its
 /// process's fence (time-limit rule 3), for the service log: ids and reasons,
 /// never content. The database notes `released`, `release_failed` and
-/// `release_search_failed` (migration 2026-11-29-000163); the service notes
+/// `release_search_failed` (migration 2026-12-01-000169); the service notes
 /// `ended`, with the block's reason.
 #[derive(Clone, Debug, Default, PartialEq, Eq, serde::Deserialize)]
 pub(crate) struct ReofferNote {

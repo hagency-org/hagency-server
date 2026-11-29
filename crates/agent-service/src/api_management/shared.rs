@@ -60,6 +60,9 @@ pub(super) async fn call(
                 .shared_approval_room_page(p, body(req).await?, gateway)
                 .await?
         }
+        (&Method::POST, ["shared-execution", "approvals", "sent-again"]) => {
+            domain.record_shared_sent_again(p, body(req).await?).await?
+        }
         (&Method::POST, ["shared-execution", "approvals", "get"]) => {
             #[derive(serde::Deserialize)]
             #[serde(deny_unknown_fields)]

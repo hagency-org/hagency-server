@@ -1153,7 +1153,7 @@ async fn shared_demand_v2_released_work_is_a_waiting_event_again_for_a_stop_and_
 /// PostgreSQL runs the triggers of one row event in the order of their
 /// names. At a process's fence the release must see the work before
 /// `fence_shared_work` cancels it, and the fence's record counts what both
-/// did (migration 2026-11-29-000163): renamed out of that order, the release
+/// did (migration 2026-12-01-000169): renamed out of that order, the release
 /// would find nothing to give back, silently.
 #[tokio::test]
 #[ignore = "requires dedicated PostgreSQL database via HAGENCY_AGENT_TEST_DATABASE_URL"]
@@ -1219,13 +1219,23 @@ async fn shared_demand_binding_and_its_event_are_released_only_with_the_proof() 
 }
 
 const REOFFERS_UP: &str =
-    include_str!("../migrations/domain/2026-11-29-000163_unstarted_work_returns_to_queue/up.sql");
+    include_str!("../migrations/domain/2026-12-01-000169_unstarted_work_returns_to_queue/up.sql");
 const REOFFERS_DOWN: &str =
-    include_str!("../migrations/domain/2026-11-29-000163_unstarted_work_returns_to_queue/down.sql");
+    include_str!("../migrations/domain/2026-12-01-000169_unstarted_work_returns_to_queue/down.sql");
 const WORK_CAUSE_UP: &str =
     include_str!("../migrations/domain/2026-11-30-000164_work_given_up_at_its_period/up.sql");
 const WORK_CAUSE_DOWN: &str =
     include_str!("../migrations/domain/2026-11-30-000164_work_given_up_at_its_period/down.sql");
+const CANDIDATE_CONTROL_UP: &str = include_str!(
+    "../migrations/domain/2026-11-30-000165_encrypted_messages_of_a_stopped_agent/up.sql"
+);
+const CANDIDATE_CONTROL_DOWN: &str = include_str!(
+    "../migrations/domain/2026-11-30-000165_encrypted_messages_of_a_stopped_agent/down.sql"
+);
+const SENT_AGAIN_UP: &str =
+    include_str!("../migrations/domain/2026-11-30-000166_messages_sent_again/up.sql");
+const SENT_AGAIN_DOWN: &str =
+    include_str!("../migrations/domain/2026-11-30-000166_messages_sent_again/down.sql");
 /// Every function, trigger, column, constraint, index and relation of the
 /// agent schema, one line each, in a fixed order.
 const SCHEMA_OBJECTS: &str = "SELECT x AS value FROM (
@@ -1296,17 +1306,190 @@ async fn guarded_start(db: &mut AsyncPgConnection, id: &str) -> Option<String> {
     refused
 }
 
-/// Going back. Migrations 000163 and 000164 (main's record of work given up
-/// at its period) touch nothing of each other: applied in either order they
-/// give the same schema, each can run again, and their down steps give the
-/// same schema in either order. A database that has 000164 applies 000163 out
-/// of version order. And the down step of 000163 keeps the guard on work
-/// starts refusing work that was given back, as it keeps that record. All of
-/// it runs in one transaction that is rolled back.
+/// A message whose sender has recorded that they sent it again to its Agent
+/// (migration 2026-11-30-000166) is never retried: the copy runs instead.
+/// The status offers a copy only of a message that has ended, so such a
+/// record comes from outside that offer. Recorded while its process holds
+/// it, the message is not given back at the fence and ends as before
+/// (`never_started`). Recorded before the evidence that would open its retry
+/// (of a process that stopped after it was given back, or of an attempt that
+/// never reported a process), it ends there as if its executor had not asked
+/// for the retry (head_changed, `retry_not_requested`). Recorded once the
+/// retry is offered, the retry's start is refused and the next read ends it
+/// so. Its sender is told that they sent it again and offered nothing, and
+/// the next message is offered.
 #[tokio::test]
 #[ignore = "requires dedicated PostgreSQL database via HAGENCY_AGENT_TEST_DATABASE_URL"]
-async fn shared_demand_reoffer_migration_goes_back_in_either_order_and_keeps_given_back_work_unstarted()
- {
+async fn shared_demand_v2_message_sent_again_is_never_retried() {
+    for when in ["held", "given_back", "retry_offered", "unreported"] {
+        let (f, r, _admin, _a, m) = Box::pin(setup()).await;
+        let (d, _) = qualify(&f).await;
+        let stopped = attempts::stop(&f, &d, 201).await;
+        let (first, next) = (format!("sent_{when}"), format!("after_{when}"));
+        retain(&f, &r, &m, &first).await;
+        retain(&f, &r, &m, &next).await;
+        let event = format!("${first}");
+        let (lost, issued, work) = if when == "unreported" {
+            let lost = demand(&f).await;
+            let input = start_input(&lost, &d, &stopped);
+            (lost.clone(), start_lapsed(&f, &m, &lost, input).await, None)
+        } else {
+            let (lost, issued, work, _) = given(&f, &m, &d, &stopped, true).await;
+            (lost, issued, Some(work))
+        };
+        assert_eq!(lost.offer.event_id, event);
+        let room = text(
+            &f,
+            "SELECT event_payload::jsonb->>'room_id' AS value FROM hagency_agent_v1.management_shared_intake WHERE event_id=$1",
+            &event,
+        )
+        .await
+        .expect("the message has a room");
+        let agent = text(
+            &f,
+            "SELECT puppet_mxid AS value FROM hagency_agent_v1.management_agent_matrix WHERE assignment_id=$1",
+            &issued.command.assignment_id,
+        )
+        .await
+        .expect("the Agent has a Matrix ID");
+        let sent_again = async || {
+            let input = serde_json::from_value(json!({
+                "roomId": room,
+                "eventId": event,
+                "copyEventId": format!("${first}_copy"),
+                "agents": [agent],
+            }))
+            .unwrap();
+            let reply = f
+                .domain
+                .record_shared_sent_again(&f.outsider.p, input)
+                .await
+                .unwrap();
+            assert_eq!(reply["recorded"], json!([agent]), "{when}");
+        };
+        let evidence = if work.is_some() {
+            attempts::result(&issued, "stopped", 220)
+        } else {
+            unstarted(&f, &issued, 210).await
+        };
+        match when {
+            "held" => {
+                sent_again().await;
+                let reply = retry(&f, &lost, &issued, 1, evidence).await.unwrap();
+                assert_ne!(reply.demand.state, "retry_offered");
+            }
+            "given_back" => {
+                // Its computer reports that the process ended before the
+                // turn: the message is given back. Then it is recorded, and
+                // then the computer asks for the retry.
+                record(&f, &issued, evidence.clone()).await.unwrap();
+                sent_again().await;
+                let reply = retry(&f, &lost, &issued, 1, evidence).await.unwrap();
+                assert_eq!(reply.demand.state, "head_changed");
+            }
+            "retry_offered" => {
+                let reply = retry(&f, &lost, &issued, 1, evidence).await.unwrap();
+                assert_eq!(reply.demand.state, "retry_offered");
+                sent_again().await;
+                let refused = f
+                    .domain
+                    .start_shared_demand(
+                        &f.owner.p,
+                        &f.policy,
+                        &lost.offer.demand_id,
+                        after_stopped(
+                            &reply.demand,
+                            &issued,
+                            &reply.acknowledgement.receipt_digest,
+                            221,
+                            1,
+                        ),
+                        &m.gateway,
+                    )
+                    .await;
+                assert!(
+                    matches!(
+                        refused,
+                        Err(crate::Error::Conflict("shared_demand_not_current"))
+                    ),
+                    "{refused:?}"
+                );
+            }
+            _ => {
+                sent_again().await;
+                let reply = retry(&f, &lost, &issued, 1, evidence).await.unwrap();
+                assert_eq!(reply.demand.state, "head_changed");
+            }
+        }
+        let offered = next_offer(&f).await;
+        assert_eq!(offered.offer.event_id, format!("${next}"), "{when}");
+        let status = status_of(&f, &room, &f.outsider.p, &event).await;
+        if let (Some(work), "held") = (&work, when) {
+            assert_eq!(released(&f, &work.id).await, 0);
+            assert!(still_bound(&f, &work.id).await);
+            assert_eq!(work_state(&f, &work.id).await, "cancelled");
+            assert_eq!(
+                status,
+                json!(["cancelled", "never_started", "never_started", false])
+            );
+            assert!(logged(&lost.offer.demand_id).is_empty());
+        } else {
+            assert_eq!(recovered(&f, &lost).await.state, "head_changed", "{when}");
+            assert_eq!(
+                block_payload(&f, &lost.offer.demand_id).await.as_deref(),
+                Some("\"retry_not_requested\""),
+                "{when}"
+            );
+            assert_eq!(
+                status,
+                json!(["blocked", "head_changed", "retry_not_requested", false]),
+                "{when}"
+            );
+        }
+        if let (Some(work), "given_back" | "retry_offered") = (&work, when) {
+            assert_eq!(released(&f, &work.id).await, 1, "{when}");
+            assert_eq!(
+                logged(&lost.offer.demand_id),
+                vec![
+                    ("released".into(), None),
+                    ("ended".into(), Some("retry_not_requested".into()))
+                ],
+                "{when}"
+            );
+        }
+        let query = serde_json::from_value(json!({"roomId": room})).unwrap();
+        let read = f
+            .domain
+            .shared_approvals(&f.outsider.p, query)
+            .await
+            .unwrap();
+        let row = read["executions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["eventId"] == event)
+            .cloned()
+            .unwrap();
+        assert_eq!(row["sentAgain"], true, "{row}");
+        assert!(row.get("notOfferedBecause").is_none(), "{row}");
+    }
+}
+
+/// Going back. The re-offer's migration, 000169, is newer than main's 000164
+/// (the record of work given up at its period), 000165 (the run control an
+/// encrypted message's candidate arrived under) and 000166 (messages sent
+/// again), and touches nothing of theirs, nor they of it. Going back from it
+/// takes its down step alone, which gives main's schema and keeps the guard
+/// on work starts refusing work that was given back, as it keeps that record.
+/// The up steps in version order, each run once more, give the same schema;
+/// the down steps, newest first, give main's and then the schema before
+/// 000164. A database that ran an earlier draft of 000169 numbered 000163 had
+/// its objects before main's three: up in that order and 000169 over it, the
+/// schema is the same, and 000169's down step alone again gives main's. All
+/// of it runs in one transaction that is rolled back.
+#[tokio::test]
+#[ignore = "requires dedicated PostgreSQL database via HAGENCY_AGENT_TEST_DATABASE_URL"]
+async fn shared_demand_reoffer_migration_goes_back_alone_and_keeps_given_back_work_unstarted() {
     let (f, r, _admin, _a, m) = Box::pin(setup()).await;
     let (d, _) = qualify(&f).await;
     let stopped = attempts::stop(&f, &d, 201).await;
@@ -1330,11 +1513,10 @@ async fn shared_demand_reoffer_migration_goes_back_in_either_order_and_keeps_giv
             .is_some_and(|e| e.contains("shared_work_definitively_not_started"))
     };
     assert!(refused(&guarded_start(&mut db, &work.id).await));
-    // Back past both, 000163 first, as by hand.
+    // Back from 000169 alone: main's schema.
     db.batch_execute(REOFFERS_DOWN).await.unwrap();
-    db.batch_execute(WORK_CAUSE_DOWN).await.unwrap();
-    let down = schema_objects(&mut db).await;
-    let has = |line: &str| down.iter().any(|x| x.starts_with(line));
+    let main_schema = schema_objects(&mut db).await;
+    let has = |line: &str| main_schema.iter().any(|x| x.starts_with(line));
     assert!(has("relation management_shared_demand_released_bindings r"));
     assert!(has(
         "function hagency_agent_v1.shared_agent_serves(text,text,bigint)"
@@ -1342,30 +1524,55 @@ async fn shared_demand_reoffer_migration_goes_back_in_either_order_and_keeps_giv
     assert!(!has(
         "trigger hagency_agent_v1.management_shared_runtimes CREATE TRIGGER fence_shared_release"
     ));
-    assert!(!has("column management_shared_work_expiries.cause"));
+    // What main's three add stays.
+    let mains = [
+        "column management_shared_work_expiries.cause",
+        "column management_shared_e2ee_candidates.control_revision",
+        "relation management_shared_sent_again r",
+    ];
+    for line in mains {
+        assert!(current.iter().any(|x| x.starts_with(line)), "{line}");
+        assert!(has(line), "{line}");
+    }
     // The work that was given back still cannot start.
     assert!(refused(&guarded_start(&mut db, &work.id).await));
-    // Up again as on a database that has main first: 000164, then 000163,
-    // and each once more.
-    for step in [WORK_CAUSE_UP, REOFFERS_UP, WORK_CAUSE_UP, REOFFERS_UP] {
+    // Then main's three, newest first.
+    for step in [SENT_AGAIN_DOWN, CANDIDATE_CONTROL_DOWN, WORK_CAUSE_DOWN] {
         db.batch_execute(step).await.unwrap();
     }
-    same_schema(
-        &current,
-        &schema_objects(&mut db).await,
-        "000164 then 000163",
-    );
-    // Back in Diesel's order, 000164 first: the same schema.
-    db.batch_execute(WORK_CAUSE_DOWN).await.unwrap();
+    let down = schema_objects(&mut db).await;
+    for line in mains {
+        assert!(!down.iter().any(|x| x.starts_with(line)), "{line}");
+    }
+    // Up in version order, each once more: the schema the database had.
+    let main = [
+        WORK_CAUSE_UP,
+        CANDIDATE_CONTROL_UP,
+        SENT_AGAIN_UP,
+        REOFFERS_UP,
+    ];
+    for step in main.iter().cycle().take(8) {
+        db.batch_execute(step).await.unwrap();
+    }
+    same_schema(&current, &schema_objects(&mut db).await, "version order");
+    // Down, newest first.
     db.batch_execute(REOFFERS_DOWN).await.unwrap();
-    same_schema(&down, &schema_objects(&mut db).await, "down, 000164 first");
-    // Up in version order: the schema the database had.
-    db.batch_execute(REOFFERS_UP).await.unwrap();
-    db.batch_execute(WORK_CAUSE_UP).await.unwrap();
+    same_schema(&main_schema, &schema_objects(&mut db).await, "000169 down");
+    for step in [SENT_AGAIN_DOWN, CANDIDATE_CONTROL_DOWN, WORK_CAUSE_DOWN] {
+        db.batch_execute(step).await.unwrap();
+    }
+    same_schema(&down, &schema_objects(&mut db).await, "down, newest first");
+    // As on a database that ran the draft numbered 000163 before main's
+    // three: the re-offer's objects first, then main's, then 000169.
+    for step in [REOFFERS_UP].iter().chain(&main) {
+        db.batch_execute(step).await.unwrap();
+    }
+    same_schema(&current, &schema_objects(&mut db).await, "the draft first");
+    db.batch_execute(REOFFERS_DOWN).await.unwrap();
     same_schema(
-        &current,
+        &main_schema,
         &schema_objects(&mut db).await,
-        "000163 then 000164",
+        "000169 down after the draft",
     );
     db.batch_execute("ROLLBACK").await.unwrap();
     assert_eq!(released(&f, &work.id).await, 1);
