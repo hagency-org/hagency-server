@@ -387,6 +387,8 @@ impl App {
                 "shared-claude-execution-v1",
                 "shared-octos-execution-v1",
                 "agent-settlement-v1",
+                // An offer may name its provider account (`accountKey`).
+                "contribution-account-v1",
             ];
             if self
                 .management

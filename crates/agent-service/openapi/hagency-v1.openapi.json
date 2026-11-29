@@ -22629,7 +22629,7 @@
     }
   },
   "x-source-sha256": {
-    "crates/agent-service/src/api.rs": "604e514ebac26317ff6a43bd024135b960f5d2321d88ff8c92c811fa0fe7a194",
+    "crates/agent-service/src/api.rs": "f7837e656055ceddfb08ddb5f5578eff8eea6138a4f3d20a1d50f11cd57b8051",
     "crates/agent-service/src/api_transport.rs": "6ae8f015419f7d02db2e1dc252e27c24659beab94658264195cff8046c84ddf7",
     "crates/agent-service/src/transport_history.rs": "1d61b13ea345751e23d7d9078acb5c389d1fc8e71a827a25db9ebfb3c389266e",
     "crates/agent-service/src/api_configuration.rs": "300a8bc39ea2de23d653b7492787d7392323cc37c2fb979d6a60c83d6fa6c81f",
