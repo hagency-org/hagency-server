@@ -41,8 +41,11 @@ pub(super) const STOPPED_WAIT_MS: i64 = UNCERTAIN_GRACE_MS;
 // bounds every execute lease. Observe and cleanup tickets are not evidence of
 // a live process and never extend the bound. Activity leases and work
 // transitions are the server's process evidence. A fence clears the current
-// activity end; the first lease is minted inside the window and lasts at most
-// 30 s, and every renewal keeps its own end.
+// activity end, so each lease keeps its own: the first one and every renewal
+// are rows of the renewals table, and the latest of their ends is read here.
+// A first lease that an earlier server minted has no row. It was minted
+// inside the window and lasted at most 30 s, and that bound stays for every
+// runtime as the least the evidence reaches, as it always was.
 const LAST_EVIDENCE: &str = "GREATEST(r.expires_at_ms,r.activity_until_ms,\
  CASE WHEN r.activity_epoch>0 THEN r.expires_at_ms+30000 ELSE 0 END,\
  coalesce((SELECT max(x.expires_at_ms) FROM hagency_agent_v1.management_shared_activity_renewals x WHERE x.runtime_id=r.id),0),\
@@ -139,7 +142,7 @@ async fn waits_over(db: &mut AsyncPgConnection, demand: Option<&str>, now: i64) 
 
 async fn stop(db: &mut AsyncPgConnection, id: &str) -> Result<()> {
     // The fence's record says that the time bound gave this process up
-    // (`stopSource`, migration 2026-11-28-000161).
+    // (`stopSource`, migration 2026-11-29-000163).
     sql_query("SELECT set_config('hagency.time_bound_stop',$1,true)")
         .bind::<Text, _>(id)
         .execute(db)

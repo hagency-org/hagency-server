@@ -1153,7 +1153,7 @@ async fn shared_demand_v2_released_work_is_a_waiting_event_again_for_a_stop_and_
 /// PostgreSQL runs the triggers of one row event in the order of their
 /// names. At a process's fence the release must see the work before
 /// `fence_shared_work` cancels it, and the fence's record counts what both
-/// did (migration 2026-11-28-000161): renamed out of that order, the release
+/// did (migration 2026-11-29-000163): renamed out of that order, the release
 /// would find nothing to give back, silently.
 #[tokio::test]
 #[ignore = "requires dedicated PostgreSQL database via HAGENCY_AGENT_TEST_DATABASE_URL"]
@@ -2567,88 +2567,116 @@ async fn shared_demand_v2_reoffer_switched_off_keeps_v1_retries_and_ends_message
 #[tokio::test]
 #[ignore = "requires dedicated PostgreSQL database via HAGENCY_AGENT_TEST_DATABASE_URL"]
 async fn shared_demand_v2_budget_applied_after_a_release_opens_no_retry_and_the_message_ends() {
-    let (mut f, r, admin, _a, m) = Box::pin(setup()).await;
-    f.policy = f
-        .policy
-        .clone()
-        .with_agent_budget_deltas(true)
-        .with_shared_budget_execution(true);
-    let (d, _) = qualify(&f).await;
-    let stopped = attempts::stop(&f, &d, 201).await;
-    retain(&f, &r, &m, "budget_after_release").await;
-    retain(&f, &r, &m, "budget_after_release_next").await;
-    let (lost, issued, first, _) = given(&f, &m, &d, &stopped, true).await;
-    // The process ends before its turn and its executor reports it; the
-    // message is taken back.
-    let evidence = attempts::result(&issued, "stopped", 220);
-    record(&f, &issued, evidence.clone()).await.unwrap();
-    assert_eq!(released(&f, &first.id).await, 1);
-    // A budget change is applied to the Agent before the executor asks for
-    // the retry. From then on the message reads as ended, as every message
-    // the earlier protocol had started when the budget was applied, and it
-    // keeps that one reading whichever record ends it below.
-    budget_tests::apply_delta(&f, &r, &admin, 25, 230).await;
-    let ended = json!(["blocked", "head_changed", "budget_applied", true]);
-    let reading =
-        async || status_of(&f, &first.room_id, &f.outsider.p, "$budget_after_release").await;
-    assert_eq!(reading().await, ended);
-    // The stop is already recorded, and no retry is opened.
-    let reply = retry(&f, &lost, &issued, 1, evidence).await.unwrap();
-    assert_eq!(
-        (reply.demand.state.as_str(), reply.demand.retry),
-        ("start_committed", None)
-    );
-    assert_eq!(retries_opened(&f, &lost.offer.demand_id).await, 0);
-    assert!(conflict(
-        f.domain
-            .start_shared_demand(
-                &f.owner.p,
-                &f.policy,
-                &lost.offer.demand_id,
-                after_stopped(
-                    &reply.demand,
-                    &issued,
-                    &reply.acknowledgement.receipt_digest,
-                    221,
-                    1
-                ),
-                &m.gateway,
+    // The Agent's budget queue comes upon the message before its wait for
+    // its executor is over, or after.
+    for queue_first in [true, false] {
+        let (mut f, r, admin, _a, m) = Box::pin(setup()).await;
+        f.policy = f
+            .policy
+            .clone()
+            .with_agent_budget_deltas(true)
+            .with_shared_budget_execution(true);
+        let (d, _) = qualify(&f).await;
+        let stopped = attempts::stop(&f, &d, 201).await;
+        let event = format!("budget_after_release_{queue_first}");
+        retain(&f, &r, &m, &event).await;
+        retain(&f, &r, &m, &format!("{event}_next")).await;
+        let (lost, issued, first, _) = given(&f, &m, &d, &stopped, true).await;
+        let demand = lost.offer.demand_id.clone();
+        // The process ends before its turn and its executor reports it; the
+        // message is taken back.
+        let evidence = attempts::result(&issued, "stopped", 220);
+        record(&f, &issued, evidence.clone()).await.unwrap();
+        assert_eq!(released(&f, &first.id).await, 1);
+        // A budget change is applied to the Agent before the executor asks
+        // for the retry. From then on the message reads as ended, as every
+        // message the earlier protocol had started when the budget was
+        // applied, and it keeps that one reading whichever record ends it
+        // below.
+        budget_tests::apply_delta(&f, &r, &admin, 25, 230).await;
+        let ended = json!(["blocked", "head_changed", "budget_applied", true]);
+        let reading =
+            async || status_of(&f, &first.room_id, &f.outsider.p, &format!("${event}")).await;
+        assert_eq!(reading().await, ended);
+        // The stop is already recorded, and no retry is opened.
+        let reply = retry(&f, &lost, &issued, 1, evidence).await.unwrap();
+        assert_eq!(
+            (reply.demand.state.as_str(), reply.demand.retry),
+            ("start_committed", None)
+        );
+        assert_eq!(retries_opened(&f, &demand).await, 0);
+        assert!(conflict(
+            f.domain
+                .start_shared_demand(
+                    &f.owner.p,
+                    &f.policy,
+                    &demand,
+                    after_stopped(
+                        &reply.demand,
+                        &issued,
+                        &reply.acknowledgement.receipt_digest,
+                        221,
+                        1
+                    ),
+                    &m.gateway,
+                )
+                .await,
+            "shared_budget_execution_required"
+        ));
+        // The budget's queue does not wait behind it: it records that end
+        // and offers the next message.
+        let queue = async || {
+            let offered = f
+                .domain
+                .poll_shared_budget_demand(&f.owner.p, &f.policy, ExecutorPollInput::default())
+                .await
+                .unwrap()
+                .demand
+                .expect("the next message is offered");
+            assert_eq!(offered.offer.event_id, format!("${event}_next"));
+            assert_eq!(reading().await, ended);
+        };
+        if queue_first {
+            queue().await;
+            // A message has one end, its first: the queue records it on the
+            // message as well.
+            assert_eq!(intake_of(&f, &demand).await, "blocked/head_changed");
+        }
+        // Its wait for its executor is over at its bound. It ends there with
+        // the budget's reason, unless the queue ended it first: then nothing
+        // is recorded over that end.
+        let bound = issued.command.expires_at_ms + 30_000 + 180_000 + 180_000;
+        f.domain.set_management_test_clock(bound - 1).await.unwrap();
+        f.domain.sweep_shared_attempt_timeouts().await.unwrap();
+        assert_eq!(block_payload(&f, &demand).await, None);
+        f.domain.set_management_test_clock(bound).await.unwrap();
+        f.domain.sweep_shared_attempt_timeouts().await.unwrap();
+        f.domain.reset_management_test_clock().await.unwrap();
+        if !queue_first {
+            queue().await;
+        }
+        assert_eq!(intake_of(&f, &demand).await, "blocked/head_changed");
+        let (state, block, log) = if queue_first {
+            ("blocked", None, vec![("released".into(), None)])
+        } else {
+            (
+                "head_changed",
+                Some("\"budget_applied\""),
+                vec![
+                    ("released".into(), None),
+                    ("ended".into(), Some("budget_applied".into())),
+                ],
             )
-            .await,
-        "shared_budget_execution_required"
-    ));
-    // The budget's queue does not wait behind it: it records that end and
-    // offers the next message.
-    let offered = f
-        .domain
-        .poll_shared_budget_demand(&f.owner.p, &f.policy, ExecutorPollInput::default())
-        .await
-        .unwrap()
-        .demand
-        .expect("the next message is offered");
-    assert_eq!(offered.offer.event_id, "$budget_after_release_next");
-    assert_eq!(reading().await, ended);
-    // For its executor the message ends at its bound, with the same reason.
-    let bound = issued.command.expires_at_ms + 30_000 + 180_000 + 180_000;
-    f.domain.set_management_test_clock(bound - 1).await.unwrap();
-    f.domain.sweep_shared_attempt_timeouts().await.unwrap();
-    assert_eq!(block_payload(&f, &lost.offer.demand_id).await, None);
-    f.domain.set_management_test_clock(bound).await.unwrap();
-    f.domain.sweep_shared_attempt_timeouts().await.unwrap();
-    f.domain.reset_management_test_clock().await.unwrap();
-    assert_eq!(recovered(&f, &lost).await.state, "head_changed");
-    assert_eq!(
-        block_payload(&f, &lost.offer.demand_id).await.as_deref(),
-        Some("\"budget_applied\"")
-    );
-    assert_eq!(reading().await, ended);
-    assert_eq!(
-        logged(&lost.offer.demand_id),
-        vec![
-            ("released".into(), None),
-            ("ended".into(), Some("budget_applied".into()))
-        ]
-    );
+        };
+        assert_eq!(recovered(&f, &lost).await.state, state, "{queue_first}");
+        assert_eq!(
+            block_payload(&f, &demand).await.as_deref(),
+            block,
+            "{queue_first}"
+        );
+        assert_eq!(reading().await, ended);
+        assert_eq!(logged(&demand), log, "{queue_first}");
+    }
 }
 
 #[tokio::test]
@@ -2698,6 +2726,361 @@ async fn shared_demand_v2_period_turn_ends_a_message_given_back() {
         json!(["expired", "event_expired", "event_expired", true])
     );
     f.domain.reset_management_test_clock().await.unwrap();
+}
+
+/// Sets the end of the 24 hours of `demand`'s message just before now, as if
+/// it had arrived a day ago (the intake's guard is set aside for that).
+async fn day_over(f: &Fixture, demand: &str) {
+    let mut db = AsyncPgConnection::establish(&f.url).await.unwrap();
+    db.batch_execute(&format!(
+        "ALTER TABLE hagency_agent_v1.management_shared_intake DISABLE TRIGGER USER;\
+         UPDATE hagency_agent_v1.management_shared_intake q \
+          SET expires_at_ms=(extract(epoch from clock_timestamp())*1000)::bigint-1 \
+          FROM hagency_agent_v1.management_shared_demands d WHERE d.intake_id=q.id AND d.id='{demand}';\
+         ALTER TABLE hagency_agent_v1.management_shared_intake ENABLE TRIGGER USER"
+    ))
+    .await
+    .unwrap();
+}
+/// The state and reason the intake of `demand`'s message holds.
+async fn intake_of(f: &Fixture, demand: &str) -> String {
+    text(
+        f,
+        "SELECT q.state||'/'||coalesce(q.reason,'') AS value FROM hagency_agent_v1.management_shared_intake q JOIN hagency_agent_v1.management_shared_demands d ON d.intake_id=q.id WHERE d.id=$1",
+        demand,
+    )
+    .await
+    .unwrap()
+}
+/// When the 24 hours of a message taken back are over.
+#[derive(Clone, Copy, Debug)]
+enum DayEnds {
+    /// Before its process was fenced.
+    BeforeTheFence,
+    /// By the time its wait for its executor is over.
+    WithTheWait,
+    /// After its wait for its executor ended it.
+    AfterTheWait,
+}
+
+/// A message taken back keeps its 24 hours, counted from its arrival: its
+/// time ends it as it ends any waiting message (`event_expired`), also when
+/// it was over before the fence took the message back, and also when its
+/// wait for its executor is over by then. Every write that would end that
+/// wait applies the message's time limits first, and a message whose time is
+/// over is given no retry. A message has one end, its first: one that its
+/// wait ended keeps that end once its 24 hours are over. Only an end of the
+/// wait is logged as the end of a message taken back.
+#[tokio::test]
+#[ignore = "requires dedicated PostgreSQL database via HAGENCY_AGENT_TEST_DATABASE_URL"]
+async fn shared_demand_v2_message_taken_back_keeps_its_day_and_its_first_end() {
+    for case in [
+        DayEnds::BeforeTheFence,
+        DayEnds::WithTheWait,
+        DayEnds::AfterTheWait,
+    ] {
+        let (f, r, _admin, _a, m) = Box::pin(setup()).await;
+        let (d, _) = qualify(&f).await;
+        let stopped = attempts::stop(&f, &d, 201).await;
+        let event = format!("day_{case:?}");
+        retain(&f, &r, &m, &event).await;
+        let (lost, issued, first, _) = given(&f, &m, &d, &stopped, true).await;
+        let demand = lost.offer.demand_id.clone();
+        if let DayEnds::BeforeTheFence = case {
+            // Its executor reports that the process stopped before its turn
+            // and asks for the retry. The fence takes the message back, and
+            // its time ends it there: no retry is opened.
+            day_over(&f, &demand).await;
+            let reply = retry(
+                &f,
+                &lost,
+                &issued,
+                1,
+                attempts::result(&issued, "stopped", 220),
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                (reply.demand.state.as_str(), reply.demand.retry),
+                ("expired", None)
+            );
+        } else {
+            // The process goes silent, and the time bound stops it: the
+            // message is taken back and waits for its executor's evidence.
+            time_bound(&f, &issued).await;
+        }
+        assert_eq!(released(&f, &first.id).await, 1, "{case:?}");
+        // Past every bound of its wait, with its 24 hours not yet over.
+        let late = db_now(&f).await + 3_600_000;
+        if let DayEnds::AfterTheWait = case {
+            f.domain.set_management_test_clock(late).await.unwrap();
+            f.domain.sweep_shared_attempt_timeouts().await.unwrap();
+            assert_eq!(
+                block_payload(&f, &demand).await.as_deref(),
+                Some("\"retry_lapsed\"")
+            );
+            f.domain.reset_management_test_clock().await.unwrap();
+        }
+        if let DayEnds::WithTheWait | DayEnds::AfterTheWait = case {
+            day_over(&f, &demand).await;
+        }
+        f.domain.set_management_test_clock(late).await.unwrap();
+        f.domain.sweep_shared_attempt_timeouts().await.unwrap();
+        let read = recovered(&f, &lost).await;
+        f.domain.reset_management_test_clock().await.unwrap();
+        let (state, intake, block, status, log) = match case {
+            DayEnds::AfterTheWait => (
+                "head_changed",
+                "blocked/head_changed",
+                Some("\"retry_lapsed\""),
+                json!(["blocked", "head_changed", "retry_lapsed", true]),
+                vec![
+                    ("released".into(), None),
+                    ("ended".into(), Some("retry_lapsed".into())),
+                ],
+            ),
+            _ => (
+                "expired",
+                "expired/event_expired",
+                None,
+                json!(["expired", "event_expired", "event_expired", true]),
+                vec![("released".into(), None)],
+            ),
+        };
+        assert_eq!((read.state.as_str(), read.retry), (state, None), "{case:?}");
+        assert_eq!(intake_of(&f, &demand).await, intake, "{case:?}");
+        assert_eq!(
+            block_payload(&f, &demand).await.as_deref(),
+            block,
+            "{case:?}"
+        );
+        assert_eq!(retries_opened(&f, &demand).await, 0, "{case:?}");
+        assert_eq!(
+            status_of(&f, &first.room_id, &f.outsider.p, &format!("${event}")).await,
+            status,
+            "{case:?}"
+        );
+        assert_eq!(work_items(&f, &format!("${event}")).await, 1, "{case:?}");
+        assert_eq!(logged(&demand), log, "{case:?}");
+    }
+}
+
+/// Work given to the process of a retry of a message taken back is made at
+/// the message's arrival, so its 24 hours hold there too: the work poll gives
+/// it up once they are over, and the message reads as expired, once. When
+/// that process ends later without its turn, nothing is taken back again (the
+/// work has ended), no retry is opened, and the next message is offered.
+#[tokio::test]
+#[ignore = "requires dedicated PostgreSQL database via HAGENCY_AGENT_TEST_DATABASE_URL"]
+async fn shared_demand_v2_work_of_a_retry_given_up_at_its_day_is_not_taken_back_again() {
+    let (f, r, _admin, _a, m) = Box::pin(setup()).await;
+    let (d, _) = qualify(&f).await;
+    let stopped = attempts::stop(&f, &d, 201).await;
+    retain(&f, &r, &m, "day_retried").await;
+    retain(&f, &r, &m, "day_retried_next").await;
+    let (lost, issued, first, _) = given(&f, &m, &d, &stopped, true).await;
+    let event = "$day_retried";
+    let reply = retry(
+        &f,
+        &lost,
+        &issued,
+        1,
+        attempts::result(&issued, "stopped", 220),
+    )
+    .await
+    .unwrap();
+    assert_eq!(reply.demand.state, "retry_offered");
+    assert_eq!(released(&f, &first.id).await, 1);
+    let started = f
+        .domain
+        .start_shared_demand(
+            &f.owner.p,
+            &f.policy,
+            &lost.offer.demand_id,
+            after_stopped(
+                &reply.demand,
+                &issued,
+                &reply.acknowledgement.receipt_digest,
+                221,
+                1,
+            ),
+            &m.gateway,
+        )
+        .await
+        .unwrap();
+    let activity = record(&f, &started, attempts::result(&started, "qualified", 230))
+        .await
+        .unwrap()
+        .activity
+        .unwrap();
+    let poll = async || {
+        f.domain
+            .poll_shared_work(
+                &f.owner.p,
+                &f.policy,
+                activity.authority.clone(),
+                &m.gateway,
+            )
+            .await
+            .unwrap()
+    };
+    let second = poll().await.expect("the retry is given the message");
+    assert_eq!(
+        (second.event_id.as_str(), second.created_at_ms),
+        (event, lost.offer.received_at_ms),
+        "made at the message's arrival"
+    );
+    f.domain
+        .acknowledge_shared_work(
+            &f.owner.p,
+            &f.policy,
+            SharedWorkInput {
+                authority: activity.authority.clone(),
+                work_id: second.id.clone(),
+                work_digest: allocation_digest(&second).unwrap(),
+            },
+            &m.gateway,
+        )
+        .await
+        .unwrap();
+    // The message's 24 hours are over (its work's arrival is moved back a
+    // day) while the retry's process lives on without beginning it.
+    let now = db_now(&f).await;
+    f.domain.set_management_test_clock(now).await.unwrap();
+    let mut db = AsyncPgConnection::establish(&f.url).await.unwrap();
+    db.batch_execute(&format!(
+        "ALTER TABLE hagency_agent_v1.management_shared_work DISABLE TRIGGER USER;\
+         UPDATE hagency_agent_v1.management_shared_work SET created_at_ms={at} WHERE id='{id}';\
+         ALTER TABLE hagency_agent_v1.management_shared_work ENABLE TRIGGER USER",
+        at = now - 86_400_000 - 1,
+        id = second.id
+    ))
+    .await
+    .unwrap();
+    assert!(poll().await.is_none(), "given up");
+    let expiries = async || {
+        count(
+            &f,
+            "SELECT count(*)::bigint AS count FROM hagency_agent_v1.management_shared_work_expiries WHERE work_id=$1",
+            &second.id,
+        )
+        .await
+    };
+    assert_eq!(expiries().await, 1);
+    let expired = json!(["expired", "event_expired", "event_expired", true]);
+    assert_eq!(
+        status_of(&f, &first.room_id, &f.outsider.p, event).await,
+        expired
+    );
+    // The process ends before its turn and its executor asks for a retry:
+    // the work has ended, so nothing is taken back and no retry is opened.
+    let again = retry(
+        &f,
+        &lost,
+        &started,
+        2,
+        attempts::result(&started, "stopped", 240),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        (again.demand.state.as_str(), again.demand.retry),
+        ("bound", Some(1))
+    );
+    assert_eq!(
+        fence_says(&fence_facts(&f, &started.command.command_id).await),
+        ("computer".into(), 0, 0)
+    );
+    assert_eq!(released(&f, &second.id).await, 0);
+    assert_eq!(work_state(&f, &second.id).await, "cancelled");
+    assert_eq!(retries_opened(&f, &lost.offer.demand_id).await, 1);
+    assert_eq!(expiries().await, 1);
+    assert_eq!(
+        status_of(&f, &first.room_id, &f.outsider.p, event).await,
+        expired
+    );
+    assert_eq!(
+        next_offer(&f).await.offer.event_id,
+        "$day_retried_next",
+        "the queue moves on"
+    );
+    f.domain.reset_management_test_clock().await.unwrap();
+    assert_eq!(work_items(&f, event).await, 2);
+    assert_eq!(
+        logged(&lost.offer.demand_id),
+        vec![("released".into(), None)]
+    );
+}
+
+/// A message taken back that waits for its executor ends at once when its
+/// reservation is fenced for good, as every waiting message does (migration
+/// 2026-11-29-000162), and keeps that end: its wait for its executor, over
+/// later, records nothing over it, and no process is given it again. Its
+/// sender reads that no reservation of the Agent is left that a copy could
+/// reach (`agent_retired`); nobody else is told. No end of it is logged, as
+/// for a message taken back that is stopped or expires.
+#[tokio::test]
+#[ignore = "requires dedicated PostgreSQL database via HAGENCY_AGENT_TEST_DATABASE_URL"]
+async fn shared_demand_v2_message_taken_back_ends_with_its_fenced_reservation() {
+    let (f, r, _admin, _a, m) = Box::pin(setup()).await;
+    let (d, _) = qualify(&f).await;
+    let stopped = attempts::stop(&f, &d, 201).await;
+    retain(&f, &r, &m, "fenced_taken_back").await;
+    let event = "$fenced_taken_back";
+    let (lost, issued, first, _) = given(&f, &m, &d, &stopped, true).await;
+    let demand = lost.offer.demand_id.clone();
+    let at = time_bound(&f, &issued).await;
+    assert_eq!(released(&f, &first.id).await, 1);
+    assert_eq!(recovered(&f, &lost).await.state, "start_committed");
+    f.domain.reset_management_test_clock().await.unwrap();
+    let current = f
+        .domain
+        .management_agent_request(&f.outsider.p, &f.policy, &r.id)
+        .await
+        .unwrap();
+    f.domain
+        .cancel_managed_agent_request(
+            &f.outsider.p,
+            &f.policy,
+            &r.id,
+            RevokeInput {
+                command_id: "taken_back_cancel".into(),
+                expected_revision: current.revision,
+            },
+        )
+        .await
+        .unwrap();
+    let fenced = "blocked/assignment_authority_changed";
+    assert_eq!(intake_of(&f, &demand).await, fenced);
+    // Its wait for its executor is over later: nothing is recorded over the
+    // fence's end.
+    f.domain
+        .set_management_test_clock(at + 3_600_000)
+        .await
+        .unwrap();
+    f.domain.sweep_shared_attempt_timeouts().await.unwrap();
+    f.domain.reset_management_test_clock().await.unwrap();
+    assert_eq!(block_payload(&f, &demand).await, None);
+    assert_eq!(intake_of(&f, &demand).await, fenced);
+    assert_eq!(
+        status_of(&f, &first.room_id, &f.outsider.p, event).await,
+        json!([
+            "blocked",
+            "assignment_authority_changed",
+            "assignment_authority_changed",
+            false
+        ])
+    );
+    assert_eq!(
+        sending_again(&f, &first.room_id, &f.outsider.p, event).await,
+        json!([false, "agent_retired"])
+    );
+    assert_eq!(
+        sending_again(&f, &first.room_id, &f.owner.p, event).await,
+        json!([false, null])
+    );
+    assert_eq!(work_items(&f, event).await, 1);
+    assert_eq!(logged(&demand), vec![("released".into(), None)]);
 }
 
 #[tokio::test]

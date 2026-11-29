@@ -8,26 +8,32 @@
 --
 -- From here on such a message goes back to the queue at the moment its
 -- process is fenced, as if it had not been handed out, when the operator has
--- switched this on (the service then sets `hagency.shared_demand_reoffers` to
--- `on` in each of its transactions; nothing else sets it) and three things
--- hold. The executor said, in the start that began the process, that it takes
--- messages back (`reoffers`); an executor that did not say so keeps the
--- terminal behaviour, byte for byte. The Agent still serves, by the rule by
--- which the chat status offers to send a message again
--- (`shared_agent_serves()` below), and no budget change was applied to it.
--- And the work was still to run.
+-- switched this on (the service sets `hagency.shared_demand_reoffers` in
+-- every transaction of its agent domain store, `on` only while the switch is
+-- on; nothing else sets it) and three things hold. The executor said, in the
+-- start that began the process, that it takes messages back (`reoffers`); an
+-- executor that did not say so keeps the terminal behaviour, byte for byte.
+-- The Agent still serves, by the rule by which the chat status offers to
+-- send a message again (`shared_agent_serves()` below, read here on the
+-- message's own reservation), and no budget change was applied to it. And
+-- the work was still to run: work that a decision had already ended (its
+-- period turned, its budget changed, or its message's 24 hours were over,
+-- migration 2026-11-29-000162) stays ended.
 --
--- A message given back is a waiting message: it keeps its place, its
--- attempts are counted (the first and at most three more), a Stop cancels it
--- with the others, and its expiry and the turn of its period end it. The
--- retry is opened only at the executor's request with its evidence that the
--- process stopped, and only where its start would be accepted. An executor
--- that reports the stop without asking ends the message at its next poll; one
--- that does not come back for it, or for the retry it asked for, ends it
--- through a time bound kept by the server (`STOPPED_WAIT_MS`, the one wait
--- of a message whose process stopped before its turn; the block payload
--- `retry_lapsed`). So does a budget change applied to the Agent
--- since: the message is no longer offered.
+-- A message given back is a waiting message: it keeps its place, its attempts
+-- are counted (the first and at most three more), a Stop cancels it with the
+-- others, and its expiry, the turn of its period, a fence of its reservation
+-- (migration 2026-11-29-000162) and a replaced ledger end it. A message has
+-- one end, its first: each of these, and the ends below, end only a message
+-- that still waits. Its 24 hours count from its arrival, also for the work a
+-- later process is given for it. The retry is opened only at the executor's
+-- request with its evidence that the process stopped, and only where its
+-- start would be accepted. An executor that reports the stop without asking
+-- ends the message at its next poll; one that does not come back for it, or
+-- for the retry it asked for, ends it through a time bound kept by the server
+-- (`STOPPED_WAIT_MS`, the one wait of a message whose process stopped before
+-- its turn; the block payload `retry_lapsed`). So does a budget change
+-- applied to the Agent since: the message is no longer offered.
 --
 -- The proof is the server's record and one premise. A start is recorded only
 -- for a process with a live lease, a fence ends the lease, and writes are
@@ -149,7 +155,8 @@ BEGIN
  -- message that is still bound, an Agent that still serves, a start that
  -- said it takes messages back, and work of a fenced process that never
  -- began and was still to run. Work that a decision had already ended (its
- -- period turned, its budget changed) is not released.
+ -- period turned, its budget changed, its message's 24 hours were over) is
+ -- not released.
  IF NOT EXISTS(SELECT 1 FROM hagency_agent_v1.management_shared_demand_bindings b
    JOIN hagency_agent_v1.management_shared_demands d ON d.id=b.demand_id
    JOIN hagency_agent_v1.management_shared_intake q ON q.id=d.intake_id
@@ -288,13 +295,14 @@ $$;
 -- `fence_shared_work` (triggers on one event run in the order of their
 -- names), which then cancels the work: here the work is still as the fence
 -- found it, so work that a decision had already cancelled (its period
--- turned, its budget changed) is told apart and stays ended. Only a message
--- that was given to a process started for it by a start that said it takes
--- messages back is released, and only while its Agent serves: such a demand
--- has a start to retry. A fence that ends the Agent itself (a withdrawn
--- request, a replaced ledger) or stops it releases nothing: those steps are
--- recorded before the processes are fenced (a Stop changes the Agent's
--- control first, and the message its process held ends as before).
+-- turned, its budget changed, its message's 24 hours were over) is told
+-- apart and stays ended. Only a message that was given to a process started
+-- for it by a start that said it takes messages back is released, and only
+-- while its Agent serves: such a demand has a start to retry. A fence that
+-- ends the Agent itself (a withdrawn request, a replaced ledger) or stops it
+-- releases nothing: those steps are recorded before the processes are fenced
+-- (a Stop changes the Agent's control first, and the message its process
+-- held ends as before).
 CREATE OR REPLACE FUNCTION hagency_agent_v1.release_unstarted_shared_work() RETURNS trigger LANGUAGE plpgsql AS $$
 DECLARE b record; at_ms bigint := (extract(epoch from clock_timestamp())*1000)::bigint;
  -- The service's clock, which only its tests set; the reservation's time is

@@ -545,8 +545,14 @@ async fn shared_demand_http_roles_exact_device_generation_and_disabled_history()
             .await
             .unwrap()
             .state,
-        "offered"
+        // Registering the computer again moved its device to a new
+        // generation, which fenced the Agent it executed under the earlier
+        // one for good: the message it was offered and never began has
+        // ended.
+        "blocked"
     );
+    let mut db = AsyncPgConnection::establish(&f.url).await.unwrap();
+    assert!(sql_query("SELECT a.state='fenced' AND i.state='blocked' AND i.reason='assignment_authority_changed' AS matched FROM hagency_agent_v1.management_shared_assignments a JOIN hagency_agent_v1.management_shared_intake i ON i.assignment_id=a.id WHERE a.id=$1 AND i.event_id='$demand_roles'").bind::<Text,_>(&a.id).get_result::<Check>(&mut db).await.unwrap().matched);
     no_successor(&f, &a.id).await;
 }
 #[tokio::test]

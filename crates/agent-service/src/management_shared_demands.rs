@@ -336,8 +336,9 @@ async fn awaits_first_start(db: &mut AsyncPgConnection, q: &Queued, h: &Runtime)
 /// poll, an Agent that serves again by the fence would have its first
 /// message given back and run in the next process, and the next message,
 /// offered meanwhile behind the process that ended, could only end. The
-/// hold lifts once the work begins, or once the fence or a budget ends it
-/// (`cancelled`). An Agent with an applied budget is offered nothing here.
+/// hold lifts once the work begins, or once the fence, a budget or its
+/// message's 24 hours end it (`cancelled`, the work poll gives up work never
+/// begun then). An Agent with an applied budget is offered nothing here.
 async fn holds_unbegun_reoffer(
     db: &mut AsyncPgConnection,
     q: &Queued,
@@ -399,6 +400,11 @@ async fn refresh(
     h: &Runtime,
     now: i64,
 ) -> Result<()> {
+    // A message has one end, its first: one that no longer waits (its time,
+    // a Stop, a fence of its reservation, a replaced ledger or the budget's
+    // queue ended it) keeps that end, and every end below is written only
+    // onto a message that still waits (the database refuses a block of any
+    // other).
     if q.state != "pending" || binding(db, &d.id).await?.is_some() {
         return Ok(());
     }

@@ -1287,6 +1287,13 @@ pub mod hagency_agent_v1 {
     }
 
     diesel::table! {
+        hagency_agent_v1.management_shared_work_expiries (work_id) {
+            work_id -> Text,
+            expired_at_ms -> Int8,
+        }
+    }
+
+    diesel::table! {
         hagency_agent_v1.management_shared_work_receipts (id) {
             id -> Text,
             work_id -> Text,
@@ -1530,6 +1537,7 @@ pub mod hagency_agent_v1 {
             client_id -> Text,
             valid_until_ms -> Int8,
             revoked -> Bool,
+            activity_window_ms -> Nullable<Int8>,
         }
     }
 
@@ -1708,6 +1716,7 @@ pub mod hagency_agent_v1 {
     diesel::joinable!(management_shared_result_tickets -> management_shared_runtimes (runtime_id));
     diesel::joinable!(management_shared_runtimes -> management_shared_assignments (assignment_id));
     diesel::joinable!(management_shared_work -> management_shared_runtimes (runtime_id));
+    diesel::joinable!(management_shared_work_expiries -> management_shared_work (work_id));
     diesel::joinable!(management_shared_work_receipts -> management_shared_work (work_id));
     diesel::joinable!(management_shared_work_refusals -> management_shared_work (work_id));
     diesel::joinable!(management_verifications -> management_contributions (contribution_id));
@@ -1841,6 +1850,7 @@ pub mod hagency_agent_v1 {
         management_shared_runtime_fences,
         management_shared_runtimes,
         management_shared_work,
+        management_shared_work_expiries,
         management_shared_work_receipts,
         management_shared_work_refusals,
         management_verifications,

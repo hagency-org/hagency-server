@@ -98,6 +98,10 @@ pub(super) fn receipt(body: &str, room: &str) -> Result<Option<String>> {
     }
     Ok(r.event_id)
 }
+/// How long the record of an encrypted message that waits for a daemon able to
+/// read it is kept: its 24 hours, and six days in which the chat status lists
+/// it as ended if it was never admitted.
+pub(super) const CANDIDATE_KEPT_MS: i64 = 7 * 86_400_000;
 impl DomainStore {
     pub(crate) async fn retain_shared_encrypted(
         &self,
@@ -124,8 +128,12 @@ impl DomainStore {
             if event.sender_mxid.starts_with("@_hagency_") {
                 return Ok(());
             }
-            sql_query("DELETE FROM hagency_agent_v1.management_shared_e2ee_candidates WHERE received_at_ms<=$1").bind::<BigInt,_>(now-86_400_000).execute(db).await?;
-            let full=sql_query("SELECT EXISTS(SELECT 1 FROM hagency_agent_v1.management_shared_e2ee_candidates c JOIN hagency_agent_v1.shared_room_memberships m ON m.assignment_id=c.assignment_id WHERE m.room_id=$1 AND NOT EXISTS(SELECT 1 FROM hagency_agent_v1.management_shared_e2ee_candidates old WHERE old.assignment_id=c.assignment_id AND old.event_id=$2) GROUP BY c.assignment_id HAVING count(*)>=10000) AS matched").bind::<Text,_>(&event.room_id).bind::<Text,_>(&event.event_id).get_result::<Flag>(db).await?.matched;
+            // A candidate is admitted within 24 hours or never. Its record is
+            // kept longer, so that the chat status can list it as ended; only
+            // the ones that can still be admitted count against the room's
+            // capacity.
+            sql_query("DELETE FROM hagency_agent_v1.management_shared_e2ee_candidates WHERE received_at_ms<=$1").bind::<BigInt,_>(now-CANDIDATE_KEPT_MS).execute(db).await?;
+            let full=sql_query("SELECT EXISTS(SELECT 1 FROM hagency_agent_v1.management_shared_e2ee_candidates c JOIN hagency_agent_v1.shared_room_memberships m ON m.assignment_id=c.assignment_id WHERE m.room_id=$1 AND c.received_at_ms>$3 AND NOT EXISTS(SELECT 1 FROM hagency_agent_v1.management_shared_e2ee_candidates old WHERE old.assignment_id=c.assignment_id AND old.event_id=$2) GROUP BY c.assignment_id HAVING count(*)>=10000) AS matched").bind::<Text,_>(&event.room_id).bind::<Text,_>(&event.event_id).bind::<BigInt,_>(now-86_400_000).get_result::<Flag>(db).await?.matched;
             if full {
                 return Err(Error::Unavailable("encrypted_candidate_capacity"));
             }

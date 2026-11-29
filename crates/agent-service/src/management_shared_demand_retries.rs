@@ -12,7 +12,7 @@
 //! whether a turn began is the server's own record, not the executor's claim:
 //! a start is recorded before the turn and refused once the process is
 //! fenced. If the event had been given to that process, the database released
-//! it at the fence (migration 2026-11-28-000161), so it is a waiting event
+//! it at the fence (migration 2026-11-29-000163), so it is a waiting event
 //! again here. A `stopped` receipt for any other start is refused on this
 //! route, as before.
 use super::*;
@@ -88,16 +88,19 @@ async fn open(
     }
     let q = queued(db, &d.intake_id).await?;
     let now = clock(db).await?;
+    // The time limits of its intake first, as every poll applies them: its
+    // 24 hours or its period end it as `event_expired`, also when its wait
+    // for its executor is over by now. A message has one end, its first: one
+    // that no longer waits keeps the end it has, and nothing is opened for
+    // it.
+    intake::expire(db, &q.assignment_id, now).await?;
+    let q = queued(db, &d.intake_id).await?;
+    if q.state != "pending" {
+        return Ok(());
+    }
     // A message whose wait for its executor is over ends now, as the sweep
-    // would end it: by the time limits of its intake first (its 24 hours or
-    // its period end it as `event_expired`), then by its wait. Nothing is
-    // opened for it.
+    // would end it. Nothing is opened for it.
     if timeouts::wait_over(db, &d.id, now).await? {
-        intake::expire(db, &q.assignment_id, now).await?;
-        let q = queued(db, &d.intake_id).await?;
-        if q.state != "pending" {
-            return Ok(());
-        }
         return end_wait(db, d, &q).await;
     }
     let Ok(w) = authorize(db, p, &q, server, now, true).await else {
