@@ -602,6 +602,44 @@ async fn the_plain_start_refuses_a_work_that_ended_before_it_began() {
     ));
     assert_eq!(work_state(&f, &w.id).await, ("cancelled".into(), false));
 }
+/// Work whose message's 24 hours are over is given up by the plain start
+/// itself, with no work poll before it: the start is refused
+/// (`shared_work_not_started`) and the record of that end is kept, though
+/// the start's own transaction answers with a refusal.
+#[tokio::test]
+#[ignore = "dedicated PostgreSQL"]
+async fn the_plain_start_gives_up_work_past_its_day_and_keeps_the_record() {
+    let (f, _r, _admin, m, a, w, _, _) = Box::pin(bound_and_acknowledged("plain_past_day")).await;
+    // Made a day and a second ago.
+    let mut db = AsyncPgConnection::establish(&f.url).await.unwrap();
+    db.batch_execute(&format!(
+        "ALTER TABLE hagency_agent_v1.management_shared_work DISABLE TRIGGER USER;\
+         UPDATE hagency_agent_v1.management_shared_work SET created_at_ms=(extract(epoch from clock_timestamp())*1000)::bigint-86401000 WHERE id='{}';\
+         ALTER TABLE hagency_agent_v1.management_shared_work ENABLE TRIGGER USER",
+        w.id
+    ))
+    .await
+    .unwrap();
+    // Encrypted work starts through the plain start.
+    let late = f
+        .domain
+        .start_current_work(&f.owner.p, &f.policy, input(&a, &w), &m.gateway)
+        .await;
+    assert!(
+        matches!(late, Err(crate::Error::Conflict("shared_work_not_started"))),
+        "{late:?}"
+    );
+    assert_eq!(work_state(&f, &w.id).await, ("cancelled".into(), false));
+    assert_eq!(
+        sql_query("SELECT count(*)::bigint AS count FROM hagency_agent_v1.management_shared_work_expiries WHERE work_id=$1 AND cause='day'")
+            .bind::<Text, _>(&w.id)
+            .get_result::<Count>(&mut db)
+            .await
+            .unwrap()
+            .count,
+        1
+    );
+}
 #[tokio::test]
 #[ignore = "dedicated PostgreSQL"]
 async fn a_message_begun_before_a_budget_is_left_alone() {
@@ -2294,6 +2332,107 @@ async fn budget_execution_v3_long_reply_http_recovery_and_matrix_delivery() {
             assert_eq!(calls[0].1["m.relates_to"]["event_id"],w.thread_root);
         }
     }
+}
+
+/// An encrypted message that its owner's daemon reads only once its 24
+/// hours are over is admitted ended (`expired`), and the Agent's running
+/// process is never given it as work, though the daemon was given it to
+/// read; one read within its day is.
+#[tokio::test]
+#[ignore = "requires dedicated PostgreSQL database via HAGENCY_AGENT_TEST_DATABASE_URL"]
+async fn an_encrypted_message_read_past_its_day_never_becomes_work() {
+    use crate::identity::CLAIM_WINDOW_MS;
+    let (mut f, r, _, m, i) = Box::pin(fixture()).await;
+    f.policy = f
+        .policy
+        .with_shared_durable_intake(true)
+        .with_shared_demands(true)
+        .with_shared_thread_context(true);
+    let control = f
+        .domain
+        .change_shared_run_control(
+            &f.outsider.p,
+            &f.policy,
+            &i.assignment_id,
+            intake_tests::change("encrypted_late_arm", 1, "running"),
+            &m.gateway,
+        )
+        .await
+        .unwrap()
+        .control;
+    let room = read_matrix(&f, &r).await.room_id;
+    m.states.lock().unwrap().get_mut(&room).unwrap().push(json!({"type":"m.room.encryption","state_key":"","content":{"algorithm":"m.megolm.v1.aes-sha2"}}));
+    let assignment = i.assignment_id.clone();
+    let (_d, a) = started(&f, &m, i).await;
+    // Ingress stamps a message by this host's clock, the run by the
+    // database's.
+    while control
+        .running_since_ms
+        .is_some_and(|since| crate::api::now_ms() <= since)
+    {
+        tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+    }
+    let sealed = async |id: &str| {
+        let mut e = work::message(&f, &r, id).await;
+        e.encrypted = true;
+        e.body.clear();
+        e.mentioned_mxids.clear();
+        f.domain
+            .route_shared_event(&f.policy, &e, crate::api::now_ms(), &m.gateway)
+            .await
+            .unwrap();
+        e.event_id
+    };
+    let confirm = async |event: &str| {
+        f.domain.shared_crypto_confirm(&f.owner.p,serde_json::from_value(json!({"assignmentId":assignment,"eventId":event,"addressed":true,"mentioned":true})).unwrap(),&m.gateway).await.unwrap()
+    };
+    let late = sealed("read_late").await;
+    let mut db = AsyncPgConnection::establish(&f.url).await.unwrap();
+    sql_query("UPDATE hagency_agent_v1.management_shared_e2ee_candidates SET received_at_ms=received_at_ms-$2 WHERE event_id=$1")
+        .bind::<Text, _>(&late)
+        .bind::<BigInt, _>(86_400_000 + CLAIM_WINDOW_MS + 1_000)
+        .execute(&mut db)
+        .await
+        .unwrap();
+    let poll = f.domain.shared_crypto_poll(&f.owner.p, None).await.unwrap();
+    assert!(poll.to_string().contains(&late), "{poll}");
+    assert_eq!(confirm(&late).await, json!({"confirmed": true}));
+    let work = async || {
+        f.domain
+            .poll_shared_budget_work(&f.owner.p, &f.policy, a.authority.clone(), &m.gateway)
+            .await
+            .unwrap()
+            .map(|w| w.event_id)
+    };
+    assert_eq!(work().await, None);
+    assert!(
+        f.domain
+            .poll_shared_budget_demand(&f.owner.p, &f.policy, ExecutorPollInput::default())
+            .await
+            .unwrap()
+            .demand
+            .is_none()
+    );
+    let items = f
+        .domain
+        .shared_intake_history(
+            &f.outsider.p,
+            &assignment,
+            crate::management_shared_intake_types::SharedIntakeQuery { after: None },
+        )
+        .await
+        .unwrap()
+        .items;
+    assert_eq!(
+        items
+            .iter()
+            .map(|i| json!([i.event_id, i.state, i.reason]))
+            .collect::<Vec<_>>(),
+        [json!([late, "expired", "event_expired"])]
+    );
+    let fresh = sealed("read_fresh").await;
+    assert_eq!(confirm(&fresh).await, json!({"confirmed": true}));
+    assert_eq!(work().await, Some(fresh));
 }
 
 #[tokio::test]
