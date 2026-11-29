@@ -1833,6 +1833,45 @@ async fn rewrite_intake(
         .unwrap();
 }
 
+/// The budget queue's record allows an end, `cancelled`, that no server
+/// writes and an intake has no reason for. Such an end is not copied onto
+/// the intake, neither by migration 000162 nor by a poll, so it fails
+/// neither: the intake is left as it is.
+#[tokio::test]
+#[ignore = "dedicated PostgreSQL"]
+async fn a_budget_end_an_intake_has_no_reason_for_is_left_off_it() {
+    use crate::management_shared_intake_types::SharedIntakeQuery;
+    let (mut f, r, _, m, i) = Box::pin(fixture()).await;
+    running(&mut f, &m, &i.assignment_id).await;
+    retain_event(&f, &r, &m, "budget_cancelled").await;
+    let offer = offered(&f).await;
+    assert_eq!(offer.offer.event_id, "$budget_cancelled");
+    let mut db = AsyncPgConnection::establish(&f.url).await.unwrap();
+    let payload =
+        serde_json::to_string(&json!({"demandDigest":offer.demand_digest,"reason":"cancelled"}))
+            .unwrap();
+    sql_query("INSERT INTO hagency_agent_v1.management_shared_budget_demand_terminals VALUES($1,'cancelled',$2,$3)")
+        .bind::<Text, _>(&offer.offer.demand_id)
+        .bind::<Text, _>(&payload)
+        .bind::<Text, _>(crate::hash(&payload))
+        .execute(&mut db)
+        .await
+        .unwrap();
+    db.batch_execute(END_WAITS_UP).await.unwrap();
+    f.domain
+        .shared_intake_history(
+            &f.outsider.p,
+            &i.assignment_id,
+            SharedIntakeQuery { after: None },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        intake_end(&mut db, &i.assignment_id, "$budget_cancelled").await,
+        "pending/"
+    );
+}
+
 /// A message has one end, its first. The budget queue ends a message (its
 /// head process was replaced) and records that end on its intake as well, so
 /// that a later fence or the end of its time, each of which changes only a

@@ -179,8 +179,10 @@ pub(super) async fn period_start(db: &mut AsyncPgConnection, id: &str, now: i64)
 /// The end the budget queue gave a message, recorded on its intake while the
 /// intake still reads as waiting: the queue's end is the message's first,
 /// and each later end changes only a message that waits. `{scope}` picks the
-/// intake rows.
-const BUDGET_ENDS: &str = "UPDATE hagency_agent_v1.management_shared_intake q SET state=CASE t.reason WHEN 'expired' THEN 'expired' ELSE 'blocked' END,reason=CASE t.reason WHEN 'expired' THEN 'event_expired' ELSE t.reason END FROM hagency_agent_v1.management_shared_demands d JOIN hagency_agent_v1.management_shared_budget_demand_terminals t ON t.demand_id=d.id WHERE d.intake_id=q.id AND q.state='pending' AND {scope}";
+/// intake rows. Only the ends the queue writes are recorded (`expired`,
+/// `head_changed`): its record also allows `cancelled`, which an intake has no
+/// reason for, as migration 000162 copies them.
+const BUDGET_ENDS: &str = "UPDATE hagency_agent_v1.management_shared_intake q SET state=CASE t.reason WHEN 'expired' THEN 'expired' ELSE 'blocked' END,reason=CASE t.reason WHEN 'expired' THEN 'event_expired' ELSE t.reason END FROM hagency_agent_v1.management_shared_demands d JOIN hagency_agent_v1.management_shared_budget_demand_terminals t ON t.demand_id=d.id WHERE d.intake_id=q.id AND q.state='pending' AND t.reason IN('expired','head_changed') AND {scope}";
 /// Records the budget queue's end of the message of intake `id` on it.
 pub(super) async fn record_budget_end(db: &mut AsyncPgConnection, id: &str) -> Result<()> {
     sql_query(BUDGET_ENDS.replace("{scope}", "q.id=$1"))
