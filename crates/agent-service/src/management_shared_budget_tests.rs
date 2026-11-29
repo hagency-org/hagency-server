@@ -1913,6 +1913,12 @@ const END_WAITS_UP: &str =
 const END_WAITS_DOWN: &str = include_str!(
     "../migrations/domain/2026-11-29-000162_end_waits_of_fenced_reservations/down.sql"
 );
+// Migration 000164's rule for the records of work given up, which 000162
+// re-creates in its own form: put back after each run of 000162, as the
+// tests after this one expect it, whichever they are (the CI runs every
+// fourth test in a database of its own).
+const WORK_CAUSE_UP: &str =
+    include_str!("../migrations/domain/2026-11-30-000164_work_given_up_at_its_period/up.sql");
 /// The state and reason the intake of `event` holds.
 async fn intake_end(db: &mut AsyncPgConnection, assignment: &str, event: &str) -> String {
     #[derive(QueryableByName)]
@@ -1978,6 +1984,7 @@ async fn a_budget_end_an_intake_has_no_reason_for_is_left_off_it() {
         .await
         .unwrap();
     db.batch_execute(END_WAITS_UP).await.unwrap();
+    db.batch_execute(WORK_CAUSE_UP).await.unwrap();
     f.domain
         .shared_intake_history(
             &f.outsider.p,
@@ -2089,6 +2096,7 @@ async fn a_budget_end_stands_over_a_later_fence_and_expiry() {
     db.batch_execute(END_WAITS_DOWN).await.unwrap();
     db.batch_execute(END_WAITS_UP).await.unwrap();
     db.batch_execute(END_WAITS_UP).await.unwrap();
+    db.batch_execute(WORK_CAUSE_UP).await.unwrap();
     assert_eq!(intake_end(&mut db, a, event).await, "blocked/head_changed");
     assert_eq!(
         status_of(&f, &room, &f.outsider.p, event).await,
