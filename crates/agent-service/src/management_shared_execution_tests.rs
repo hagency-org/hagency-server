@@ -2203,7 +2203,6 @@ async fn a_fence_the_service_makes_is_recorded_as_its_own() {
     assert_eq!(back, (0, record.clone()));
     assert_eq!(rules(&mut db).await, 2);
     assert_eq!(fence_record(&mut db, &request.id).await, record);
-    later_rules(&mut db).await;
 }
 
 const FENCE_WARNINGS_UP: &str =
@@ -2222,9 +2221,11 @@ const WORK_CAUSE_UP: &str =
 /// ran again: 000162's record of a reservation's fence, 000169's of a
 /// process's, and 000164's rule for the records of work given up, which
 /// 000162 re-creates in its own form. Each test that runs an earlier
-/// migration again calls it last, as the tests after it expect the current
-/// rules, whichever tests run after it (the CI runs every fourth test in a
-/// database of its own). Each up step can run again.
+/// migration again in the shared test database calls it last, as the tests
+/// after it expect the current rules, whichever tests run after it (the CI
+/// runs every fourth test in a database of its own). A test on a pool
+/// fixture has a database of its own and needs none. Each up step can run
+/// again.
 async fn later_rules(db: &mut AsyncPgConnection) {
     for step in [END_WAITS_UP, REOFFERS_UP, WORK_CAUSE_UP] {
         db.batch_execute(step).await.unwrap();
