@@ -382,6 +382,14 @@ impl DomainStore {
    let old=control(db,id).await?;if old.revision!=input.expected_revision{return Err(Error::Conflict("shared_control_revision_changed"));}
    let now=clock(db).await?;if input.mode=="running"{if !policy.shared_durable_intake(){return Err(Error::Unavailable("shared_durable_intake_unavailable"));}
    if !retainable(db,id,&w,&self.server,now).await?{return Err(Error::Conflict("shared_assignment_authority_changed"));}facts(&member(db,id).await?,observed.as_ref().unwrap())?;}
+   // A stop ends every message that waits (migration 000119). What a poll
+   // would record now is recorded first: the budget queue's end, its room
+   // binding gone, its 24 hours or its period over. So a stop does not
+   // replace an end that the chat status already reads: a message has one
+   // end, its first. The stop goes ahead whatever keeps those ends from
+   // being worked out (its Agent's calendar unreadable); a database failure
+   // ends the transaction.
+   if input.mode=="paused"&&old.mode!=input.mode&&let Err(e@Error::Database(_))=expire(db,id,now).await{return Err(e);}
    // Repeated Start does not reset the receive-time floor or discard messages.
    if old.mode!=input.mode { sql_query("UPDATE hagency_agent_v1.management_shared_controls SET revision=revision+1,mode=$2,running_since_ms=$3,updated_at_ms=$4,origin=$5 WHERE assignment_id=$1").bind::<Text,_>(id).bind::<Text,_>(&input.mode).bind::<Nullable<BigInt>,_>((input.mode=="running").then_some(now)).bind::<BigInt,_>(now).bind::<Text,_>(origin).execute(db).await?; }
    let current=control(db,id).await?.view();let result=SharedControlResult{command_id:input.command_id.clone(),applied_revision:current.revision,control:current};
@@ -510,7 +518,7 @@ impl DomainStore {
     if let (Ok(m),Some(f))=(member_for(db,&id.id,&event.room_id).await,observed.as_ref())
         && (!f.requester_in_room || !m.addressed_by(&event.sender_mxid,&event.mentioned_mxids,f.requires_mention)) {return Ok(());}
     let room_ok=match member_for(db,&id.id,&event.room_id).await {Ok(m)=>observed.as_ref().is_some_and(|f|facts(&m,f).is_ok()&&f.encrypted==event.encrypted&&m.addressed_by(&event.sender_mxid,&event.mentioned_mxids,f.requires_mention))&&m.room_id==event.room_id,Err(Error::NotFound(_))=>false,Err(e)=>return Err(e)};
-    let ctl=control(db,&id.id).await?;let w=assignment(db,&id.id).await?;expire(db,&id.id,now).await?;
+    let ctl=control(db,&id.id).await?;let w=assignment(db,&id.id).await?;expire(db,&id.id,now).await?;let start=period_start(db,&id.id,now).await?;
     let old_work=sql_query("SELECT w.payload FROM hagency_agent_v1.management_shared_event_pins p JOIN hagency_agent_v1.management_shared_work w ON w.id=p.work_id WHERE p.assignment_id=$1 AND p.event_id=$2").bind::<Text,_>(&id.id).bind::<Text,_>(&event.event_id).get_result::<Json>(db).await.optional()?;
     if let Some(old)=&old_work {let v:SharedWorkItem=decode(&old.payload)?;if v.room_id!=event.room_id||v.requester_mxid!=event.sender_mxid||v.body!=event.body||v.thread_root!=event.thread_root.as_deref().unwrap_or(&event.event_id){return Err(Error::Conflict("shared_event_changed"));}}
     // An encrypted message is admitted from its candidate, which recorded
@@ -520,10 +528,13 @@ impl DomainStore {
     // stop since, which ends a message that waits (migration 000119): its
     // Agent does not run now, or its run control is not the one it arrived
     // under (without a recorded one: its run began after the message
-    // arrived).
+    // arrived). Then, as for every message, its 24 hours or its period are
+    // over: a message is answered in the period it arrived in, and one read
+    // after its period turned is recorded so at once, not left to the next
+    // poll.
     let arrived=if event.encrypted {sql_query("SELECT receipt_reason AS reason,control_revision AS revision FROM hagency_agent_v1.management_shared_e2ee_candidates WHERE assignment_id=$1 AND event_id=$2").bind::<Text,_>(&id.id).bind::<Text,_>(&event.event_id).get_result::<Arrival>(db).await.optional()?}else{None};
     let arrived=arrived.and_then(|a|{let stopped=ctl.mode!="running"||match a.revision {Some(revision)=>revision!=ctl.revision,None=>ctl.running_since_ms.is_some_and(|since|received<=since)};a.reason.or_else(||stopped.then(||"explicit_stop".to_owned()))});
-    let (state,reason)=if old_work.is_some(){("legacy_delivered",Some("already_delivered"))}else if let Some(end)=&arrived{(if matches!(end.as_str(),"explicit_stop"|"before_running_intent"){"cancelled"}else{"paused"},Some(end.as_str()))}else if received<=now-TTL{("expired",Some("event_expired"))}else if ctl.revision!=control_revision{("cancelled",Some("run_control_changed"))}else if !retainable(db,&id.id,&w,&self.server,now).await?{("blocked",Some("assignment_authority_changed"))}else if !room_ok{("blocked",Some("room_authority_changed"))}else if ctl.mode=="manual"{("paused",Some("manual_start_required"))}else if ctl.mode=="paused"{("paused",Some("paused_at_receipt"))}else if received<=ctl.running_since_ms.unwrap(){("cancelled",Some("before_running_intent"))}else{("pending",None)};
+    let (state,reason)=if old_work.is_some(){("legacy_delivered",Some("already_delivered"))}else if let Some(end)=&arrived{(if matches!(end.as_str(),"explicit_stop"|"before_running_intent"){"cancelled"}else{"paused"},Some(end.as_str()))}else if received<=now-TTL||received<start{("expired",Some("event_expired"))}else if ctl.revision!=control_revision{("cancelled",Some("run_control_changed"))}else if !retainable(db,&id.id,&w,&self.server,now).await?{("blocked",Some("assignment_authority_changed"))}else if !room_ok{("blocked",Some("room_authority_changed"))}else if ctl.mode=="manual"{("paused",Some("manual_start_required"))}else if ctl.mode=="paused"{("paused",Some("paused_at_receipt"))}else if received<=ctl.running_since_ms.unwrap(){("cancelled",Some("before_running_intent"))}else{("pending",None)};
     let full=sql_query("SELECT count(*)>=10000 OR ($2 AND count(*) FILTER(WHERE state='pending')>=100) AS matched FROM hagency_agent_v1.management_shared_intake WHERE assignment_id=$1").bind::<Text,_>(&id.id).bind::<Bool,_>(state=="pending").get_result::<Flag>(db).await?.matched;
     if full{return Err(Error::Unavailable("shared_intake_capacity"));}
     sql_query("INSERT INTO hagency_agent_v1.management_shared_intake(id,assignment_id,event_id,event_payload,event_digest,control_revision,received_at_ms,expires_at_ms,state,reason,room_binding_id,room_binding_generation) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,(SELECT binding_id FROM hagency_agent_v1.shared_room_memberships WHERE assignment_id=$2 AND room_id=$4::jsonb->>'room_id'),(SELECT binding_generation FROM hagency_agent_v1.shared_room_memberships WHERE assignment_id=$2 AND room_id=$4::jsonb->>'room_id'))").bind::<Text,_>(format!("sin_{}",entity_id()?)).bind::<Text,_>(&id.id).bind::<Text,_>(&event.event_id).bind::<Text,_>(&payload).bind::<Text,_>(&digest).bind::<BigInt,_>(ctl.revision).bind::<BigInt,_>(received).bind::<BigInt,_>(received.checked_add(TTL).ok_or(Error::Invalid("invalid_shared_intake_event"))?).bind::<Text,_>(state).bind::<Nullable<Text>,_>(reason).execute(db).await?;Ok(())

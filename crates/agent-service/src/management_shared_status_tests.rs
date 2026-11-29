@@ -3548,3 +3548,429 @@ async fn a_copy_meets_the_allowance_of_the_reservation_that_stands() {
     );
     f.domain.reset_management_test_clock().await.unwrap();
 }
+
+/// A message is answered in the period it arrived in. An encrypted one that
+/// waits for its owner's daemon ends when its Agent's period turns, as one
+/// in the clear sent with it does, read one claim window after the turn, not
+/// a day later; and the daemon that reads it after the turn admits it with
+/// that end, recorded at once.
+#[tokio::test]
+#[ignore = "requires dedicated PostgreSQL database via HAGENCY_AGENT_TEST_DATABASE_URL"]
+async fn an_encrypted_message_ends_when_its_agents_period_turns() {
+    let (f, r, a, m, parts) = Box::pin(prepared_pool_parts(true, true, None, false)).await;
+    let parts = parts.unwrap();
+    f.domain
+        .observe_shared_daemon_protocol(&f.owner.p, true)
+        .await
+        .unwrap();
+    let room = r.room_id.clone();
+    route(&f, &room, &m, "$turn_clear").await;
+    encrypted_room(&m, &room);
+    let sealed = crate::transport::RoutedEvent {
+        event_id: "$turn_sealed".into(),
+        room_id: room.clone(),
+        sender_mxid: f.outsider.p.mxid.clone(),
+        body: String::new(),
+        mentioned_mxids: Default::default(),
+        thread_root: None,
+        encrypted: true,
+        is_edit: false,
+    };
+    f.domain
+        .route_shared_event(&f.policy, &sealed, now_ms(), &m.gateway)
+        .await
+        .unwrap();
+    let agent = a.agent_id.as_str();
+    // Its state, reason and end: of the one in the clear as it is, of the
+    // encrypted one if it is about the Agent.
+    let ends = async || {
+        let clear = agent_row(&f, &room, &f.outsider.p, "$turn_clear", agent).await;
+        let sealed = if_mentioned(&f, &room, &f.outsider.p, "$turn_sealed", agent).await;
+        (
+            json!([clear["state"], clear["reason"], clear.get("endReason")]),
+            json!([
+                sealed[1]["state"],
+                sealed[1]["reason"],
+                sealed[1].get("endReason")
+            ]),
+        )
+    };
+    let waits = json!(["pending", null, null]);
+    assert_eq!(ends().await, (waits.clone(), waits));
+    // The period turns; the read is a minute after the turn (`next_period`),
+    // well within the day of both.
+    next_period(&f, &parts.0, &parts.1).await;
+    let expired = json!(["expired", "event_expired", "event_expired"]);
+    assert_eq!(ends().await, (expired.clone(), expired.clone()));
+    // The daemon reads it now, and it is admitted ended.
+    let handed = handed_out(&f.domain.shared_crypto_poll(&f.owner.p, None).await.unwrap());
+    assert_eq!(handed, ["$turn_sealed"]);
+    assert_eq!(
+        confirm(&f, &m, &a.id, "$turn_sealed", true).await,
+        json!({"confirmed": true})
+    );
+    let mut db = AsyncPgConnection::establish(&f.url).await.unwrap();
+    assert_eq!(
+        recorded(&mut db, &a.id, "$turn_sealed").await,
+        "expired/event_expired"
+    );
+    let row = agent_row(&f, &room, &f.outsider.p, "$turn_sealed", agent).await;
+    assert_eq!(
+        json!([row["state"], row["reason"], row.get("endReason")]),
+        expired
+    );
+    f.domain.reset_management_test_clock().await.unwrap();
+}
+
+/// A stop ends every message that waits, but not one whose time was over
+/// before it: that one keeps the end the status read before the stop
+/// (`event_expired`), and the stop records it so. A message still within
+/// its time ends at the stop (`explicit_stop`). An encrypted message that
+/// no daemon has read has no record of its end: a stop after its time was
+/// over turns the end read from `event_expired` into `explicit_stop`, the
+/// one exception, as the design states.
+#[tokio::test]
+#[ignore = "requires dedicated PostgreSQL database via HAGENCY_AGENT_TEST_DATABASE_URL"]
+async fn a_stop_leaves_the_end_of_a_message_whose_time_was_over() {
+    use crate::identity::CLAIM_WINDOW_MS;
+    let (f, r, _admin, a, m) = Box::pin(setup()).await;
+    f.domain
+        .observe_shared_daemon_protocol(&f.owner.p, true)
+        .await
+        .unwrap();
+    let room = work::message(&f, &r, "scope").await.room_id;
+    let agent = a.agent_id.as_str();
+    let received = retain(&f, &r, &m, "time_over").await;
+    retain(&f, &r, &m, "time_left").await;
+    encrypted_room(&m, &room);
+    sealed(&f, &r, &m, &a.id, "sealed_time_over").await;
+    // The first one's time, and the encrypted one's day, ended a moment
+    // after it arrived.
+    let mut db = AsyncPgConnection::establish(&f.url).await.unwrap();
+    db.batch_execute(&format!(
+        "ALTER TABLE hagency_agent_v1.management_shared_intake DISABLE TRIGGER USER;\
+         UPDATE hagency_agent_v1.management_shared_intake SET expires_at_ms=received_at_ms+1 WHERE assignment_id='{id}' AND event_id='$time_over';\
+         ALTER TABLE hagency_agent_v1.management_shared_intake ENABLE TRIGGER USER;\
+         UPDATE hagency_agent_v1.management_shared_e2ee_candidates SET received_at_ms={moved} WHERE assignment_id='{id}' AND event_id='$sealed_time_over'",
+        id = a.id,
+        moved = received + 1 - 86_400_000,
+    ))
+    .await
+    .unwrap();
+    f.domain
+        .set_management_test_clock(received + 1 + CLAIM_WINDOW_MS + 1_000)
+        .await
+        .unwrap();
+    let end = async |event: &str| {
+        let row = agent_row(&f, &room, &f.outsider.p, event, agent).await;
+        let row = if row.get("ifMentioned").is_some() {
+            row["ifMentioned"].clone()
+        } else {
+            row
+        };
+        json!([row["state"], row.get("endReason")])
+    };
+    let expired = json!(["expired", "event_expired"]);
+    let stopped = json!(["cancelled", "explicit_stop"]);
+    assert_eq!(end("$time_over").await, expired);
+    assert_eq!(end("$time_left").await, json!(["pending", null]));
+    assert_eq!(end("$sealed_time_over").await, expired);
+    f.domain
+        .change_shared_run_control(
+            &f.outsider.p,
+            &f.policy,
+            &a.id,
+            intake_tests::change("stop_time_over", 2, "paused"),
+            &m.gateway,
+        )
+        .await
+        .unwrap();
+    assert_eq!(end("$time_over").await, expired, "the end read before");
+    assert_eq!(
+        recorded(&mut db, &a.id, "$time_over").await,
+        "expired/event_expired"
+    );
+    assert_eq!(end("$time_left").await, stopped);
+    assert_eq!(
+        recorded(&mut db, &a.id, "$time_left").await,
+        "cancelled/explicit_stop"
+    );
+    assert_eq!(end("$sealed_time_over").await, stopped, "the exception");
+    f.domain.reset_management_test_clock().await.unwrap();
+}
+
+/// A record that a message was sent again says nothing while the message
+/// waits: its row reads as before, also once its sender has recorded it,
+/// in the clear and encrypted alike. Once the message ends without a turn,
+/// the record withdraws the offer and says so to its sender.
+#[tokio::test]
+#[ignore = "requires dedicated PostgreSQL database via HAGENCY_AGENT_TEST_DATABASE_URL"]
+async fn a_record_of_a_message_that_waits_says_nothing_until_it_ends() {
+    let (f, r, _admin, a, m) = Box::pin(setup()).await;
+    f.domain
+        .observe_shared_daemon_protocol(&f.owner.p, true)
+        .await
+        .unwrap();
+    let room = work::message(&f, &r, "scope").await.room_id;
+    let agent = a.agent_id.as_str();
+    let mxid = read_matrix(&f, &r).await.puppet_mxid;
+    in_the_clear(&f, &r, &m, "waits_recorded").await;
+    encrypted_room(&m, &room);
+    sealed(&f, &r, &m, &a.id, "sealed_waits_recorded").await;
+    let record = async |event: &str| {
+        f.domain
+            .record_shared_sent_again(
+                &f.outsider.p,
+                serde_json::from_value(json!({"roomId": room, "eventId": event, "copyEventId": "$early_copy", "agents": [mxid]}))
+                    .unwrap(),
+            )
+            .await
+            .unwrap()["recorded"]
+            .clone()
+    };
+    // What its sender reads of it: its state, the end it would have if it is
+    // about the Agent, whether it is offered, why not, and the record.
+    let read = async |event: &str| {
+        let row = agent_row(&f, &room, &f.outsider.p, event, agent).await;
+        let said = if row.get("ifMentioned").is_some() {
+            let mut said = row["ifMentioned"].clone();
+            said["canSendAgain"] = row["canSendAgainIfMentioned"].clone();
+            said
+        } else {
+            row.clone()
+        };
+        json!([
+            said["state"],
+            said.get("endReason"),
+            said["canSendAgain"],
+            said.get("notOfferedBecause"),
+            row.get("sentAgain")
+        ])
+    };
+    for event in ["$waits_recorded", "$sealed_waits_recorded"] {
+        let before = read(event).await;
+        assert_eq!(
+            before,
+            json!(["pending", null, false, null, null]),
+            "{event}"
+        );
+        assert_eq!(record(event).await, json!([mxid]), "{event}");
+        assert_eq!(read(event).await, before, "{event}: nothing until it ends");
+    }
+    for (command, revision, mode) in [
+        ("stop_recorded", 2, "paused"),
+        ("run_recorded", 3, "running"),
+    ] {
+        f.domain
+            .change_shared_run_control(
+                &f.outsider.p,
+                &f.policy,
+                &a.id,
+                intake_tests::change(command, revision, mode),
+                &m.gateway,
+            )
+            .await
+            .unwrap();
+    }
+    for event in ["$waits_recorded", "$sealed_waits_recorded"] {
+        assert_eq!(
+            read(event).await,
+            json!(["cancelled", "explicit_stop", false, null, true]),
+            "{event}: ended, and sent again"
+        );
+    }
+}
+
+/// The record of an encrypted message is kept for seven days, and the status
+/// lists it while it is kept, never after that: also while no later
+/// encrypted message has deleted the record yet. Nor is it handed out to be
+/// read.
+#[tokio::test]
+#[ignore = "requires dedicated PostgreSQL database via HAGENCY_AGENT_TEST_DATABASE_URL"]
+async fn an_encrypted_message_is_listed_for_seven_days_and_no_longer() {
+    let (f, r, _admin, a, m) = Box::pin(setup()).await;
+    f.domain
+        .observe_shared_daemon_protocol(&f.owner.p, true)
+        .await
+        .unwrap();
+    let room = work::message(&f, &r, "scope").await.room_id;
+    encrypted_room(&m, &room);
+    sealed(&f, &r, &m, &a.id, "kept_a_week").await;
+    let mut db = AsyncPgConnection::establish(&f.url).await.unwrap();
+    let age = async |db: &mut AsyncPgConnection, by: i64| {
+        sql_query("UPDATE hagency_agent_v1.management_shared_e2ee_candidates SET received_at_ms=received_at_ms-$2 WHERE assignment_id=$1")
+            .bind::<Text, _>(&a.id)
+            .bind::<BigInt, _>(by)
+            .execute(db)
+            .await
+            .unwrap();
+    };
+    let listed = async || {
+        let query = serde_json::from_value(json!({"roomId": room})).unwrap();
+        let read = f
+            .domain
+            .shared_approvals(&f.outsider.p, query)
+            .await
+            .unwrap();
+        read["executions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|row| row["eventId"] == "$kept_a_week")
+            .count()
+    };
+    // A minute before its seven days are over, it is listed, ended.
+    age(&mut db, 7 * 86_400_000 - 60_000).await;
+    assert_eq!(listed().await, 1);
+    assert_eq!(
+        if_mentioned(&f, &room, &f.outsider.p, "$kept_a_week", &a.agent_id).await[1]["state"],
+        "expired"
+    );
+    // A minute after, it is not, though its record is still there.
+    age(&mut db, 120_000).await;
+    assert_eq!(listed().await, 0);
+    assert_eq!(
+        sql_query("SELECT count(*)::bigint AS count FROM hagency_agent_v1.management_shared_e2ee_candidates WHERE assignment_id=$1")
+            .bind::<Text, _>(&a.id)
+            .get_result::<Count>(&mut db)
+            .await
+            .unwrap()
+            .count,
+        1
+    );
+    assert!(handed_out(&f.domain.shared_crypto_poll(&f.owner.p, None).await.unwrap()).is_empty());
+}
+
+/// While an Agent of an encrypted room is stopped, its owner's computer is
+/// given none of the room's messages to read for it; and when the Agent
+/// runs again, its new device has no keys for the messages sent before it
+/// existed, so its computer leaves them unread. A message whose rows are all
+/// such candidates takes no place among the room's 16: the newest 16 of them
+/// are listed besides. So, once the computer of an Agent that runs has read
+/// them, messages about no Agent no longer push out one about it, as they
+/// would without the stopped Agent.
+#[tokio::test]
+#[ignore = "requires dedicated PostgreSQL database via HAGENCY_AGENT_TEST_DATABASE_URL"]
+async fn messages_no_computer_will_read_take_no_place_among_the_sixteen() {
+    let (f, r, admin, a, m) = Box::pin(setup()).await;
+    let (_, stopped) = Box::pin(work::another_assignment(&f, &r, &admin, &m, 2)).await;
+    let control = async |id: &str, command: &str, mode: &str| {
+        let revision = f
+            .domain
+            .shared_run_control(&f.outsider.p, id)
+            .await
+            .unwrap()
+            .revision;
+        f.domain
+            .change_shared_run_control(
+                &f.outsider.p,
+                &f.policy,
+                id,
+                intake_tests::change(command, revision, mode),
+                &m.gateway,
+            )
+            .await
+            .unwrap();
+    };
+    control(&stopped.id, "stop_other", "paused").await;
+    f.domain
+        .observe_shared_daemon_protocol(&f.owner.p, true)
+        .await
+        .unwrap();
+    let room = work::message(&f, &r, "scope").await.room_id;
+    encrypted_room(&m, &room);
+    sealed(&f, &r, &m, &a.id, "for_runner").await;
+    for n in 0..17 {
+        sealed(&f, &r, &m, &a.id, &format!("chat_{n:02}")).await;
+    }
+    // The computer of the Agent that runs reads them all: one is about it.
+    loop {
+        let handed = handed_out(&f.domain.shared_crypto_poll(&f.owner.p, None).await.unwrap());
+        if handed.is_empty() {
+            break;
+        }
+        for event in handed {
+            confirm(&f, &m, &a.id, &event, event == "$for_runner").await;
+        }
+    }
+    // The messages listed, and the rows of the one about the Agent that runs.
+    let listed = async |reader: &Principal| {
+        let query = serde_json::from_value(json!({"roomId": room})).unwrap();
+        let read = f.domain.shared_approvals(reader, query).await.unwrap();
+        let rows = read["executions"].as_array().unwrap().clone();
+        let mut messages: Vec<String> = rows
+            .iter()
+            .map(|row| row["eventId"].as_str().unwrap().to_owned())
+            .collect();
+        messages.dedup();
+        let mut agents: Vec<String> = rows
+            .iter()
+            .filter(|row| row["eventId"] == "$for_runner")
+            .map(|row| row["agentId"].as_str().unwrap().to_owned())
+            .collect();
+        agents.sort();
+        (messages, agents)
+    };
+    let mut both = vec![a.agent_id.clone(), stopped.agent_id.clone()];
+    both.sort();
+    // The 16 newest messages that no computer will read for the stopped
+    // Agent, and besides them the one about the Agent that runs, with both
+    // of its rows.
+    let mut expected: Vec<String> = (1..17).rev().map(|n| format!("$chat_{n:02}")).collect();
+    expected.push("$for_runner".into());
+    for reader in [&f.outsider.p, &f.owner.p] {
+        assert_eq!(listed(reader).await, (expected.clone(), both.clone()));
+    }
+    // Run again, the stopped Agent's computer is given them to read, and,
+    // with a device that has no keys for them, leaves them unread: they take
+    // no place among the 16 still.
+    control(&stopped.id, "run_other", "running").await;
+    let handed = handed_out(&f.domain.shared_crypto_poll(&f.owner.p, None).await.unwrap());
+    assert!(handed.contains(&"$chat_00".to_owned()), "{handed:?}");
+    for reader in [&f.outsider.p, &f.owner.p] {
+        assert_eq!(listed(reader).await, (expected.clone(), both.clone()));
+    }
+}
+
+/// A client records a copy again after a restart. When every Agent the
+/// message could be recorded for has the record, the answer is read without
+/// the domain writer, which renewals of running work wait for: it is given
+/// while another holds that writer, which a new record waits for.
+#[tokio::test]
+#[ignore = "requires dedicated PostgreSQL database via HAGENCY_AGENT_TEST_DATABASE_URL"]
+async fn a_record_made_again_is_answered_without_the_domain_writer() {
+    let (f, r, _admin, _a, m) = Box::pin(setup()).await;
+    let room = work::message(&f, &r, "scope").await.room_id;
+    let mxid = read_matrix(&f, &r).await.puppet_mxid;
+    retain(&f, &r, &m, "recorded_once").await;
+    retain(&f, &r, &m, "recorded_later").await;
+    let record = async |event: &str| {
+        f.domain
+            .record_shared_sent_again(
+                &f.outsider.p,
+                serde_json::from_value(json!({"roomId": room, "eventId": event, "copyEventId": "$copy_after_restart", "agents": [mxid, "@nobody:example.test"]}))
+                    .unwrap(),
+            )
+            .await
+    };
+    assert_eq!(
+        record("$recorded_once").await.unwrap()["recorded"],
+        json!([mxid])
+    );
+    let mut held = AsyncPgConnection::establish(&f.url).await.unwrap();
+    held.batch_execute("BEGIN; SELECT pg_advisory_xact_lock(5210750088328904)")
+        .await
+        .unwrap();
+    let again = record("$recorded_once").await;
+    let new = record("$recorded_later").await;
+    held.batch_execute("ROLLBACK").await.unwrap();
+    assert_eq!(again.unwrap()["recorded"], json!([mxid]));
+    assert!(
+        matches!(new, Err(crate::Error::Unavailable("domain_writer_busy"))),
+        "{new:?}"
+    );
+    assert_eq!(
+        record("$recorded_later").await.unwrap()["recorded"],
+        json!([mxid])
+    );
+}
