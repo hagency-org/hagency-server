@@ -648,6 +648,7 @@ pub mod hagency_agent_v1 {
             updated_at_ms -> Int8,
             publication_first -> Bool,
             ledger_replaced_epoch -> Nullable<Int8>,
+            account_key -> Nullable<Text>,
         }
     }
 
