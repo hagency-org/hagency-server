@@ -556,25 +556,55 @@ until they are taken; and the coordinator protocol's approvals and top-ups
 are still refused while the time they were issued is ahead of its clock,
 which costs nothing while no route of Hagency Desktop delivers them.
 
-The server's time in an answer is its `Date` header, in whole seconds; every
-answer of this server's API carries one, and `Cache-Control: no-store`. Hagency
-Desktop reads the date only from an answer that has exactly one `Date`,
-`no-store` and no `Age` other than 0, so that an answer a cache may have kept
-is never taken for the server's time. A proxy in front of the server must
-therefore pass `Date` and `Cache-Control` through unchanged and must not
-serve these answers from a cache. Without a date, a longer window cannot be
-told from the computer's clock being behind: without a date, Hagency
-Desktop asks for 30 s at every renewal and holds each proof to 30 s counted
-from when it sent the request (and to what its wall clock leaves of it),
-and refuses none (Hagency Desktop #246, #279). The server's session can
-still keep a longer end that it gave earlier, to an answer with a date or
-to the renewal right after one (rule 2), so the session can end later than
-the proof the computer holds. Hagency Desktop with #284 keeps its proof
-through that. Hagency Desktop #279 without #284 has no proof for about a
-minute after each sign-in or restore, and after each switch to answers
-without a date. So a longer window needs the header: behind a proxy that
-drops it, do not raise the window while computers run Hagency Desktop #279
-without #284.
+Every answer of this server's API carries a `Date` header, in whole seconds,
+and `Cache-Control: no-store`. Hagency Desktop reads the date only from an
+answer that has exactly one `Date`, `no-store` and no `Age` other than 0, so
+that an answer a cache may have kept is never taken for the server's time. A
+proxy in front of the server must therefore pass `Date` and `Cache-Control`
+through unchanged and must not serve these answers from a cache.
+
+The answers that carry the session's end carry the server's time in their
+body too: `observedAtMs`, in milliseconds since 1970, as the management
+answers do, in the grant of `sessions/pasion` and in the answers of
+`sessions/current/renew` and `identity`. It is read on the clock the
+session's end is counted on, the server process's (a management answer's is
+the database's, which counts the ends it carries), after the request arrived
+and after that end was set. So `validUntilMs − observedAtMs` is never more
+than the proof had left when it was answered: counted from when the computer
+sent the request, it ends no later than the server's session, and a later
+reading only shortens it. A host reads it as the server's time in preference
+to `Date`, and reads `Date` only from an answer without it (an earlier
+server). Two reasons: a proxy may drop or rewrite a header, but passes the
+body it forwards, so an answer stays dated behind a proxy that drops `Date`
+(below); and `Date` has whole seconds, from the HTTP layer, while
+`observedAtMs` has milliseconds on the clock that counted the end. Like the
+date, it is the server's time only in an answer that no cache kept: a stored
+answer's body is as old as its date. `devices/current` does not carry it:
+Hagency Desktop, 0.5.0-rc.19 included, reads that answer strictly and would
+refuse a field it does not know. It reads the other three answers as JSON
+values, so the field changes nothing for a build that does not read it.
+
+Without the server's time, a longer window cannot be told from the
+computer's clock being behind: without it, Hagency Desktop asks for 30 s at
+every renewal and holds each proof to 30 s counted from when it sent the
+request (and to what its wall clock leaves of it), and refuses none
+(Hagency Desktop #246, #279). The server's session can still keep a longer
+end that it gave earlier, to a dated answer or to the renewal right after
+one (rule 2), so the session can end later than the proof the computer
+holds. Hagency Desktop with #284 holds a renewal whose end did not move to
+the proof read before it, and so keeps its proof through that, except after
+a sleep or a restart: the first proof then has no read before it to be held
+to, and while the server keeps an end more than 30 s ahead, the renewals
+after it are held to that first proof's end. The computer then has no proof
+for up to about a minute, once: its owned Agents stop, and its running
+pooled turns lose their activity leases and are not run again (rule 3). Hagency
+Desktop #279 without #284 has that gap after each sign-in or restore, and
+after each switch to answers without a date. A Hagency Desktop that reads
+`observedAtMs` has the server's time in each of these answers whatever a
+proxy does to `Date`, so none of this happens to it. So a longer window
+behind a proxy that drops the date needs a Hagency Desktop that reads
+`observedAtMs`: do not raise the window behind such a proxy while computers
+run one that does not.
 
 Two bounds follow. A computer whose clock is ahead loses that much of every
 lease, and a whole lease when it is ahead by a lease's length; that cannot be
@@ -692,6 +722,7 @@ renewal offers (7 days).
 | 3. Accepted work that never began is run again | open decision, see rule 3. Today it is not run again. The server reads the field by which a computer would say that it takes such a message back (`reoffers`) and acts on nothing in it (rule 6). Its status has the reason `never_started` and names the Agent. Every message that ended without a turn (this one, one that was stopped while it waited, one that arrived while the Agent was stopped, one that waited out its 24 hours or its period, one whose start failed for good, also for an Agent with an applied budget, one blocked on usage) says whether its reader can send it again (`canSendAgain`: the reader sent it, a copy could run, the Agent can serve a new message, and the row names it; see rule 3), which record ended it (`endReason`, present only then: for example `never_started`, `explicit_stop`, `event_expired` (also for one blocked on allowance once its time was over), `head_changed`, `retry_exhausted`, `assignment_authority_changed` (its Agent's executor ledger was replaced while it waited) or `usage_unrepresentable`), and, to its sender only, why it is not offered when no reservation of its Agent is left, its allowance, or nothing but its Agent stands in the way (`notOfferedBecause`: `agent_retired`, `allowance_spent`, `allowance_spent_no_period`, `agent_stopped`, `agent_unavailable` or `agent_unnamed`). The row of an encrypted message that was never admitted says only what it would say if the message is about its Agent (`addressing`, `ifMentioned`, `canSendAgainIfMentioned`; rule 3), also of one that arrived while its Agent was stopped or waited to be started, or whose Agent was stopped while it waited (migration `2026-11-30-000165`). A message its sender has recorded as sent again to an Agent says so to them (`sentAgain`) and is offered no more for that Agent (migration `2026-11-30-000166`). A row whose outcome is unknown says whether its reader may review the Agent's original task records (`viewerCanReview`). The status lists the reader's 16 newest messages, each with every Agent's row. Hagency Desktop names the Agent in the room from the row's `agentMxid` and offers the sender "Send again" where `canSendAgain` is true |
 | 4. Three classes of failure on the computer | implemented in Hagency Desktop (#242, #247; an owned Agent's steps and the session's renewal: #246) |
 | 5. A lease ends when the server's lease ends | implemented in Hagency Desktop: the Agent execution lease and the activity lease (#243, #251, #246) |
+| 5. The session's answers carry the server's time | implemented on the server: `observedAtMs` in the grant, the renewal and `identity`, on the process clock that counts the session's end. Hagency Desktop does not read it yet; until it does, a computer behind a proxy that drops `Date` can be without a proof for up to about a minute after a sleep or restart (rule 5) |
 | 5. The wall clock only ends a lease early | implemented in Hagency Desktop: for a ticket, a start window and every command of a managed Agent (#268, #271); the activity lease (#243, #251); the Agent execution lease, a reply's authorization and the session's proof, each of which is held to 30 s from its request when it comes without a date, rather than refused (#246, #279; rule 5). Two commands still wait for the computer's clock to reach a period's start, and the coordinator protocol's approvals and top-ups are still refused while issued ahead of it (rule 5). Hagency Desktop 0.5.0-rc.19 refuses a proof without a date that reads longer than 31 s, and an activity lease that reads longer than allowed by its wall clock |
 
 ## What this design does not do
@@ -773,16 +804,20 @@ The order matters, because the parts were released at different times.
    only the first header; it runs at 30 s until it sends the second.
 3. **Then raise the window.** It takes effect as each session is next
    renewed, for the computers that send the second header. Such a computer
-   reads a proof with a longer window only by the answer's `Date` header
-   (rule 5), so a proxy in front of the server that drops or rewrites that
-   header, or adds an `Age`, makes it ask for 30 s at every renewal and hold
-   each proof to 30 s from its request, while the server's session can keep
-   a longer end it gave earlier. Hagency Desktop with #284 keeps its proof
-   through that; Hagency Desktop #279 without #284 has no proof for about a
-   minute after each sign-in or restore, and after each switch to answers
-   without a date (rule 5). Check the proxy first, and do not raise the
-   window behind such a proxy while computers run Hagency Desktop #279
-   without #284.
+   reads a proof with a longer window only with the server's time (rule 5):
+   from `observedAtMs` in the answer's body when the server sends it and
+   the computer reads it, otherwise from the answer's `Date` header. A
+   server that sends `observedAtMs` is safe to put in service at any time
+   before this step: a computer that does not read it ignores it. Behind a
+   proxy that drops or rewrites `Date`, or adds an `Age`, a computer that
+   reads only the date asks for 30 s at every renewal and holds each proof
+   to 30 s from its request, while the server's session can keep a longer
+   end it gave earlier. It then has no proof for up to about a minute:
+   Hagency Desktop with #284 once after each sleep or restart, Hagency
+   Desktop #279 without #284 after each sign-in or restore and after each
+   switch to answers without a date (rule 5). Check the proxy first, and do
+   not raise the window behind such a proxy while computers run a Hagency
+   Desktop that does not read `observedAtMs`.
 
 The rows of encrypted messages that were never admitted have an order of
 their own. A server from the main branch that has migration
@@ -802,7 +837,10 @@ Going back:
   exceeds 30 seconds. A binary from before the second header (rule 6),
   though, grants a longer window through the first header, so to Hagency
   Desktop 0.5.0-rc.19 too. While a computer may run that release, lower the
-  window to 30 s before moving the server back so far.
+  window to 30 s before moving the server back so far. A binary that does not
+  send `observedAtMs` leaves a computer that reads it with the date alone
+  (rule 5): behind a proxy that drops the date, lower the window to 30 s
+  before moving the server back so far.
 - Run the down migrations of #97, `2026-11-26-000154` and the identity
   migration `2026-11-26-000002`, only once the server runs a binary from
   before #97 again. A server with #97 writes what they take away: the first
