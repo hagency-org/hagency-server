@@ -91,6 +91,10 @@ impl Calendar {
         if self.time_zone.is_empty() || self.time_zone.len() > 128 {
             return Err(Error::TimeZone);
         }
+        #[cfg(test)]
+        if test_zones::forgotten(&self.time_zone) {
+            return Err(Error::TimeZone);
+        }
         self.time_zone.parse().map_err(|_| Error::TimeZone)
     }
 
@@ -288,3 +292,43 @@ impl Terms {
 
 #[cfg(test)]
 mod tests;
+
+/// Zones a test reads as a server whose time zone database no longer knows
+/// them reads them, so that each copy of a calendar stored with such a zone
+/// is read as it would be there, unchanged and with its digests. The list
+/// holds for the whole test process, so only a test that runs alone may use
+/// it, as the database tests do (one at a time).
+#[cfg(test)]
+pub(crate) mod test_zones {
+    use std::sync::Mutex;
+
+    static FORGOTTEN: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+    /// The zone stays unknown until this is dropped.
+    pub(crate) struct Forgotten(String);
+
+    pub(crate) fn forget(zone: &str) -> Forgotten {
+        FORGOTTEN
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(zone.to_owned());
+        Forgotten(zone.to_owned())
+    }
+
+    impl Drop for Forgotten {
+        fn drop(&mut self) {
+            let mut zones = FORGOTTEN.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(i) = zones.iter().position(|z| *z == self.0) {
+                zones.remove(i);
+            }
+        }
+    }
+
+    pub(super) fn forgotten(zone: &str) -> bool {
+        FORGOTTEN
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .any(|z| z == zone)
+    }
+}
