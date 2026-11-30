@@ -78,7 +78,17 @@ fn owner(w: &Work, p: &Principal) -> Result<()> {
 }
 fn command(w: &Work, server: &str) -> Result<(AgentExecutorCommand, String)> {
     let reserve: ManagedAgentReserveCommand = decode(&w.payload)?;
-    reserve.validate(server)?;
+    // A fence only takes authority away, so it is read without the calendar
+    // of the pool grant its reserve command carries, which the time zone
+    // database built into this server may no longer read as it was
+    // validated: such an Agent can still be fenced. A reservation and a
+    // period's renewal grant authority, and are validated in full.
+    let fence = !matches!(w.operation.as_str(), "agent.reserve" | "agent.period.renew");
+    if fence {
+        reserve.validate_kept(server)?;
+    } else {
+        reserve.validate(server)?;
+    }
     if allocation_digest(&reserve)? != w.digest
         || reserve.command_id != w.intent_id
         || reserve.request_id != w.request_id
@@ -108,7 +118,7 @@ fn command(w: &Work, server: &str) -> Result<(AgentExecutorCommand, String)> {
             reserve_command_digest: w.digest.clone(),
             issued_at_ms: w.created_at_ms,
         };
-        c.validate(server)?;
+        c.validate_kept(server)?;
         AgentExecutorCommand::Fence(c)
     };
     wire(&command)?;
@@ -503,8 +513,18 @@ impl DomainStore {
         }
         self.db.write_transaction(async |db:&mut AsyncPgConnection|{
    Self::authorize(db,p,crate::api::now_ms()).await?;let now=clock(db).await?;sweep(db,p,now).await?;Box::pin(super::periods::automatic(db,p,now,&self.server)).await?;
-   let w=sql_query(format!("{WORK} WHERE i.executor_owner_user_id=$1 AND i.executor_device_id=$2 AND w.receipt IS NULL AND w.lease_until_ms<=$3 AND NOT hagency_agent_v1.executor_ledger_replaced_request(i.request_id) AND (w.operation<>'agent.period.renew' OR (w.command_payload::jsonb->>'expiresAtMs')::bigint>$3) ORDER BY (w.operation='agent.fence') DESC,(w.id<=$4),w.id LIMIT 1")).bind::<Text,_>(&p.user_id).bind::<Text,_>(device).bind::<BigInt,_>(now).bind::<Text,_>(input.after.as_deref().unwrap_or("")).get_result::<Work>(db).await.optional()?;
-   match w {Some(w)=>Ok(Some(deliver(db,p,policy,&w,&self.server,false).await?)),None=>Ok(None)}
+   let w=sql_query(format!("{WORK} WHERE i.executor_owner_user_id=$1 AND i.executor_device_id=$2 AND w.receipt IS NULL AND w.lease_until_ms<=$3 AND NOT hagency_agent_v1.executor_ledger_replaced_request(i.request_id) AND (w.operation<>'agent.period.renew' OR (w.command_payload::jsonb->>'expiresAtMs')::bigint>$3) ORDER BY (w.operation='agent.fence') DESC,(w.id<=$4),w.id LIMIT 16")).bind::<Text,_>(&p.user_id).bind::<Text,_>(device).bind::<BigInt,_>(now).bind::<Text,_>(input.after.as_deref().unwrap_or("")).load::<Work>(db).await?;
+   // A command that cannot be validated (the calendar of its Agent's pool
+   // grant no longer reads, say) is passed over, with a warning, so that
+   // the other commands of this computer are delivered.
+   for w in w {
+    if let Err(e@(Error::Invalid(_)|Error::Conflict(_)))=command(&w,&self.server) {
+     tracing::warn!(command_id=%w.id,request_id=%w.request_id,error=%e,"An Agent executor command cannot be validated: the poll passes over it");
+     continue;
+    }
+    return Ok(Some(deliver(db,p,policy,&w,&self.server,false).await?));
+   }
+   Ok(None)
   }).await
     }
     pub async fn recover_managed_agent_executor(

@@ -172,8 +172,19 @@ async fn original(db: &mut AsyncPgConnection, r: &Runtime) -> Result<Work> {
     sql_query(format!("{WORK} JOIN hagency_agent_v1.management_shared_assignments a ON a.request_id=i.request_id WHERE a.id=$1 AND w.operation='agent.reserve'")).bind::<Text,_>(&r.assignment_id).get_result(db).await.map_err(hidden)
 }
 fn original_command(r: &Runtime, server: &str) -> Result<SharedRuntimeCommand> {
+    original_command_as(r, server, true)
+}
+/// `original_command`, validated in full (`full`), or without the calendar
+/// of its Agent's pool grant for a step that grants no execution (a cleanup
+/// or history delivery, a stop's receipt), so that a process of an Agent
+/// whose calendar cannot be read can still be stopped and cleaned up.
+fn original_command_as(r: &Runtime, server: &str, full: bool) -> Result<SharedRuntimeCommand> {
     let c: SharedRuntimeCommand = decode(&r.payload)?;
-    c.validate(server)?;
+    if full {
+        c.validate(server)?;
+    } else {
+        c.validate_kept(server)?;
+    }
     if c.command_id != r.id
         || c.assignment_id != r.assignment_id
         || allocation_digest(&c)? != r.digest
@@ -192,6 +203,12 @@ struct RuntimeScope {
     expires_at_ms: i64,
 }
 fn command(r: &Runtime, server: &str) -> Result<RuntimeScope> {
+    command_as(r, server, true)
+}
+/// `command`, validated in full (`full`) or as `original_command_as` reads
+/// a step that grants no execution. An attempt under a budget is always
+/// validated in full: no budget is applied to an Agent with periods.
+fn command_as(r: &Runtime, server: &str, full: bool) -> Result<RuntimeScope> {
     let raw: serde_json::Value = decode(&r.payload)?;
     if raw.get("version").and_then(serde_json::Value::as_u64) == Some(3) {
         let c = budget_attempts::attempt_command(r, server)?;
@@ -210,7 +227,7 @@ fn command(r: &Runtime, server: &str) -> Result<RuntimeScope> {
             expires_at_ms: c.expires_at_ms,
         })
     } else if raw.get("version").and_then(serde_json::Value::as_u64) == Some(2) {
-        let c = attempts::attempt_command(r, server)?;
+        let c = attempts::attempt_command_as(r, server, full)?;
         Ok(RuntimeScope {
             runtime: c.original_runtime_command.runtime()?,
             policy: c
@@ -226,7 +243,7 @@ fn command(r: &Runtime, server: &str) -> Result<RuntimeScope> {
             expires_at_ms: c.expires_at_ms,
         })
     } else {
-        let c = original_command(r, server)?;
+        let c = original_command_as(r, server, full)?;
         Ok(RuntimeScope {
             runtime: c.runtime()?,
             policy: c.policy.clone(),
@@ -340,8 +357,10 @@ async fn delivery(
 ) -> Result<SharedRuntimeDelivery> {
     let w = original(db, r).await?;
     owner(&w, p)?;
-    let c = original_command(r, server)?;
-    let scope = command(r, server)?;
+    // Read as kept: only a delivery that grants execution validates the
+    // command in full (below).
+    let c = original_command_as(r, server, false)?;
+    let scope = command_as(r, server, false)?;
     let now = clock(db).await?;
     let live = current(db, r, &w, &scope, now).await?;
     let expired = r.state == "qualified" && r.activity_until_ms <= now
@@ -358,6 +377,9 @@ async fn delivery(
         && p.device_generation == Some(w.executor_generation)
         && matches!(r.state.as_str(), "pending" | "issued")
         && recorded.is_none();
+    if allowed {
+        original_command(r, server)?;
+    }
     let cleanup = !historical
         && (!live || expired || r.permanent_fence || r.state == "unknown")
         && r.state != "stopped";
@@ -529,12 +551,21 @@ impl DomainStore {
             for id in ids {
                 if let Some(id)=id.runtime_id {
                     let r=runtime(db,&id).await?;
-                    return Ok(Some(delivery(db,p,policy,&r,&self.server,false,None).await?));
+                    // A process whose command cannot be validated (one that
+                    // would be given execution while its Agent's calendar
+                    // cannot be read, say) is passed over, with a warning,
+                    // so that the other processes of this computer are served.
+                    match delivery(db,p,policy,&r,&self.server,false,None).await {
+                        Ok(d)=>return Ok(Some(d)),
+                        Err(e@(Error::Invalid(_)|Error::Conflict(_)))=>{tracing::warn!(runtime_id=%r.id,assignment_id=%r.assignment_id,error=%e,"A process command cannot be validated: the runtime poll passes over it");continue;}
+                        Err(e)=>return Err(e),
+                    }
                 }
                 if policy.shared_durable_intake() && !intake::running(db,&id.assignment_id).await? { continue; }
                 let w=sql_query(format!("{WORK} JOIN hagency_agent_v1.management_shared_assignments a ON a.request_id=i.request_id WHERE a.id=$1 AND w.operation='agent.reserve'")).bind::<Text,_>(&id.assignment_id).get_result::<Work>(db).await?;
                 let reserve:ManagedAgentReserveCommand=decode(&w.payload)?;
                 if !live(db,&w,&reserve,now).await? {continue;}
+                if let Err(e)=reserve.validate(&self.server) {tracing::warn!(assignment_id=%id.assignment_id,error=%e,"The reserve command of an Agent cannot be validated: the runtime poll issues no process for it");continue;}
                 let provider=sql_query("SELECT c.runtime AS id FROM hagency_agent_v1.management_agent_requests ar LEFT JOIN hagency_agent_v1.management_projects p ON p.id=ar.plan_id JOIN hagency_agent_v1.management_contributions c ON c.id=COALESCE(ar.pool_contribution_id,p.contribution_id) WHERE ar.id=$1").bind::<Text,_>(&reserve.request_id).get_result::<Id>(db).await?;
                 let (version,capability,execution_policy)=match provider.id.as_str() {
                     "codex" => (1,SHARED_EXECUTION_CAPABILITY,SHARED_TEXT_POLICY),
@@ -597,7 +628,11 @@ impl DomainStore {
         enabled(policy)?;
         key(id)?;
         self.db.write_transaction(async|db:&mut AsyncPgConnection| {
-            Self::authorize(db,p,0).await?;let r=runtime(db,id).await?;let w=original(db,&r).await?;owner(&w,p)?;let original=original_command(&r,&self.server)?;input.receipt.validate_for(&original)?;let c=command(&r,&self.server)?;
+            Self::authorize(db,p,0).await?;let r=runtime(db,id).await?;let w=original(db,&r).await?;owner(&w,p)?;
+            // A receipt that may grant execution (`qualified`) is validated in
+            // full; a stop's is read as kept, so that a process of an Agent whose
+            // calendar cannot be read can still be stopped.
+            let full=input.receipt.state=="qualified";let original=original_command_as(&r,&self.server,full)?;input.receipt.validate_for(&original)?;let c=command_as(&r,&self.server,full)?;
             let now=clock(db).await?;
             if input.command_digest!=r.digest {return Err(Error::Conflict("shared_result_ticket_changed"));}
             let ticket_mode=tickets::mode(db,p,id,&input.token,now).await?;

@@ -4880,3 +4880,399 @@ async fn an_agent_whose_calendar_cannot_be_read_can_take_no_step_of_its_work() {
     }
     drop(lost);
 }
+
+/// A message of the budget's queue that v2 blocked on allowance, that the
+/// queue offered and that no start took, reads to its computer as ended
+/// (`expired`) once it has an end that only the status works out: its room
+/// binding gone, its period over, its Agent stopped (also once it runs
+/// again), its reservation fenced. The queue no longer offers such a
+/// message, so a start its computer saved would otherwise hold the Agent's
+/// place for good. Nothing is recorded, and the chat status keeps its own
+/// end.
+#[tokio::test]
+#[ignore = "requires dedicated PostgreSQL database via HAGENCY_AGENT_TEST_DATABASE_URL"]
+async fn a_budget_message_the_queue_no_longer_offers_reads_as_ended_to_its_computer() {
+    for case in ["room", "period", "stop", "fence"] {
+        let (mut f, r, admin, a, m) = Box::pin(setup()).await;
+        f.policy = f
+            .policy
+            .clone()
+            .with_agent_budget_deltas(true)
+            .with_shared_budget_execution(true);
+        let event = format!("$unoffered_{case}");
+        let (d, _) = qualify(&f).await;
+        let stopped = attempts::stop(&f, &d, 201).await;
+        let received = retain(&f, &r, &m, &event[1..]).await;
+        // v2 blocks it on allowance; then a budget is applied, and the
+        // budget's queue offers it.
+        let v2 = demand(&f).await;
+        let mut start = attempts::start(&d, &stopped);
+        start.budget_observation.retained_tokens = 100;
+        start.budget_observation.remaining_tokens = 0;
+        f.domain
+            .block_shared_demand(
+                &f.owner.p,
+                &v2.offer.demand_id,
+                SharedDemandBlockInput {
+                    demand_digest: v2.demand_digest.clone(),
+                    expected_control_revision: v2.offer.control_revision,
+                    reason: "budget_blocked".into(),
+                    budget: Some(start.budget_observation.clone()),
+                    retries: false,
+                    reoffers: false,
+                },
+            )
+            .await
+            .unwrap();
+        budget_tests::apply_delta(&f, &r, &admin, 25, 230).await;
+        let offered = f
+            .domain
+            .poll_shared_budget_demand(&f.owner.p, &f.policy, ExecutorPollInput::default())
+            .await
+            .unwrap()
+            .demand
+            .expect("the blocked message is offered");
+        assert_eq!(offered.offer.event_id, event);
+        let executor = async || {
+            f.domain
+                .recover_shared_budget_demand(
+                    &f.owner.p,
+                    &offered.offer.demand_id,
+                    SharedDemandRecoverInput {
+                        demand_digest: offered.demand_digest.clone(),
+                        retries: false,
+                        reoffers: false,
+                    },
+                )
+                .await
+                .unwrap()
+                .state
+        };
+        assert_eq!(executor().await, "offered", "{case}");
+        let mut db = AsyncPgConnection::establish(&f.url).await.unwrap();
+        let room = work::message(&f, &r, "scope").await.room_id;
+        let read = match case {
+            "room" => {
+                binding_left(&f, &a, &event).await;
+                ["cancelled", "room_authority_changed"]
+            }
+            "period" => {
+                // Its Agent's periods are UTC days, and the next one began.
+                periods(&mut db, &a).await;
+                let next = received - received.rem_euclid(86_400_000) + 86_400_000 + 60_000;
+                db.batch_execute(
+                    "UPDATE hagency_agent_v1.sessions SET valid_until_ms=valid_until_ms+3*86400000",
+                )
+                .await
+                .unwrap();
+                f.domain.set_management_test_clock(next).await.unwrap();
+                ["expired", "event_expired"]
+            }
+            "stop" => {
+                let revision = f
+                    .domain
+                    .shared_run_control(&f.outsider.p, &a.id)
+                    .await
+                    .unwrap()
+                    .revision;
+                for (command, revision, mode) in [
+                    ("unoffered_stop", revision, "paused"),
+                    ("unoffered_run", revision + 1, "running"),
+                ] {
+                    f.domain
+                        .change_shared_run_control(
+                            &f.outsider.p,
+                            &f.policy,
+                            &a.id,
+                            intake_tests::change(command, revision, mode),
+                            &m.gateway,
+                        )
+                        .await
+                        .unwrap();
+                }
+                ["cancelled", "explicit_stop"]
+            }
+            "fence" => {
+                db.batch_execute(&format!(
+                    "ALTER TABLE hagency_agent_v1.management_shared_assignments DISABLE TRIGGER USER;\
+                     UPDATE hagency_agent_v1.management_shared_assignments SET state='fenced' WHERE id='{}';\
+                     ALTER TABLE hagency_agent_v1.management_shared_assignments ENABLE TRIGGER USER",
+                    a.id
+                ))
+                .await
+                .unwrap();
+                ["blocked", "assignment_authority_changed"]
+            }
+            _ => unreachable!(),
+        };
+        let status = status_of(&f, &room, &f.outsider.p, &event).await;
+        assert_eq!(json!([status[0], status[1]]), json!(read), "{case}");
+        assert_eq!(executor().await, "expired", "{case}");
+        // Nothing is recorded: the chat status keeps its end, and so does
+        // what its computer reads, also once the message's 24 hours are
+        // over.
+        let recorded = sql_query("SELECT reason AS payload FROM hagency_agent_v1.management_shared_budget_demand_terminals WHERE demand_id=$1")
+            .bind::<Text, _>(&offered.offer.demand_id)
+            .load::<Payload>(&mut db)
+            .await
+            .unwrap();
+        assert!(recorded.is_empty(), "{case}");
+        let status = status_of(&f, &room, &f.outsider.p, &event).await;
+        assert_eq!(json!([status[0], status[1]]), json!(read), "{case}");
+        f.domain
+            .set_management_test_clock(received + 86_400_000 + 3_600_000)
+            .await
+            .unwrap();
+        assert_eq!(executor().await, "expired", "{case}: a day later");
+        f.domain.reset_management_test_clock().await.unwrap();
+    }
+}
+
+/// The demand poll passes over an Agent whose pool grant no longer reads its
+/// period as the time zone database built into the server reads its
+/// calendar, although that database knows its zone: here the rules of its
+/// zone changed, so its periods now begin elsewhere. Its start would be
+/// refused (`invalid_resource_grant_calendar`), so nothing is offered for it,
+/// with a warning, and the poll of its computer goes on; a message to it is
+/// taken in and waits. Once the calendar reads the period again, the message
+/// is offered.
+#[tokio::test]
+#[ignore = "requires dedicated PostgreSQL database via HAGENCY_AGENT_TEST_DATABASE_URL"]
+async fn the_demand_poll_passes_over_an_agent_whose_grant_period_reads_otherwise() {
+    use crate::recurring_quota::{Cadence, Calendar};
+    let (f, request, assignment, m) = Box::pin(prepared_pool_calendar(true, true)).await;
+    let runtime = shared_poll(&f).await;
+    let grant = runtime
+        .command
+        .reserve_command
+        .pool_grant
+        .clone()
+        .expect("a pool Agent");
+    let zone = grant
+        .calendar
+        .as_ref()
+        .expect("its grant carries its calendar")
+        .time_zone
+        .clone();
+    save(&f, &runtime, "qualified", 101).await.unwrap();
+    attempts::stop(&f, &runtime, 102).await;
+    // The zone's rules become those of a zone whose day is still the
+    // grant's (so that its reservation stands), but begins at another time,
+    // for some minutes yet: the grant's period no longer reads as stored.
+    let now = u64::try_from(now_ms()).unwrap();
+    let rules = [
+        "America/Denver",
+        "Pacific/Honolulu",
+        "Europe/Paris",
+        "Atlantic/Azores",
+    ]
+    .into_iter()
+    .find(|rules| {
+        let period = Calendar {
+            cadence: Cadence::Daily,
+            time_zone: (*rules).into(),
+        }
+        .period_at(now)
+        .unwrap();
+        period.key == grant.period_key
+            && i64::try_from(period.start_ms).ok() != Some(grant.period_start_ms)
+            && period.end_ms > now + 300_000
+    })
+    .expect("a zone whose day is the grant's");
+    let changed = crate::recurring_quota::test_zones::read_as(&zone, rules);
+    assert!(
+        matches!(
+            grant.validate("example.test"),
+            Err(crate::Error::Invalid("invalid_resource_grant_calendar"))
+        ),
+        "{zone} read as {rules}"
+    );
+    grant.validate_kept("example.test").unwrap();
+    let event = crate::transport::RoutedEvent {
+        event_id: "$rules_changed".into(),
+        room_id: request.room_id.clone(),
+        sender_mxid: f.outsider.p.mxid.clone(),
+        body: "Work on this".into(),
+        mentioned_mxids: Default::default(),
+        thread_root: Some("$rules_changed".into()),
+        encrypted: false,
+        is_edit: false,
+    };
+    f.domain
+        .route_shared_event(&f.policy, &event, now_ms(), &m.gateway)
+        .await
+        .unwrap();
+    let mut db = AsyncPgConnection::establish(&f.url).await.unwrap();
+    let poll = async || {
+        f.domain
+            .poll_shared_demand(&f.owner.p, &f.policy, SharedDemandPollInput::default())
+            .await
+            .unwrap()
+            .demand
+            .map(|d| d.offer.event_id)
+    };
+    assert_eq!(poll().await, None, "nothing that cannot start is offered");
+    assert_eq!(
+        recorded(&mut db, &assignment.id, "$rules_changed").await,
+        "pending/",
+        "the message waits"
+    );
+    drop(changed);
+    assert_eq!(poll().await.as_deref(), Some("$rules_changed"));
+}
+
+/// An Agent whose calendar cannot be read holds back no poll of its
+/// computer. Its fence takes authority away and is delivered as it was
+/// issued, without the calendar of its pool grant; so is its stopped
+/// process, for cleanup, and its stop's receipt is recorded. A command that
+/// would grant authority under that calendar (here a second Agent's
+/// reservation, from the same pool) is passed over, with a warning, and the
+/// commands of the computer's other Agents are delivered.
+#[tokio::test]
+#[ignore = "requires dedicated PostgreSQL database via HAGENCY_AGENT_TEST_DATABASE_URL"]
+async fn an_agent_whose_calendar_cannot_be_read_holds_back_no_poll_of_its_computer() {
+    use crate::management_pool_types::DecidePoolAgent;
+    use crate::management_tests::allocations::pool_agents;
+    #[derive(QueryableByName)]
+    struct Command {
+        #[diesel(sql_type = Text)]
+        id: String,
+    }
+    let (f, request, _assignment, _m, parts) =
+        Box::pin(prepared_pool_parts(true, true, None, false)).await;
+    let (pool, _) = parts.expect("a pool with periods");
+    let runtime = shared_poll(&f).await;
+    let zone = runtime
+        .command
+        .reserve_command
+        .pool_grant
+        .as_ref()
+        .and_then(|g| g.calendar.as_ref())
+        .expect("its grant carries its calendar")
+        .time_zone
+        .clone();
+    save(&f, &runtime, "qualified", 101).await.unwrap();
+    let decide = |id: &str| DecidePoolAgent {
+        command_id: format!("{id}_approve"),
+        expected_revision: 1,
+        decision: crate::management_types::Decision::Approve,
+    };
+    // A second Agent of the same pool, and an Agent of another pool without
+    // periods, wait for their reservations on the same computer.
+    let mut input = pool_agents::input(&pool, "same_pool");
+    input.renewal_mode = Some(crate::recurring_quota::RenewalMode::Automatic);
+    let same = f
+        .domain
+        .request_pool_agent(&f.outsider.p, &f.policy, &pool.contribution.id, input)
+        .await
+        .unwrap();
+    f.domain
+        .decide_pool_agent(&f.owner.p, &f.policy, &same.id, decide("same_pool"))
+        .await
+        .unwrap();
+    let other = f
+        .domain
+        .create_contribution(
+            &f.owner.p,
+            &f.policy,
+            crate::management_tests::offer(&f, "other_capacity"),
+        )
+        .await
+        .unwrap();
+    let other = f
+        .domain
+        .decide_management_request(
+            &f.admin.p,
+            &f.policy,
+            &other.request.id,
+            crate::management_tests::approve("admit_other_capacity", 1),
+        )
+        .await
+        .unwrap();
+    let mut grant =
+        crate::management_tests::allocations::grant_input(&f, &other, &f.outsider.p).await;
+    grant.command_id = "publish_other_grant".into();
+    grant.receipt.version = 2;
+    grant.receipt.admission_request_id = Some(other.request.id.clone());
+    f.domain
+        .publish_management_grant(&f.owner.p, &f.policy, &other.contribution.id, grant)
+        .await
+        .unwrap();
+    let second = f
+        .domain
+        .request_pool_agent(
+            &f.outsider.p,
+            &f.policy,
+            &other.contribution.id,
+            pool_agents::input(&other, "other_pool"),
+        )
+        .await
+        .unwrap();
+    f.domain
+        .decide_pool_agent(&f.owner.p, &f.policy, &second.id, decide("other_pool"))
+        .await
+        .unwrap();
+    // The first Agent is stopped for good, and its zone is then no longer
+    // known.
+    let current = f
+        .domain
+        .pool_agent_request(&f.owner.p, &request.id)
+        .await
+        .unwrap();
+    f.domain
+        .stop_pool_agent(
+            &f.owner.p,
+            &request.id,
+            RevokeInput {
+                command_id: "stop_lost_calendar".into(),
+                expected_revision: current.revision,
+            },
+        )
+        .await
+        .unwrap();
+    let lost = crate::recurring_quota::test_zones::forget(&zone);
+    let fence = poll(&f).await;
+    let AgentExecutorCommand::Fence(c) = &fence.command else {
+        panic!("its fence comes first")
+    };
+    assert_eq!(c.reserve_command.request_id, request.id);
+    // The reservation the lost calendar would grant is passed over, wherever
+    // the computer's cursor stands.
+    let mut db = AsyncPgConnection::establish(&f.url).await.unwrap();
+    let mut reserve = async |request: &str| {
+        sql_query("SELECT w.id FROM hagency_agent_v1.management_agent_executor_commands w JOIN hagency_agent_v1.management_agent_intents i ON i.id=w.intent_id WHERE i.request_id=$1 AND w.operation='agent.reserve'")
+            .bind::<Text, _>(request)
+            .get_result::<Command>(&mut db)
+            .await
+            .unwrap()
+            .id
+    };
+    let (blocked, served) = (reserve(&same.id).await, reserve(&second.id).await);
+    let d = f
+        .domain
+        .poll_managed_agent_executor(
+            &f.owner.p,
+            &f.policy,
+            ExecutorPollInput {
+                after: (served < blocked).then_some(served),
+            },
+        )
+        .await
+        .unwrap()
+        .expect("the other Agent's reservation is delivered");
+    let AgentExecutorCommand::Reserve(c) = &d.command else {
+        panic!("a reservation")
+    };
+    assert_eq!(c.request_id, second.id);
+    // Its process is delivered for cleanup, and its stop is recorded.
+    let cleanup = f
+        .domain
+        .poll_shared_runtime(&f.owner.p, &f.policy, ExecutorPollInput::default())
+        .await
+        .unwrap()
+        .expect("its process is delivered");
+    assert_eq!(cleanup.command.command_id, runtime.command.command_id);
+    assert!(cleanup.cleanup_allowed && !cleanup.execution_allowed);
+    attempts::stop(&f, &runtime, 102).await;
+    drop(lost);
+}

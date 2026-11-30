@@ -237,6 +237,31 @@ async fn ended_unrecorded(
     let now = clock(db).await?;
     Ok(worked_out_end(db, &d.intake_id, now).await?.is_some())
 }
+/// Whether a message that v2 blocked on allowance, and that no start, block
+/// or record of this queue has taken or ended, has an end the status works
+/// out (`worked_out_end`): its room binding gone, its 24 hours or its period
+/// over, its Agent stopped, its reservation fenced. The queue no longer
+/// offers such a message, and records no end for it but `expired` (its 24
+/// hours over, while it is still the first), so its computer reads it as
+/// ended (`expired`, in `status`), or a start the computer saved for it
+/// would hold the Agent's place for good. It reads `expired` whatever the
+/// end: the end the status works out can change (a stop first, its time over
+/// since), a computer keeps the first end it reads, and the only end
+/// recorded later for such a message is `expired`. Never `cancelled`, which
+/// a computer before Hagency Desktop #304 reads as its owner's stop. Nothing
+/// is recorded, so the chat status keeps its own end. Only a message blocked
+/// on allowance is read so, as nothing records an end on its intake: one
+/// that v2 left waiting is given its end by the next v2 poll or by a stop
+/// (`cancelled`, for its room binding gone or the stop), which an `expired`
+/// read first would contradict; one blocked on usage is given `head_changed`
+/// by this queue's poll.
+async fn ended_unoffered(db: &mut AsyncPgConnection, d: &Demand, q: &Queued) -> Result<bool> {
+    if q.state != "blocked" || blocked_on_usage(db, &d.id).await? {
+        return Ok(false);
+    }
+    let now = clock(db).await?;
+    Ok(worked_out_end(db, &d.intake_id, now).await?.is_some())
+}
 pub(super) async fn status(
     db: &mut AsyncPgConnection,
     d: &Demand,
@@ -268,6 +293,8 @@ pub(super) async fn status(
         b.payload
     } else if !matches!(q.state.as_str(), "pending" | "blocked") {
         q.state.clone()
+    } else if ended_unoffered(db, d, &q).await? {
+        "expired".into()
     } else {
         "offered".into()
     };

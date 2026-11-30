@@ -24,8 +24,21 @@ pub(super) async fn latest_evidence(
         .bind::<Text,_>(id).bind::<Nullable<Text>,_>(observation).get_result(db).await.optional()?)
 }
 pub(super) fn attempt_command(r: &Runtime, server: &str) -> Result<SharedAttemptCommand> {
+    attempt_command_as(r, server, true)
+}
+/// `attempt_command`, validated in full (`full`) or, for a step that grants
+/// no execution, as `original_command_as` reads one.
+pub(super) fn attempt_command_as(
+    r: &Runtime,
+    server: &str,
+    full: bool,
+) -> Result<SharedAttemptCommand> {
     let c: SharedAttemptCommand = decode(&r.payload)?;
-    c.validate(server)?;
+    if full {
+        c.validate(server)?;
+    } else {
+        c.validate_kept(server)?;
+    }
     if c.command_id != r.id
         || c.assignment_id != r.assignment_id
         || allocation_digest(&c)? != r.digest
@@ -75,8 +88,10 @@ pub(super) async fn attempt_delivery(
 ) -> Result<SharedAttemptDelivery> {
     let w = original(db, r).await?;
     owner(&w, p)?;
-    let c = attempt_command(r, server)?;
-    let scope = command(r, server)?;
+    // Read as kept: only a delivery that grants execution validates the
+    // command in full (below).
+    let c = attempt_command_as(r, server, false)?;
+    let scope = command_as(r, server, false)?;
     let now = clock(db).await?;
     let live = current(db, r, &w, &scope, now).await?;
     let expired = r.state == "qualified" && r.activity_until_ms <= now
@@ -95,6 +110,9 @@ pub(super) async fn attempt_delivery(
         && p.device_generation == Some(w.executor_generation)
         && matches!(r.state.as_str(), "pending" | "issued")
         && recorded.is_none();
+    if executable {
+        attempt_command(r, server)?;
+    }
     // A time-bound stop still needs the executor's explicit evidence.
     let awaiting = !historical && timeouts::awaiting_evidence(db, r).await?;
     let cleanup = !historical
@@ -394,8 +412,18 @@ impl DomainStore {
             // A process stop does not acknowledge its work receipt. Recover
             // missing accounting with a history ticket, never execution authority.
             // A time-bound stop stays discoverable until its explicit evidence.
-            let id=sql_query("SELECT r.id FROM hagency_agent_v1.management_shared_runtimes r JOIN hagency_agent_v1.management_shared_assignments a ON a.id=r.assignment_id WHERE r.payload::jsonb->>'version'='2' AND a.executor_owner_user_id=$1 AND a.executor_device_id=$2 AND NOT hagency_agent_v1.executor_ledger_replaced_request(a.request_id) AND (r.payload::jsonb->'originalRuntimeCommand'->>'version'='1' OR ($5 AND r.payload::jsonb->'originalRuntimeCommand'->>'version'='4') OR ($6 AND r.payload::jsonb->'originalRuntimeCommand'->>'version'='5')) AND ((r.state<>'stopped' AND (r.state<>'qualified' OR r.permanent_fence OR r.activity_until_ms<=$4)) OR (r.state='stopped' AND EXISTS(SELECT 1 FROM hagency_agent_v1.management_shared_work w WHERE w.runtime_id=r.id AND w.started_at_ms IS NOT NULL AND w.latest_receipt IS NULL)) OR (r.state='stopped' AND NOT EXISTS(SELECT 1 FROM hagency_agent_v1.management_shared_process_receipts o WHERE o.runtime_id=r.id AND o.payload::jsonb->>'state' IN ('stopped','not_started')))) ORDER BY (r.id<=$3),r.id LIMIT 1").bind::<Text,_>(&p.user_id).bind::<Text,_>(device).bind::<Text,_>(input.after.as_deref().unwrap_or("")).bind::<BigInt,_>(now).bind::<Bool,_>(allow_claude).bind::<Bool,_>(allow_octos).get_result::<Id>(db).await.optional()?;
-            let Some(id)=id else{return Ok(None)};let r=runtime(db,&id.id).await?;Ok(Some(attempt_delivery(db,p,policy,&r,&self.server,false,None).await?))
+            let id=sql_query("SELECT r.id FROM hagency_agent_v1.management_shared_runtimes r JOIN hagency_agent_v1.management_shared_assignments a ON a.id=r.assignment_id WHERE r.payload::jsonb->>'version'='2' AND a.executor_owner_user_id=$1 AND a.executor_device_id=$2 AND NOT hagency_agent_v1.executor_ledger_replaced_request(a.request_id) AND (r.payload::jsonb->'originalRuntimeCommand'->>'version'='1' OR ($5 AND r.payload::jsonb->'originalRuntimeCommand'->>'version'='4') OR ($6 AND r.payload::jsonb->'originalRuntimeCommand'->>'version'='5')) AND ((r.state<>'stopped' AND (r.state<>'qualified' OR r.permanent_fence OR r.activity_until_ms<=$4)) OR (r.state='stopped' AND EXISTS(SELECT 1 FROM hagency_agent_v1.management_shared_work w WHERE w.runtime_id=r.id AND w.started_at_ms IS NOT NULL AND w.latest_receipt IS NULL)) OR (r.state='stopped' AND NOT EXISTS(SELECT 1 FROM hagency_agent_v1.management_shared_process_receipts o WHERE o.runtime_id=r.id AND o.payload::jsonb->>'state' IN ('stopped','not_started')))) ORDER BY (r.id<=$3),r.id LIMIT 16").bind::<Text,_>(&p.user_id).bind::<Text,_>(device).bind::<Text,_>(input.after.as_deref().unwrap_or("")).bind::<BigInt,_>(now).bind::<Bool,_>(allow_claude).bind::<Bool,_>(allow_octos).load::<Id>(db).await?;
+            // A process whose command cannot be validated is passed over, with
+            // a warning, as the runtime poll passes over one.
+            for id in id {
+                let r=runtime(db,&id.id).await?;
+                match attempt_delivery(db,p,policy,&r,&self.server,false,None).await {
+                    Ok(d)=>return Ok(Some(d)),
+                    Err(e@(Error::Invalid(_)|Error::Conflict(_)))=>{tracing::warn!(runtime_id=%r.id,assignment_id=%r.assignment_id,error=%e,"A process command cannot be validated: the attempt poll passes over it");continue;}
+                    Err(e)=>return Err(e),
+                }
+            }
+            Ok(None)
         }).await
     }
     pub async fn recover_shared_attempt(
@@ -461,7 +489,11 @@ pub(super) async fn record_in(
     let r = runtime(db, id).await?;
     let w = original(db, &r).await?;
     owner(&w, p)?;
-    let c = attempt_command(&r, server)?;
+    // A receipt that may grant execution (`qualified`) is validated in full;
+    // a stop's is read as kept, so that a process of an Agent whose calendar
+    // cannot be read can still be stopped.
+    let full = input.receipt.state == "qualified";
+    let c = attempt_command_as(&r, server, full)?;
     input.receipt.validate_for(&c)?;
     let now = clock(db).await?;
     if input.command_digest != r.digest {
@@ -488,7 +520,7 @@ pub(super) async fn record_in(
     }
     let fresh = latest_evidence(db, id, None).await?.unwrap();
     if fresh.observation_id == input.receipt.observation_id {
-        let scope = command(&r, server)?;
+        let scope = command_as(&r, server, full)?;
         let live = current(db, &r, &w, &scope, now).await?;
         let pending = input.receipt.state == "qualified"
             && ticket_mode != "execute"
@@ -518,7 +550,7 @@ pub(super) async fn record_in(
         sql_query("UPDATE hagency_agent_v1.management_shared_runtimes SET state=$2,process_digest=coalesce(process_digest,$3),permanent_fence=permanent_fence OR $4,activity_until_ms=CASE WHEN $4 THEN 0 ELSE activity_until_ms END WHERE id=$1").bind::<Text,_>(id).bind::<Text,_>(state).bind::<Nullable<Text>,_>(&input.receipt.process_digest).bind::<Bool,_>(fenced).execute(db).await?;
     }
     let r = runtime(db, id).await?;
-    let scope = command(&r, server)?;
+    let scope = command_as(&r, server, full)?;
     let activity = if runtime_issuing(db, policy, &r).await?
         && input.receipt.state == "qualified"
         && ticket_mode == "execute"
