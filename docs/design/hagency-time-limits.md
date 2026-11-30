@@ -202,7 +202,24 @@ After acceptance:
   left reads to its computer, once its process has stopped, as ended
   (`head_changed`, which is recorded nowhere), so that it keeps that end
   rather than send its start again on every walk, while the status keeps its
-  own. A computer's report that it cannot start a message (its block) keeps
+  own. So does a message of the budget's queue that v2 blocked on allowance,
+  that the queue offered and that no start took, once one of those ends
+  holds (its room binding gone, its 24 hours or its period over, its Agent
+  stopped, also once it runs again, its reservation fenced): the queue no
+  longer offers it, and records no end for it but `expired` (its 24 hours
+  over, while it is the first), so a start its computer saved for it would
+  otherwise hold the Agent's place for good. Its computer reads it as
+  `expired`, recorded nowhere, whatever the end: the end the status works
+  out can change (a stop first, its time over since), and a computer keeps
+  the first end it reads, so it reads one that nothing recorded later
+  differs from; never `cancelled`, which a computer before Hagency Desktop
+  #304 reads as its owner's stop. Only a message blocked on allowance is
+  read so, as nothing records an end on its intake: one that v2 left waiting
+  has its end recorded by the next v2 poll or by a stop (`cancelled`, for
+  its room binding gone or the stop), which an `expired` read first would
+  contradict, and is read so; one blocked on usage is given `head_changed`
+  by the budget poll. A computer's report that it cannot start a message
+  (its block) keeps
   the end the status reads too, in either queue: it is refused as no longer
   current for a message that has ended, and in the budget's queue, as its
   start is, for one the queue would not offer first now; it is a request of
@@ -1153,6 +1170,12 @@ Going back:
   of its computer fails, and the runtime and attempt polls fail at its
   process, so that the computer, which keeps its place in a poll that
   fails, is delivered no later command of that kind.
+- The release in which a computer reads as ended (`expired`) a message of
+  the budget's queue that v2 blocked on allowance, that the queue offered,
+  that no start took and that has an end only the status works out, adds no
+  migration either. The binary before it reads such a message as `offered`
+  for good, so that a start its computer saved for it holds the Agent's
+  place in that queue.
 - A message that the wait for its computer ended (rule 3) is ended by an
   ordinary block (`head_changed`, whose cause `never_started` is its
   payload), and a message that a replaced ledger ended is blocked as one
