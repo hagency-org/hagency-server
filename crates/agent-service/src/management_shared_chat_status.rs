@@ -112,17 +112,36 @@ async fn starts(
     id: &str,
     at: i64,
 ) -> Result<(i64, i64)> {
-    use super::super::super::intake::period_start;
     if let Some(starts) = read.get(id) {
         return Ok(*starts);
     }
-    let own = period_start(db, id, at).await?;
+    let own = readable_start(db, id, at).await?;
     let copy = match addressee(db, id).await? {
-        Some(x) if x != id => period_start(db, &x, at).await?,
+        Some(x) if x != id => readable_start(db, &x, at).await?,
         _ => own,
     };
     read.insert(id.to_owned(), (own, copy));
     Ok((own, copy))
+}
+/// Where the period of the reservation of assignment `id` began as of `at`.
+/// One whose calendar cannot be read (a time zone the time zone database no
+/// longer knows, say) is read as one without periods (0), with a warning:
+/// its messages are listed without their period end, and the room's other
+/// messages as ever. A database failure ends the read.
+async fn readable_start(db: &mut AsyncPgConnection, id: &str, at: i64) -> Result<i64> {
+    use super::super::super::intake::period_start;
+    match period_start(db, id, at).await {
+        Err(e @ Error::Database(_)) => Err(e),
+        Err(e) => {
+            tracing::warn!(
+                assignment_id = %id,
+                code = %e,
+                "The chat status reads an Agent whose calendar cannot be read as one without periods"
+            );
+            Ok(0)
+        }
+        start => start,
+    }
 }
 
 /// Whether the Agent of a row (assignment `a`) can serve a new message in the

@@ -88,11 +88,12 @@ async fn open(
     }
     let q = queued(db, &d.intake_id).await?;
     let now = clock(db).await?;
-    // The time limits of its intake first, as every poll applies them: its
-    // 24 hours or its period end it as `event_expired`, also when its wait
-    // for its executor is over by now. A message has one end, its first: one
-    // that no longer waits keeps the end it has, and nothing is opened for
-    // it.
+    // The ends of its intake first, as every poll applies them: its 24 hours
+    // or its period end it as `event_expired`, also when its wait for its
+    // executor is over by now, and a budget applied to its Agent since it
+    // was started ends it as the budget's queue does (`head_changed`). A
+    // message has one end, its first: one that no longer waits keeps the
+    // end it has, and nothing is opened for it.
     intake::expire(db, &q.assignment_id, now).await?;
     let q = queued(db, &d.intake_id).await?;
     if q.state != "pending" {

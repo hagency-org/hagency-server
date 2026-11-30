@@ -3021,12 +3021,22 @@ async fn shared_demand_v2_reoffer_switched_off_keeps_v1_retries_and_ends_message
     );
 }
 
+/// Which write comes upon a message given back first, once a budget was
+/// applied to its Agent.
+#[derive(Clone, Copy, Debug)]
+enum FirstWrite {
+    /// The budget's queue.
+    Queue,
+    /// Its executor's request for the retry.
+    Retry,
+    /// The sweep, once its wait for its executor is over.
+    Bound,
+}
+
 #[tokio::test]
 #[ignore = "requires dedicated PostgreSQL database via HAGENCY_AGENT_TEST_DATABASE_URL"]
 async fn shared_demand_v2_budget_applied_after_a_release_opens_no_retry_and_the_message_ends() {
-    // The Agent's budget queue comes upon the message before its wait for
-    // its executor is over, or after.
-    for queue_first in [true, false] {
+    for first_write in [FirstWrite::Queue, FirstWrite::Retry, FirstWrite::Bound] {
         let (mut f, r, admin, _a, m) = Box::pin(setup()).await;
         f.policy = f
             .policy
@@ -3035,7 +3045,7 @@ async fn shared_demand_v2_budget_applied_after_a_release_opens_no_retry_and_the_
             .with_shared_budget_execution(true);
         let (d, _) = qualify(&f).await;
         let stopped = attempts::stop(&f, &d, 201).await;
-        let event = format!("budget_after_release_{queue_first}");
+        let event = format!("budget_after_release_{first_write:?}").to_lowercase();
         retain(&f, &r, &m, &event).await;
         retain(&f, &r, &m, &format!("{event}_next")).await;
         let (lost, issued, first, _) = given(&f, &m, &d, &stopped, true).await;
@@ -3048,40 +3058,15 @@ async fn shared_demand_v2_budget_applied_after_a_release_opens_no_retry_and_the_
         // A budget change is applied to the Agent before the executor asks
         // for the retry. From then on the message reads as ended, as every
         // message the earlier protocol had started when the budget was
-        // applied, and it keeps that one reading whichever record ends it
-        // below.
+        // applied, and it keeps that one reading whichever write records it.
         budget_tests::apply_delta(&f, &r, &admin, 25, 230).await;
         let ended = json!(["blocked", "head_changed", "budget_applied", true]);
         let reading =
             async || status_of(&f, &first.room_id, &f.outsider.p, &format!("${event}")).await;
         assert_eq!(reading().await, ended);
-        // The stop is already recorded, and no retry is opened.
-        let reply = retry(&f, &lost, &issued, 1, evidence).await.unwrap();
-        assert_eq!(
-            (reply.demand.state.as_str(), reply.demand.retry),
-            ("start_committed", None)
-        );
-        assert_eq!(retries_opened(&f, &demand).await, 0);
-        assert!(conflict(
-            f.domain
-                .start_shared_demand(
-                    &f.owner.p,
-                    &f.policy,
-                    &demand,
-                    after_stopped(
-                        &reply.demand,
-                        &issued,
-                        &reply.acknowledgement.receipt_digest,
-                        221,
-                        1
-                    ),
-                    &m.gateway,
-                )
-                .await,
-            "shared_budget_execution_required"
-        ));
-        // The budget's queue does not wait behind it: it records that end
-        // and offers the next message.
+        assert_eq!(intake_of(&f, &demand).await, "pending/");
+        // The budget's queue does not wait behind it: it offers the next
+        // message.
         let queue = async || {
             let offered = f
                 .domain
@@ -3093,40 +3078,78 @@ async fn shared_demand_v2_budget_applied_after_a_release_opens_no_retry_and_the_
             assert_eq!(offered.offer.event_id, format!("${event}_next"));
             assert_eq!(reading().await, ended);
         };
-        if queue_first {
-            queue().await;
-            // A message has one end, its first: the queue records it on the
-            // message as well, and it is logged as a block of it would be.
-            assert_eq!(intake_of(&f, &demand).await, "blocked/head_changed");
-            assert_eq!(logged(&demand).len(), 2);
-        }
-        // Its wait for its executor is over at its bound. It ends there with
-        // the budget's reason, unless the queue ended it first: then nothing
-        // is recorded over that end.
+        // Its executor asks for the retry: the stop is already recorded, no
+        // retry is opened, and it reads the queue's end (`blocked`).
+        let ask = async || {
+            let reply = retry(&f, &lost, &issued, 1, evidence.clone())
+                .await
+                .unwrap();
+            assert_eq!(
+                (reply.demand.state.as_str(), reply.demand.retry),
+                ("blocked", None),
+                "{first_write:?}"
+            );
+            assert_eq!(retries_opened(&f, &demand).await, 0);
+            assert!(conflict(
+                f.domain
+                    .start_shared_demand(
+                        &f.owner.p,
+                        &f.policy,
+                        &demand,
+                        after_stopped(
+                            &reply.demand,
+                            &issued,
+                            &reply.acknowledgement.receipt_digest,
+                            221,
+                            1
+                        ),
+                        &m.gateway,
+                    )
+                    .await,
+                "shared_budget_execution_required"
+            ));
+            assert_eq!(reading().await, ended);
+        };
+        // Its wait for its executor is over at its bound.
         let bound = issued.command.expires_at_ms + 30_000 + 180_000 + 180_000;
-        f.domain.set_management_test_clock(bound - 1).await.unwrap();
-        f.domain.sweep_shared_attempt_timeouts().await.unwrap();
-        assert_eq!(block_payload(&f, &demand).await, None);
-        f.domain.set_management_test_clock(bound).await.unwrap();
-        f.domain.sweep_shared_attempt_timeouts().await.unwrap();
-        f.domain.reset_management_test_clock().await.unwrap();
-        if !queue_first {
-            queue().await;
+        let sweep = async |at: i64| {
+            f.domain.set_management_test_clock(at).await.unwrap();
+            f.domain.sweep_shared_attempt_timeouts().await.unwrap();
+            f.domain.reset_management_test_clock().await.unwrap();
+        };
+        // Whichever write comes upon it first records the queue's end, on
+        // the message and in the queue's own record: each applies the ends
+        // a poll would record before anything else (`intake::expire`).
+        match first_write {
+            FirstWrite::Queue => queue().await,
+            FirstWrite::Retry => ask().await,
+            FirstWrite::Bound => {
+                sweep(bound - 1).await;
+                assert_eq!(intake_of(&f, &demand).await, "pending/");
+                sweep(bound).await;
+            }
         }
+        assert_eq!(
+            intake_of(&f, &demand).await,
+            "blocked/head_changed",
+            "{first_write:?}"
+        );
+        // The later ones leave it as it is: the bound's sweep records
+        // nothing over it, and the next message is offered.
+        match first_write {
+            FirstWrite::Queue => ask().await,
+            FirstWrite::Retry => queue().await,
+            FirstWrite::Bound => {
+                ask().await;
+                queue().await;
+            }
+        }
+        sweep(bound).await;
         assert_eq!(intake_of(&f, &demand).await, "blocked/head_changed");
         // Its executor reads the queue's end as the message's state
-        // (`blocked`), and a block's as `head_changed`.
-        let (state, block) = if queue_first {
-            ("blocked", None)
-        } else {
-            ("head_changed", Some("\"budget_applied\""))
-        };
-        assert_eq!(recovered(&f, &lost).await.state, state, "{queue_first}");
-        assert_eq!(
-            block_payload(&f, &demand).await.as_deref(),
-            block,
-            "{queue_first}"
-        );
+        // (`blocked`); no block is written.
+        assert_eq!(recovered(&f, &lost).await.state, "blocked");
+        assert_eq!(block_payload(&f, &demand).await, None, "{first_write:?}");
         assert_eq!(reading().await, ended);
         // Logged once, the same way, whichever came first.
         assert_eq!(
@@ -3135,7 +3158,7 @@ async fn shared_demand_v2_budget_applied_after_a_release_opens_no_retry_and_the_
                 ("released".into(), None),
                 ("ended".into(), Some("budget_applied".into())),
             ],
-            "{queue_first}"
+            "{first_write:?}"
         );
     }
 }

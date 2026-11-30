@@ -133,6 +133,48 @@ pub(super) async fn terminal(db: &mut AsyncPgConnection, d: &Demand, reason: &st
     }
     Ok(())
 }
+/// Ends, as the budget poll ends them (`head_changed`), the messages of
+/// assignment `id` that v2 started and no work was given for, now that a
+/// budget applied to their Agent has retired v2: the end the chat status
+/// works out for them before the poll comes. Only where the status reads
+/// that end: none of the ends it reads first holds (its room binding gone,
+/// its 24 hours or its period over, from `period_start` on; its Agent
+/// stopped; its reservation fenced for good), and it still waits, or waits
+/// for allowance. `intake::expire` calls it after recording those ends.
+pub(in super::super) async fn end_retired_starts(
+    db: &mut AsyncPgConnection,
+    id: &str,
+    now: i64,
+    period_start: i64,
+) -> Result<()> {
+    let retired = sql_query("SELECT d.* FROM hagency_agent_v1.management_shared_intake q \
+        JOIN hagency_agent_v1.management_shared_demands d ON d.intake_id=q.id \
+        JOIN hagency_agent_v1.management_shared_assignments a ON a.id=q.assignment_id \
+        JOIN hagency_agent_v1.management_shared_controls c ON c.assignment_id=a.id \
+        WHERE q.assignment_id=$1 AND (q.state='pending' OR (q.state='blocked' AND q.reason='budget_blocked')) \
+          AND (q.room_binding_id IS NULL OR EXISTS(SELECT 1 FROM hagency_agent_v1.shared_room_memberships m \
+            WHERE m.binding_id=q.room_binding_id AND m.binding_generation=q.room_binding_generation)) \
+          AND q.expires_at_ms>$2 AND q.received_at_ms>=$3 \
+          AND c.mode='running' AND c.revision=q.control_revision AND a.state<>'fenced' \
+          AND EXISTS(SELECT 1 FROM hagency_agent_v1.management_agent_budget_commands bc \
+            JOIN hagency_agent_v1.management_agent_budget_results br ON br.command_id=bc.id \
+            WHERE bc.request_id=a.request_id AND br.state='applied') \
+          AND EXISTS(SELECT 1 FROM hagency_agent_v1.management_shared_demand_starts s WHERE s.demand_id=d.id) \
+          AND NOT EXISTS(SELECT 1 FROM hagency_agent_v1.management_shared_event_pins p \
+            JOIN hagency_agent_v1.management_shared_work w ON w.id=p.work_id \
+            WHERE p.assignment_id=q.assignment_id AND p.event_id=q.event_id) \
+          AND NOT EXISTS(SELECT 1 FROM hagency_agent_v1.management_shared_budget_demand_terminals t WHERE t.demand_id=d.id) \
+        ORDER BY q.received_at_ms,q.id")
+        .bind::<Text, _>(id)
+        .bind::<BigInt, _>(now)
+        .bind::<BigInt, _>(period_start)
+        .load::<Demand>(db)
+        .await?;
+    for d in &retired {
+        terminal(db, d, "head_changed").await?;
+    }
+    Ok(())
+}
 pub(super) async fn status(
     db: &mut AsyncPgConnection,
     d: &Demand,

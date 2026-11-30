@@ -597,8 +597,9 @@ async fn end_wait(db: &mut AsyncPgConnection, d: &Demand, q: &Queued) -> Result<
 }
 /// What the next poll would record for demand `id`, once its wait for its
 /// executor is over (`timeouts::wait_over`, checked again in refresh in
-/// this transaction): the time limits of its intake first, as the poll
-/// applies them, then its end. The queue then moves on.
+/// this transaction): the ends of its intake first, as the poll applies
+/// them (its time limits, and the end that a budget applied since it was
+/// started gives it), then its end. The queue then moves on.
 pub(super) async fn lapse(db: &mut AsyncPgConnection, id: &str, now: i64) -> Result<()> {
     let d = load(db, id).await?;
     let q = queued(db, &d.intake_id).await?;

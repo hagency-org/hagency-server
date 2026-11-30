@@ -255,8 +255,11 @@ message that is about no Agent, until the owner's computer has read it: the
 server cannot tell. While that computer is away, such messages can push an
 earlier one about the Agent out of the room's 16; a read of that message's
 own thread (`executionThread`, which for a message outside a thread is its
-own event ID) still lists it, and once the computer has read them, also past
-their 24 hours (below), those about no Agent are set aside and leave the 16.
+own event ID) still lists it to a reader who is shown it, unless the message
+is the root of a thread: a root's event ID names its whole thread, whose read
+lists the root only while it is among the thread's 16 newest listed messages.
+Once the computer has read such messages, also past their 24 hours (below),
+those about no Agent are set aside and leave the 16.
 An older message is not offered by that read. A computer may never read some
 of them: those for an Agent that did not run when they arrived or was
 stopped since (a computer is given a message to read only while its Agent
@@ -270,8 +273,9 @@ messages about no Agent leave the 16 once the computers of the Agents that
 run have read them, as they do in a room without such an Agent. The cost: a
 message about the stopped Agent alone, which the server cannot tell from one
 about no Agent, is listed only while it is among the newest 16 of them (a
-read of its own thread still lists it), and a message that a running Agent's
-computer cannot decrypt keeps its place among the 16 for its seven days.
+read of its own thread still lists it, unless it is a thread's root), and a
+message that a running Agent's computer cannot decrypt keeps its place among
+the 16 for its seven days.
 Hagency Desktop keeps the offers of the latest read of each scope (the room,
 or one of its threads): a later read of the same scope replaces them, and so
 drops an offer of a message that it no longer lists; a later read of another
@@ -359,10 +363,11 @@ which says it still waits. A message that the earlier protocol ended keeps that 
 budget is applied later, also once the budget's queue has recorded an end of
 its own for it. A message that it had started and not ended, one taken
 back included, reads `budget_applied` as its `endReason` (its reason stays
-`head_changed`) once a budget is applied to its Agent. Whichever comes
-first records that end on the message: the budget's queue, or a block that
-ends it for its computer with the same cause; the later one leaves the
-message as it is.
+`head_changed`) once a budget is applied to its Agent. The first write
+that comes upon it records that end on the message as the budget's queue
+records it: the queue's poll, a stop, or any other write that first applies
+the ends a poll would record (a request for a retry, the end of its wait for
+its computer); a later one leaves the message as it is.
 
 A block on usage (`usage_unrepresentable`) ends the message at once, with
 or without an applied budget. The computer blocks a
@@ -641,17 +646,31 @@ After the start:
   next read. An end no poll has recorded yet is read all the same (the
   status works it out, below). A stop ends what still waits (migration
   `000119`), and first records the ends that a poll would record at that
-  moment: the budget queue's, its room binding gone, its 24 hours or its
+  moment: the budget queue's (also the one the queue gives a message that v2
+  started and no work was given for, one taken back included, once a budget
+  applied to its Agent has retired v2: `head_changed`, read with the
+  `endReason` `budget_applied`), its room binding gone, its 24 hours or its
   period over. So a stop ends only the messages that still wait, and never
-  turns an end the status already read into its own. Two ends are worked out
-  rather than recorded. One is that of a message blocked on allowance
-  (`budget_blocked`), whose record is its block, which no later end changes.
-  The status reads its end, when it is read, in a fixed order: its room
-  binding gone (`room_authority_changed`), its 24 hours or its period over
-  (`event_expired`), its Agent stopped (`explicit_stop`), its reservation
-  fenced for good (`assignment_authority_changed`). Its reason can therefore
-  change between reads, to one earlier in that order: a message whose
-  reservation was fenced reads `assignment_authority_changed`, and
+  turns an end the status already read into its own, but in one case: when
+  its Agent's calendar cannot be read (a time zone that the time zone
+  database no longer knows, say), the stop records the ends that need no
+  calendar (the budget queue's recorded ones, its room binding gone, its 24
+  hours over) and ends the rest at the stop (`explicit_stop`), also a
+  message whose period was over, or that an applied budget had retired; each
+  message it ends so is named in a warning, by its room, event and Agent.
+  The status reads such an Agent as one without periods: its messages are
+  listed without their period end, and the room's other messages as ever.
+  Two ends are worked out rather than recorded. One is that of a message
+  blocked on allowance (`budget_blocked`), whose record is its block, which
+  no later end changes. The status reads its end, when it is read, in a
+  fixed order: its room binding gone (`room_authority_changed`), its 24
+  hours or its period over (`event_expired`), its Agent stopped
+  (`explicit_stop`), its reservation fenced for good
+  (`assignment_authority_changed`), a start that an applied budget retired
+  (`head_changed`, read with the `endReason` `budget_applied`, which the
+  next poll or stop records in the budget queue's record). Its reason can
+  therefore change between reads, to one earlier in that order: a message
+  whose reservation was fenced reads `assignment_authority_changed`, and
   `event_expired` once its 24 hours or its period are over. The other is
   that of an encrypted message that no computer has admitted yet (a
   candidate, below), whose record holds only the run control it arrived
@@ -1005,7 +1024,17 @@ Going back:
   down step undoes them, so once that down step has run, delete the
   draft's rows by hand (`DELETE FROM public.__diesel_schema_migrations
   WHERE version IN ('20261128000161', '20261129000163');`) and go on.
-- Lowering the window again is safe once step 1 is done.
+- Lowering the window again is safe once step 1 is done, except behind a
+  proxy that drops the date in front of a server from before #126, which
+  then gives a computer no time to read a proof with. There, a computer that
+  restarts or wakes while its session keeps an end longer than the window
+  the server now grants holds every proof to the first one's 30 s, and from
+  there to where the first one placed the session's end, up to the
+  difference (about 90 s from 120 s down to 30 s) before the server's: it is
+  without a proof that long, its own Agents stop as not authorized, and
+  pooled turns that are running lose their leases and are fenced for good
+  (Hagency Desktop's ADR 0016). Behind such a proxy, lower the window of
+  such a server only while no computer of an owner it serves hosts Agents.
 - Moving the server back to an older binary is safe for what it reads: the
   older binary reads everything a newer one wrote, because an offer never
   exceeds 30 seconds. A binary from before the second header (rule 6),
@@ -1015,7 +1044,11 @@ Going back:
   #126 takes the server's time out of the answers' bodies: behind a proxy
   that drops the date, Hagency Desktop #291 then holds each proof to 30 s
   from its request (rule 5), and loses no proof for it, because it asks for
-  the longer window at every renewal.
+  the longer window at every renewal, while no session keeps an end longer
+  than the window the server grants. So after lowering the window, wait one
+  old window (the longer one) before moving the server back before #126:
+  until then a session can keep such an end, and a computer that restarts or
+  wakes in that time is without a proof for up to the difference, as above.
 - Run the down migrations of #97, `2026-11-26-000154` and the identity
   migration `2026-11-26-000002`, only once the server runs a binary from
   before #97 again. A server with #97 writes what they take away: the first
@@ -1108,6 +1141,13 @@ Going back:
   message deletes it, shows `sentAgain` on a message that still waits, and
   writes `explicit_stop` at a stop over an end of time that no poll had
   recorded yet.
+- The release that records, at a stop or a poll, the end an applied budget
+  gives a message v2 started adds no migration either; the records it
+  writes are those the budget poll writes. The binary before it writes
+  `explicit_stop` at a stop over that end when no budget poll has recorded
+  it yet, lets a stop over an Agent whose calendar cannot be read go by
+  without a log line, and fails the whole status of a room in which such an
+  Agent has a message listed.
 - A message that the wait for its computer ended (rule 3) is ended by an
   ordinary block (`head_changed`, whose cause `never_started` or
   `retry_lapsed` is its payload), and a message that a replaced ledger ended is blocked as one

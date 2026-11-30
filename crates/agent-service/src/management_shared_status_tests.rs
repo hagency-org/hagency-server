@@ -3974,3 +3974,135 @@ async fn a_record_made_again_is_answered_without_the_domain_writer() {
         json!([mxid])
     );
 }
+
+/// A budget applied after v2 started a message that no work was given for
+/// ends it (`head_changed`, read with the `endReason` `budget_applied`), and
+/// its status reads that end before the budget poll has recorded it. A stop
+/// keeps that end: it records it first, as the poll would, in the budget
+/// queue's record as well, so that the queue moves past the message.
+#[tokio::test]
+#[ignore = "requires dedicated PostgreSQL database via HAGENCY_AGENT_TEST_DATABASE_URL"]
+async fn a_stop_keeps_the_end_an_applied_budget_gave_a_started_message() {
+    let (mut f, r, admin, a, m) = Box::pin(setup()).await;
+    f.policy = f
+        .policy
+        .clone()
+        .with_agent_budget_deltas(true)
+        .with_shared_budget_execution(true);
+    let (d, _) = qualify(&f).await;
+    let stopped = attempts::stop(&f, &d, 201).await;
+    retain(&f, &r, &m, "retired_start").await;
+    let started = demand(&f).await;
+    assert_eq!(started.offer.event_id, "$retired_start");
+    start_lapsed(&f, &m, &started, start_input(&started, &d, &stopped)).await;
+    let room = work::message(&f, &r, "scope").await.room_id;
+    budget_tests::apply_delta(&f, &r, &admin, 25, 230).await;
+    // Its state, reason and end, as its sender reads them.
+    let end = async || {
+        let read = status_of(&f, &room, &f.outsider.p, "$retired_start").await;
+        json!([read[0], read[1], read[2]])
+    };
+    let retired = json!(["blocked", "head_changed", "budget_applied"]);
+    // Read before any budget poll: ended, and not yet recorded.
+    assert_eq!(end().await, retired);
+    let mut db = AsyncPgConnection::establish(&f.url).await.unwrap();
+    assert_eq!(recorded(&mut db, &a.id, "$retired_start").await, "pending/");
+    let revision = f
+        .domain
+        .shared_run_control(&f.outsider.p, &a.id)
+        .await
+        .unwrap()
+        .revision;
+    f.domain
+        .change_shared_run_control(
+            &f.outsider.p,
+            &f.policy,
+            &a.id,
+            intake_tests::change("stop_retired_start", revision, "paused"),
+            &m.gateway,
+        )
+        .await
+        .unwrap();
+    assert_eq!(end().await, retired, "the end read before the stop");
+    assert_eq!(
+        recorded(&mut db, &a.id, "$retired_start").await,
+        "blocked/head_changed"
+    );
+    assert_eq!(
+        sql_query("SELECT count(*)::bigint AS count FROM hagency_agent_v1.management_shared_budget_demand_terminals WHERE demand_id=$1 AND reason='head_changed'")
+            .bind::<Text, _>(&started.offer.demand_id)
+            .get_result::<Count>(&mut db)
+            .await
+            .unwrap()
+            .count,
+        1
+    );
+}
+
+/// An Agent whose calendar cannot be read (one stored with a time zone
+/// that the time zone database no longer knows, say) does not keep its
+/// room's status from being read: it is read as an Agent without periods,
+/// its messages without their period end, and the room's other messages
+/// as ever. A stop of that Agent goes ahead, and ends at the stop what
+/// waits.
+#[tokio::test]
+#[ignore = "requires dedicated PostgreSQL database via HAGENCY_AGENT_TEST_DATABASE_URL"]
+async fn an_agent_whose_calendar_cannot_be_read_leaves_its_room_readable() {
+    let (f, r, admin, a, m) = Box::pin(setup()).await;
+    let (second, lost) = Box::pin(work::another_assignment(&f, &r, &admin, &m, 2)).await;
+    f.domain
+        .observe_shared_daemon_protocol(&f.owner.p, true)
+        .await
+        .unwrap();
+    let room = work::message(&f, &r, "scope").await.room_id;
+    assert_eq!(work::message(&f, &second, "scope").await.room_id, room);
+    retain(&f, &r, &m, "calendar_kept").await;
+    retain(&f, &second, &m, "calendar_lost").await;
+    // The state, reason and end of a message to the first Agent (`kept`)
+    // and of one to the second (`lost`).
+    let read = async |event: &str, agent: &str| {
+        let row = agent_row(&f, &room, &f.outsider.p, event, agent).await;
+        json!([row["state"], row["reason"], row.get("endReason")])
+    };
+    let kept = async || read("$calendar_kept", &a.agent_id).await;
+    let lost_row = async || read("$calendar_lost", &lost.agent_id).await;
+    let waits = json!(["pending", null, null]);
+    assert_eq!(kept().await, waits);
+    assert_eq!(lost_row().await, waits);
+    // The second Agent's calendar names a time zone that no time zone
+    // database knows. Only its own owner's reads and polls meet it.
+    let mut db = AsyncPgConnection::establish(&f.url).await.unwrap();
+    sql_query("INSERT INTO hagency_agent_v1.management_agent_recurring_terms(request_id,calendar,renewal_mode) SELECT request_id,$2,'owner' FROM hagency_agent_v1.management_shared_assignments WHERE id=$1")
+        .bind::<Text, _>(&lost.id)
+        .bind::<Text, _>(r#"{"cadence":"daily","timeZone":"Mars/Olympus_Mons"}"#)
+        .execute(&mut db)
+        .await
+        .unwrap();
+    assert_eq!(kept().await, waits);
+    assert_eq!(lost_row().await, waits);
+    let revision = f
+        .domain
+        .shared_run_control(&f.outsider.p, &lost.id)
+        .await
+        .unwrap()
+        .revision;
+    f.domain
+        .change_shared_run_control(
+            &f.outsider.p,
+            &f.policy,
+            &lost.id,
+            intake_tests::change("stop_calendar_lost", revision, "paused"),
+            &m.gateway,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        lost_row().await,
+        json!(["cancelled", "explicit_stop", "explicit_stop"])
+    );
+    assert_eq!(
+        recorded(&mut db, &lost.id, "$calendar_lost").await,
+        "cancelled/explicit_stop"
+    );
+    assert_eq!(kept().await, waits);
+}
