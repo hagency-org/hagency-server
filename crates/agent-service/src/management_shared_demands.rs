@@ -819,8 +819,8 @@ pub(super) async fn promote(
     let revision = intake::running_revision(db, &r.assignment_id).await?;
     // Nothing is offered for an Agent whose calendar cannot be read. (The
     // work poll that calls this has refused such an Agent's process before
-    // here wherever its reserve command carries the calendar, as every one
-    // with recurring terms does: `invalid_agent_period`.)
+    // here wherever its command carries the calendar, as every one with
+    // recurring terms does: `invalid_resource_grant_calendar`.)
     if intake::expire(db, &r.assignment_id, now).await?.is_none() {
         return Ok(());
     }

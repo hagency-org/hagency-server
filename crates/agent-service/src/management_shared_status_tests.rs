@@ -4437,7 +4437,9 @@ async fn a_budget_block_leaves_the_end_of_a_message_whose_time_was_over() {
 /// ends a poll records leave as it is, and keeps the end the status already
 /// reads for that message. Its 24 hours or its period over, it records the
 /// end the budget poll records (`expired`); its room binding gone, it
-/// records none, and the message keeps that end.
+/// records none, and the message keeps that end; its computer reads it,
+/// once its process has stopped, as `head_changed`, so that it keeps an end
+/// rather than send its start again.
 #[tokio::test]
 #[ignore = "requires dedicated PostgreSQL database via HAGENCY_AGENT_TEST_DATABASE_URL"]
 async fn the_time_bound_leaves_the_end_of_a_budget_message_that_had_ended() {
@@ -4555,6 +4557,27 @@ async fn the_time_bound_leaves_the_end_of_a_budget_message_that_had_ended() {
             json!([read[0], read[1], read[2]])
         };
         assert_eq!(&end().await, read, "{case}");
+        // What its computer reads: until the time bound stops its process,
+        // the start it committed. (The other cases move the message's own
+        // times, which its offer no longer matches then.)
+        let executor = async || {
+            f.domain
+                .recover_shared_budget_demand(
+                    &f.owner.p,
+                    &offered.offer.demand_id,
+                    SharedDemandRecoverInput {
+                        demand_digest: offered.demand_digest.clone(),
+                        retries: false,
+                        reoffers: false,
+                    },
+                )
+                .await
+                .unwrap()
+                .state
+        };
+        if case == "room" {
+            assert_eq!(executor().await, "start_committed");
+        }
         for _ in 0..64 {
             f.domain.sweep_shared_attempt_timeouts().await.unwrap();
             if runtime_state(&f, &issued.command.command_id).await.0 == "stopped" {
@@ -4579,6 +4602,18 @@ async fn the_time_bound_leaves_the_end_of_a_budget_message_that_had_ended() {
             .pop()
             .map(|p| p.payload);
         assert_eq!(recorded.as_deref(), kept, "{case}");
+        // Its computer reads it as ended: `head_changed`, which records
+        // nothing, so the status keeps its end. Still so once its 24 hours
+        // are over too.
+        if case == "room" {
+            assert_eq!(executor().await, "head_changed");
+            assert_eq!(&end().await, read, "the end read after that");
+            f.domain
+                .set_management_test_clock(due + 86_400_000)
+                .await
+                .unwrap();
+            assert_eq!(executor().await, "head_changed", "a day later");
+        }
         f.domain.reset_management_test_clock().await.unwrap();
     }
 }
@@ -4654,43 +4689,56 @@ async fn demand_polls_pass_over_an_agent_whose_calendar_cannot_be_read() {
     }
 }
 
-/// An Agent whose calendar cannot be read (a time zone that the time zone
-/// database no longer knows) can take no step of its work: its reserve
-/// command carries that calendar, as every one with recurring terms does,
-/// and each step of its process is refused (`invalid_agent_period`), the
-/// work poll, a step of the work it was given and the renewal of its lease.
-/// A turn under way can then not go on past its lease.
+/// An Agent whose calendar cannot be read, on a server whose time zone
+/// database no longer knows the zone its calendar names. Every copy of that
+/// calendar is stored as it was (its recurring terms, the pool grant its
+/// reserve command carries, the commands of its processes), and each is read
+/// as that server reads it. The room's status is read as ever, and a new
+/// message to the Agent is taken in and waits, as for an Agent without
+/// periods; a read of its run control goes ahead. Its own process can take
+/// no step of its work: the work poll, a step of the work it was given and
+/// the renewal of its lease are refused, so a turn under way ends with its
+/// lease. A grant naming that zone is refused as ever.
 #[tokio::test]
 #[ignore = "requires dedicated PostgreSQL database via HAGENCY_AGENT_TEST_DATABASE_URL"]
 async fn an_agent_whose_calendar_cannot_be_read_can_take_no_step_of_its_work() {
-    let (f, request, _assignment, m) = Box::pin(prepared_pool_calendar(false, true)).await;
+    let (f, request, assignment, m) = Box::pin(prepared_pool_calendar(true, true)).await;
     let runtime = shared_poll(&f).await;
-    assert!(
-        runtime
-            .command
-            .reserve_command
-            .pool_grant
-            .as_ref()
-            .is_some_and(|g| g.calendar.is_some())
-    );
+    let grant = runtime
+        .command
+        .reserve_command
+        .pool_grant
+        .clone()
+        .expect("a pool Agent");
+    let zone = grant
+        .calendar
+        .as_ref()
+        .expect("its grant carries its calendar")
+        .time_zone
+        .clone();
     let activity = save(&f, &runtime, "qualified", 101)
         .await
         .unwrap()
         .activity
         .unwrap();
-    // A message is given to its process before the calendar is lost.
-    let event = crate::transport::RoutedEvent {
-        event_id: "$calendar_lost_work".into(),
+    let message = |id: &str| crate::transport::RoutedEvent {
+        event_id: id.into(),
         room_id: request.room_id.clone(),
         sender_mxid: f.outsider.p.mxid.clone(),
         body: "Work on this".into(),
         mentioned_mxids: Default::default(),
-        thread_root: Some("$calendar_lost_work".into()),
+        thread_root: Some(id.into()),
         encrypted: false,
         is_edit: false,
     };
+    // A message is given to its process before the calendar is lost.
     f.domain
-        .route_shared_event(&f.policy, &event, now_ms(), &m.gateway)
+        .route_shared_event(
+            &f.policy,
+            &message("$calendar_lost_work"),
+            now_ms(),
+            &m.gateway,
+        )
         .await
         .unwrap();
     let work = f
@@ -4704,16 +4752,86 @@ async fn an_agent_whose_calendar_cannot_be_read_can_take_no_step_of_its_work() {
         .await
         .unwrap()
         .expect("the message is given to the process");
+    let room = request.room_id.clone();
+    let given = agent_row(
+        &f,
+        &room,
+        &f.outsider.p,
+        "$calendar_lost_work",
+        &assignment.agent_id,
+    )
+    .await;
+    let lost = crate::recurring_quota::test_zones::forget(&zone);
+    // A grant naming the zone is refused, as a new one is; the one kept is
+    // read on.
+    assert!(
+        matches!(
+            grant.validate("example.test"),
+            Err(crate::Error::Invalid("invalid_resource_grant_calendar"))
+        ),
+        "{zone}"
+    );
+    grant.validate_kept("example.test").unwrap();
+    assert!(
+        runtime
+            .command
+            .reserve_command
+            .validate("example.test")
+            .is_err()
+    );
+    runtime
+        .command
+        .reserve_command
+        .validate_kept("example.test")
+        .unwrap();
+    // The room's status is read as before, and a new message is taken in
+    // and waits.
+    assert_eq!(
+        agent_row(
+            &f,
+            &room,
+            &f.outsider.p,
+            "$calendar_lost_work",
+            &assignment.agent_id
+        )
+        .await,
+        given
+    );
+    f.domain
+        .route_shared_event(
+            &f.policy,
+            &message("$calendar_lost_later"),
+            now_ms(),
+            &m.gateway,
+        )
+        .await
+        .unwrap();
     let mut db = AsyncPgConnection::establish(&f.url).await.unwrap();
-    // The terms are immutable: their rules are held off for this change.
-    db.batch_execute(&format!(
-        "ALTER TABLE hagency_agent_v1.management_agent_recurring_terms DISABLE TRIGGER USER;\
-         UPDATE hagency_agent_v1.management_agent_recurring_terms SET calendar='{{\"cadence\":\"daily\",\"timeZone\":\"Mars/Olympus_Mons\"}}' WHERE request_id='{}';\
-         ALTER TABLE hagency_agent_v1.management_agent_recurring_terms ENABLE TRIGGER USER",
-        request.id,
-    ))
-    .await
-    .unwrap();
+    assert_eq!(
+        recorded(&mut db, &assignment.id, "$calendar_lost_later").await,
+        "pending/"
+    );
+    let later = agent_row(
+        &f,
+        &room,
+        &f.outsider.p,
+        "$calendar_lost_later",
+        &assignment.agent_id,
+    )
+    .await;
+    assert_eq!(
+        json!([later["state"], later["reason"], later.get("endReason")]),
+        json!(["pending", null, null])
+    );
+    let readiness = f
+        .domain
+        .shared_run_control_readiness(&f.outsider.p, &f.policy, &assignment.id)
+        .await
+        .unwrap();
+    assert_eq!(
+        readiness.run_blocking_reason.as_deref(),
+        Some("already_running")
+    );
     let step = SharedWorkInput {
         authority: activity.authority.clone(),
         work_id: work.id.clone(),
@@ -4753,8 +4871,12 @@ async fn an_agent_whose_calendar_cannot_be_read_can_take_no_step_of_its_work() {
         ("renewal", renewed),
     ] {
         assert!(
-            matches!(refused, Err(crate::Error::Invalid("invalid_agent_period"))),
+            matches!(
+                refused,
+                Err(crate::Error::Invalid("invalid_resource_grant_calendar"))
+            ),
             "{step}: {refused:?}"
         );
     }
+    drop(lost);
 }

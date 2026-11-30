@@ -700,9 +700,10 @@ impl DomainStore {
             // Work this process holds whose message has ended is given up
             // here as well, as at its work poll, so that its end does not wait
             // for one. A calendar that cannot be read has refused this renewal
-            // before here, in `check_activity` (`invalid_agent_period`, read
-            // from the recurring terms, which hold the calendar the reserve
-            // command carries), as it refuses every step of the process.
+            // before here, as it refuses every step of the process: the
+            // process's command, validated in full, carries it
+            // (`invalid_resource_grant_calendar`), as the recurring terms
+            // `check_activity` reads hold it (`invalid_agent_period`).
             if let Ok(start)=work::period_start(&c,now) {work::lapse_unbegun(db,&r.id,now,start).await?;}
             let expiry=activity_until(db,p,now,r.activity_until_ms).await?.min(reserve_lifetime(db,&c.reserve_command,now).await?);
             if r.activity_epoch>=MAX_EXACT {return Err(Error::Conflict("shared_activity_epoch_exhausted"));}

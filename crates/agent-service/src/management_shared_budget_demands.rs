@@ -215,6 +215,28 @@ pub(in super::super) async fn end_retired_starts(
     }
     Ok(())
 }
+/// Whether a message this queue started, and whose process has stopped, has
+/// an end that only the chat status works out. Blocked on allowance when the
+/// queue started it, such a message keeps its intake as it is; the time
+/// bound recorded no end for it, so as to keep the one the status reads
+/// (its room binding gone, its Agent stopped, its reservation fenced, and
+/// its time over since), and nothing records one later. Its computer reads
+/// it as ended (`head_changed`, in `status`), or it would send its start
+/// again for good; nothing is recorded, so the chat status keeps its end.
+/// Only once its process has stopped: until then the time bound may still
+/// record an end of its own, and a computer keeps the first end it reads.
+async fn ended_unrecorded(
+    db: &mut AsyncPgConnection,
+    d: &Demand,
+    q: &Queued,
+    s: &Started,
+) -> Result<bool> {
+    if q.state != "blocked" || runtime(db, &s.runtime_id).await?.state != "stopped" {
+        return Ok(false);
+    }
+    let now = clock(db).await?;
+    Ok(worked_out_end(db, &d.intake_id, now).await?.is_some())
+}
 pub(super) async fn status(
     db: &mut AsyncPgConnection,
     d: &Demand,
@@ -236,6 +258,10 @@ pub(super) async fn status(
         // Its start was committed, and the message ended (a stop, its time)
         // before a process took it: that end stands (`terminal`).
         q.state.clone()
+    } else if let Some(s) = &s
+        && ended_unrecorded(db, d, &q, s).await?
+    {
+        "head_changed".into()
     } else if s.is_some() {
         "start_committed".into()
     } else if let Some(b) = blocked {
