@@ -110,6 +110,10 @@ async fn postgres_current_device_is_closed_read_only_and_rejects_owner_revoked_o
     let before = counts(&url, &owner.user_id).await;
     let value = current(&app, &device.token, "", StatusCode::OK).await;
     assert_eq!(value.as_object().unwrap().len(), 8);
+    // Unlike the session answers, it carries no server time: Hagency
+    // Desktop, 0.5.0-rc.19 included, reads this answer strictly and would
+    // refuse a field it does not know (docs/design/hagency-time-limits.md).
+    assert!(value.get("observedAtMs").is_none(), "{value}");
     for (key, expected) in [
         ("userId", owner.user_id.as_str()),
         ("mxid", owner.mxid.as_str()),

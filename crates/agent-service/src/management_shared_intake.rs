@@ -201,17 +201,50 @@ pub(super) async fn record_budget_end(db: &mut AsyncPgConnection, id: &str) -> R
     Ok(())
 }
 /// Records the ends of waiting messages that a poll comes upon. The chat
-/// status reads the same ends without this write (its `lapse`). A message
-/// the budget queue ended keeps that end; one an older server left waiting
-/// is given it here first.
+/// status reads the same ends without this write (its `lapse`), in the same
+/// order. A message the budget queue ended keeps that end; one an older
+/// server left waiting is given it here first. Then its room binding gone,
+/// then its 24 hours or its period over, then the end the budget queue
+/// would give a message v2 started that an applied budget retired. The ends
+/// that need no calendar are recorded before the Agent's calendar is read:
+/// a calendar that cannot be read fails the call only after them.
 pub(super) async fn expire(db: &mut AsyncPgConnection, id: &str, now: i64) -> Result<()> {
     sql_query(BUDGET_ENDS.replace("{scope}", "q.assignment_id=$1"))
         .bind::<Text, _>(id)
         .execute(db)
         .await?;
-    let start = period_start(db, id, now).await?;
     sql_query("UPDATE hagency_agent_v1.management_shared_intake q SET state='cancelled',reason='room_authority_changed' WHERE assignment_id=$1 AND state='pending' AND room_binding_id IS NOT NULL AND NOT EXISTS(SELECT 1 FROM hagency_agent_v1.shared_room_memberships m WHERE m.binding_id=q.room_binding_id AND m.binding_generation=q.room_binding_generation)").bind::<Text,_>(id).execute(db).await?;
-    sql_query("UPDATE hagency_agent_v1.management_shared_intake SET state='expired',reason='event_expired' WHERE assignment_id=$1 AND state='pending' AND (expires_at_ms<=$2 OR received_at_ms<$3)").bind::<Text,_>(id).bind::<BigInt,_>(now).bind::<BigInt,_>(start).execute(db).await?;
+    sql_query("UPDATE hagency_agent_v1.management_shared_intake SET state='expired',reason='event_expired' WHERE assignment_id=$1 AND state='pending' AND expires_at_ms<=$2").bind::<Text,_>(id).bind::<BigInt,_>(now).execute(db).await?;
+    let start = period_start(db, id, now).await?;
+    sql_query("UPDATE hagency_agent_v1.management_shared_intake SET state='expired',reason='event_expired' WHERE assignment_id=$1 AND state='pending' AND received_at_ms<$2").bind::<Text,_>(id).bind::<BigInt,_>(start).execute(db).await?;
+    super::demands::budget::end_retired_starts(db, id, now, start).await
+}
+/// Names in a warning each message of assignment `id` that a stop ends while
+/// `error` kept `expire` from recording all of its ends (its Agent's
+/// calendar unreadable): its period, or the end the budget queue would give
+/// it, may have been over already, and the stop ends it as `explicit_stop`.
+/// Each is named by its room, event and Agent, never by its body.
+async fn unrecorded_ends(db: &mut AsyncPgConnection, id: &str, error: &Error) -> Result<()> {
+    #[derive(QueryableByName)]
+    struct Waiting {
+        #[diesel(sql_type = Text)]
+        room_id: String,
+        #[diesel(sql_type = Text)]
+        event_id: String,
+    }
+    let waiting = sql_query("SELECT coalesce(event_payload::jsonb->>'room_id','') AS room_id,event_id FROM hagency_agent_v1.management_shared_intake WHERE assignment_id=$1 AND state='pending' ORDER BY received_at_ms,id")
+        .bind::<Text, _>(id)
+        .load::<Waiting>(db)
+        .await?;
+    for w in waiting {
+        tracing::warn!(
+            assignment_id = %id,
+            room_id = %w.room_id,
+            event_id = %w.event_id,
+            code = %error,
+            "A stop ends a waiting message before the ends its Agent's calendar gives were recorded"
+        );
+    }
     Ok(())
 }
 async fn replay(
@@ -362,13 +395,15 @@ impl DomainStore {
    let now=clock(db).await?;if input.mode=="running"{if !policy.shared_durable_intake(){return Err(Error::Unavailable("shared_durable_intake_unavailable"));}
    if !retainable(db,id,&w,&self.server,now).await?{return Err(Error::Conflict("shared_assignment_authority_changed"));}facts(&member(db,id).await?,observed.as_ref().unwrap())?;}
    // A stop ends every message that waits (migration 000119). What a poll
-   // would record now is recorded first: the budget queue's end, its room
-   // binding gone, its 24 hours or its period over. So a stop does not
-   // replace an end that the chat status already reads: a message has one
-   // end, its first. The stop goes ahead whatever keeps those ends from
-   // being worked out (its Agent's calendar unreadable); a database failure
-   // ends the transaction.
-   if input.mode=="paused"&&old.mode!=input.mode&&let Err(e@Error::Database(_))=expire(db,id,now).await{return Err(e);}
+   // would record now is recorded first: the budget queue's end (also the
+   // one it would give a message v2 started that an applied budget
+   // retired), its room binding gone, its 24 hours or its period over. So
+   // a stop does not replace an end that the chat status already reads: a
+   // message has one end, its first. The stop goes ahead whatever keeps
+   // those ends from being worked out (its Agent's calendar unreadable):
+   // what still waits then ends at the stop, and each such message is named
+   // in a warning. A database failure ends the transaction.
+   if input.mode=="paused"&&old.mode!=input.mode{match expire(db,id,now).await{Ok(())=>{},Err(e@Error::Database(_))=>return Err(e),Err(e)=>unrecorded_ends(db,id,&e).await?}}
    // Repeated Start does not reset the receive-time floor or discard messages.
    if old.mode!=input.mode { sql_query("UPDATE hagency_agent_v1.management_shared_controls SET revision=revision+1,mode=$2,running_since_ms=$3,updated_at_ms=$4,origin=$5 WHERE assignment_id=$1").bind::<Text,_>(id).bind::<Text,_>(&input.mode).bind::<Nullable<BigInt>,_>((input.mode=="running").then_some(now)).bind::<BigInt,_>(now).bind::<Text,_>(origin).execute(db).await?; }
    let current=control(db,id).await?.view();let result=SharedControlResult{command_id:input.command_id.clone(),applied_revision:current.revision,control:current};
