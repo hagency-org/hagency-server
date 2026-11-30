@@ -1989,6 +1989,83 @@ async fn shared_demand_v2_message_given_back_is_blocked_once_it_is_offered_again
     );
 }
 
+/// Main's `a_block_leaves_the_end_of_a_message_whose_time_was_over` for a
+/// message given back: once its retry is offered its computer may block it,
+/// but a block that comes after its 24 hours are over is refused, as the
+/// ends a poll would record are worked out first, and the message keeps the
+/// end its status already read. The refused call records nothing.
+#[tokio::test]
+#[ignore = "requires dedicated PostgreSQL database via HAGENCY_AGENT_TEST_DATABASE_URL"]
+async fn shared_demand_v2_block_leaves_the_end_of_a_message_given_back_whose_time_was_over() {
+    use crate::identity::CLAIM_WINDOW_MS;
+    let (f, r, _admin, a, m) = Box::pin(setup()).await;
+    let (d, _) = qualify(&f).await;
+    let stopped = attempts::stop(&f, &d, 201).await;
+    retain(&f, &r, &m, "block_given_back_time_over").await;
+    let (lost, issued, first, _) = given(&f, &m, &d, &stopped, true).await;
+    let demand = lost.offer.demand_id.clone();
+    let evidence = attempts::result(&issued, "stopped", 220);
+    record(&f, &issued, evidence.clone()).await.unwrap();
+    assert_eq!(released(&f, &first.id).await, 1);
+    let reply = retry(&f, &lost, &issued, 1, evidence).await.unwrap();
+    assert_eq!(reply.demand.state, "retry_offered");
+    // The message's 24 hours ended a moment after it arrived.
+    let mut db = AsyncPgConnection::establish(&f.url).await.unwrap();
+    db.batch_execute(&format!(
+        "ALTER TABLE hagency_agent_v1.management_shared_intake DISABLE TRIGGER USER;\
+         UPDATE hagency_agent_v1.management_shared_intake SET expires_at_ms=received_at_ms+1 WHERE assignment_id='{}' AND event_id='$block_given_back_time_over';\
+         ALTER TABLE hagency_agent_v1.management_shared_intake ENABLE TRIGGER USER",
+        a.id,
+    ))
+    .await
+    .unwrap();
+    let received: i64 = text(
+        &f,
+        "SELECT q.received_at_ms::text AS value FROM hagency_agent_v1.management_shared_intake q JOIN hagency_agent_v1.management_shared_demands d ON d.intake_id=q.id WHERE d.id=$1",
+        &demand,
+    )
+    .await
+    .unwrap()
+    .parse()
+    .unwrap();
+    let at = (received + 1 + CLAIM_WINDOW_MS + 1_000).max(db_now(&f).await + 1_000);
+    f.domain.set_management_test_clock(at).await.unwrap();
+    let end = async || {
+        let read = status_of(
+            &f,
+            &first.room_id,
+            &f.outsider.p,
+            "$block_given_back_time_over",
+        )
+        .await;
+        json!([read[0], read[1], read[2]])
+    };
+    let expired = json!(["expired", "event_expired", "event_expired"]);
+    assert_eq!(end().await, expired);
+    // Its intake reads as ended once those ends are worked out, so it is no
+    // longer the retry that was offered.
+    let refused = f
+        .domain
+        .block_shared_demand(
+            &f.owner.p,
+            &demand,
+            SharedDemandBlockInput {
+                demand_digest: reply.demand.demand_digest.clone(),
+                expected_control_revision: reply.demand.offer.control_revision,
+                reason: "usage_unrepresentable".into(),
+                budget: None,
+                retries: true,
+                reoffers: true,
+            },
+        )
+        .await;
+    assert!(conflict(refused, "shared_demand_changed"));
+    assert_eq!(end().await, expired, "the end read before the block");
+    assert_eq!(intake_of(&f, &demand).await, "pending/");
+    assert_eq!(block_payload(&f, &demand).await, None);
+    f.domain.reset_management_test_clock().await.unwrap();
+}
+
 // The two parts of the rule by which the Agent of `assignment` serves in
 // `room` now: the database's (`shared_agent_serves()`) and the service's
 // check of the reservation. It serves when both say so.
