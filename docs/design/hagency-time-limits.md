@@ -237,12 +237,34 @@ After acceptance:
   to them (acknowledging it, starting it) and every renewal of a process's
   lease is refused (`invalid_resource_grant_calendar`). A turn under way
   ends with its lease: the time bound then stops its process for good, and
-  its work ends as `unknown` (`cancelled` if not begun). Until its calendar
-  can be read again, the Agent answers nothing. So check the zones the
-  stored calendars name against the time zone database of a server before
-  moving to it (the operator notes say how). Two ends are worked out rather
-  than recorded. One is that of a message blocked on allowance
-  (`budget_blocked`), whose record is its block, which no later end changes.
+  its work ends as `unknown` (`cancelled` if not begun). Nor does the Agent
+  hold back a poll that serves the other Agents of its computer. What takes
+  authority away or ends a process is read as it was issued, without the
+  calendar of the grant: its fence, the delivery of a process of it for
+  cleanup or for its history, and the receipt of a process's stop. So the
+  Agent can still be fenced and its processes stopped. A command or process
+  whose delivery would grant authority under that calendar (its reservation,
+  the renewal of its period, the start of a process) is passed over, with a
+  warning naming it, by the executor's command poll, the runtime poll and
+  the attempt poll, which deliver the commands of the other Agents of the
+  computer. A computer keeps its place in a poll that fails, so one command
+  that failed every poll would hold back every later one of its kind; an
+  attempt under a budget never carries a calendar, as no budget is applied
+  to an Agent with periods. Until its calendar can be read again, the Agent
+  answers nothing. The rules of a zone the database knows can change too
+  (its offset, say) during the period of a grant, so that the grant no
+  longer reads its period as it was stored. Its recurring terms are then
+  read with the new rules: the status, a stop, the time bound and the intake
+  read the Agent's periods as the database now gives them. Each step of its
+  processes is refused as above, a start included, so the demand poll passes
+  over the Agent in the same way, with a warning naming it, rather than
+  offer a message whose start would be refused. The budget's poll never
+  serves such an Agent: no budget is applied to an Agent with periods
+  (`agent_period_allowance_fixed`). So check the zones the stored calendars
+  name against the time zone database of a server before moving to it (the
+  operator notes say how). Two ends are worked out rather than recorded. One
+  is that of a message blocked on allowance (`budget_blocked`), whose record
+  is its block, which no later end changes.
   The status reads its end, when it is read, in a fixed order: its room
   binding gone (`room_authority_changed`), its 24 hours or its period over
   (`event_expired`), its Agent stopped (`explicit_stop`), its reservation
@@ -263,6 +285,26 @@ After acceptance:
   first end would need the moment of the first stop after the message
   arrived, and its Agent's period then, for each such message; the server
   keeps neither.
+- **A computer before Hagency Desktop #304 reads every `cancelled` as a
+  stop.** Its record of a message (the state either queue gives it) carries
+  no reason, and Hagency Desktop before #304 (0.5.0-rc.19 and every earlier
+  version) reads the end `cancelled` as its owner's stop: it keeps that end,
+  and stops the Agent on that computer as well, in all its rooms, under the
+  run control the message arrived under. A message that its computer was
+  offered and has not started ends as `cancelled` when its room binding
+  goes too (`room_authority_changed`: the Agent removed from that room, or
+  the room's authority lost), so such a computer stops the Agent then,
+  while its run control still reads running, and starts nothing for it
+  until its owner stops it and runs it again (Stop, then Run, which gives a
+  new run control). Hagency Desktop #304 keeps the end `cancelled` for that
+  message alone, and stops an Agent only at its owner's stop. So upgrade
+  the computers that run pool Agents before removing a pool Agent from a
+  room; one that stopped an Agent so is set right by Stop and Run. The
+  server does not read that end as `head_changed` for the computer instead:
+  a computer that has already kept `cancelled` for a message refuses a
+  different end for it, on each walk of its messages (every version of
+  Hagency Desktop does), after an upgrade of the server and again after
+  going back.
 - **Work that was accepted and never began** when its process ended is the one
   case this design leaves open. The owner's policy is that what is confirmed
   not to have run is run again without anyone asking. The confirmation exists:
@@ -1100,6 +1142,17 @@ Going back:
   `start_committed` to its computer for good once the time bound has stopped
   its process, so that the computer sends its start again on every walk, and
   is answered with the stopped command.
+- The release in which the demand poll passes over an Agent whose pool grant
+  no longer reads its period (the rules of its zone changed) adds no
+  migration either, nor does the one in which such an Agent holds back no
+  poll of its computer. The binary before it offers that Agent's oldest
+  message to its computer, and then refuses its start
+  (`invalid_resource_grant_calendar`). For an Agent whose calendar cannot be
+  read, it validates every command a poll delivers in full, its fence
+  included: once the Agent's fence is queued, every executor command poll
+  of its computer fails, and the runtime and attempt polls fail at its
+  process, so that the computer, which keeps its place in a poll that
+  fails, is delivered no later command of that kind.
 - A message that the wait for its computer ended (rule 3) is ended by an
   ordinary block (`head_changed`, whose cause `never_started` is its
   payload), and a message that a replaced ledger ended is blocked as one

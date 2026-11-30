@@ -134,6 +134,17 @@ pub struct SharedAttemptCommand {
 }
 impl SharedAttemptCommand {
     pub fn validate(&self, server: &str) -> Result<()> {
+        self.checked(server, true)
+    }
+    /// `validate` for a command kept as it was issued, bound by its digest,
+    /// but for the calendar of the pool grant its reserve command carries,
+    /// which the time zone database built into this server may no longer read
+    /// as it was validated: a command that grants no execution (a fence, a
+    /// cleanup or history delivery, a stop receipt) is read with it.
+    pub(crate) fn validate_kept(&self, server: &str) -> Result<()> {
+        self.checked(server, false)
+    }
+    fn checked(&self, server: &str, calendar: bool) -> Result<()> {
         if let Some(policy) = &self.tool_policy {
             policy.validate()?;
         }
@@ -145,7 +156,11 @@ impl SharedAttemptCommand {
         ] {
             key(id)?;
         }
-        self.original_runtime_command.validate(server)?;
+        if calendar {
+            self.original_runtime_command.validate(server)?;
+        } else {
+            self.original_runtime_command.validate_kept(server)?;
+        }
         self.predecessor.validate()?;
         self.budget_observation.validate()?;
         let original = &self.original_runtime_command;
