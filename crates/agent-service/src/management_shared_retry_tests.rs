@@ -1475,6 +1475,78 @@ async fn shared_demand_v2_message_sent_again_is_never_retried() {
     }
 }
 
+/// A check of whether a message is given back that fails in the database
+/// gives nothing back, and the fence goes ahead as it would have: the checks
+/// run under a savepoint, so their error does not abort the transaction that
+/// makes the fence. Here the records of messages sent again cannot be read
+/// while the process that holds a message is fenced, once by its computer's
+/// report that it stopped and once by the server's time bound. The same
+/// fence with the records readable gives the message back.
+#[tokio::test]
+#[ignore = "requires dedicated PostgreSQL database via HAGENCY_AGENT_TEST_DATABASE_URL"]
+async fn shared_demand_release_check_that_fails_gives_nothing_back_and_the_fence_goes_ahead() {
+    let rename =
+        |from: &str, to: &str| format!("ALTER TABLE hagency_agent_v1.{from} RENAME TO {to}");
+    for fence in ["report", "time_bound"] {
+        let mut fenced = Vec::new();
+        for readable in [true, false] {
+            let (f, r, _admin, _a, m) = Box::pin(setup()).await;
+            let (d, _) = qualify(&f).await;
+            let stopped = attempts::stop(&f, &d, 201).await;
+            retain(&f, &r, &m, &format!("check_{fence}_{readable}")).await;
+            let (lost, issued, work, _) = given(&f, &m, &d, &stopped, true).await;
+            let mut db = AsyncPgConnection::establish(&f.url).await.unwrap();
+            if !readable {
+                db.batch_execute(&rename(
+                    "management_shared_sent_again",
+                    "management_shared_sent_again_unreadable",
+                ))
+                .await
+                .unwrap();
+            }
+            // Nothing may panic until the table has its name back: the tests
+            // after this one share the database.
+            let made = if fence == "report" {
+                record(&f, &issued, attempts::result(&issued, "stopped", 220))
+                    .await
+                    .map(|_| ())
+            } else {
+                let at = issued.command.expires_at_ms + 30_000 + 180_000 + 1_000;
+                let made = f.domain.set_management_test_clock(at).await;
+                for _ in 0..if made.is_ok() { 64 } else { 0 } {
+                    if runtime_state(&f, &issued.command.command_id).await.0 == "stopped" {
+                        break;
+                    }
+                    let _ = f.domain.sweep_shared_attempt_timeouts().await;
+                }
+                made
+            };
+            if !readable {
+                db.batch_execute(&rename(
+                    "management_shared_sent_again_unreadable",
+                    "management_shared_sent_again",
+                ))
+                .await
+                .unwrap();
+            }
+            let case = format!("{fence}, readable: {readable}");
+            made.unwrap_or_else(|e| panic!("{case}: {e:?}"));
+            let runtime = runtime_state(&f, &issued.command.command_id).await;
+            assert_eq!(runtime, ("stopped".into(), true), "{case}");
+            assert_eq!(released(&f, &work.id).await, i64::from(readable), "{case}");
+            assert_eq!(still_bound(&f, &work.id).await, !readable, "{case}");
+            let log = logged(&lost.offer.demand_id);
+            assert_eq!(
+                matches!(log.as_slice(), [(kind, _), ..] if kind == "released"),
+                readable,
+                "{case}: {log:?}"
+            );
+            fenced.push((runtime, work_state(&f, &work.id).await));
+        }
+        assert_eq!(fenced[0], fenced[1], "{fence}");
+    }
+}
+
 /// Going back. The re-offer's migration, 000169, is newer than main's 000164
 /// (the record of work given up at its period), 000165 (the run control an
 /// encrypted message's candidate arrived under) and 000166 (messages sent

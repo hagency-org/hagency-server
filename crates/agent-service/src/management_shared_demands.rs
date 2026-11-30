@@ -326,15 +326,39 @@ struct Holder {
 /// the service's clock, set only while the switch is on, the process holds a
 /// message that its sender has not recorded as sent again to its Agent
 /// (`sent_again`: the copy runs instead), and the reservation stands;
-/// otherwise they are empty, and nothing is given back. A fence that the service does not make after setting them
-/// (a Stop, a withdrawal, a replaced ledger, all of which end the Agent's
-/// service first) gives nothing back. A failed check gives nothing back
-/// either, and never stands in the way of the fence.
+/// otherwise they are empty, and nothing is given back. A fence that the
+/// service does not make after setting them (a Stop, a withdrawal, a replaced
+/// ledger, all of which end the Agent's service first) gives nothing back. A
+/// failed check gives nothing back either, and never stands in the way of the
+/// fence: the checks run under a savepoint, so one that fails in the database
+/// rolls back alone, and leaves the caller's transaction, which makes the
+/// fence, as it was.
 pub(super) async fn release_terms(
     db: &mut AsyncPgConnection,
     runtime: &str,
     server: &str,
 ) -> Result<()> {
+    let checked = db
+        .transaction::<_, Error, _>(async |db: &mut AsyncPgConnection| {
+            checked_terms(db, runtime, server).await
+        })
+        .await;
+    let terms = checked.unwrap_or_else(|error| {
+        tracing::warn!(
+            runtime_id = %runtime,
+            code = %error,
+            "Shared release check failed; nothing is given back"
+        );
+        String::new()
+    });
+    sql_query("SELECT set_config('hagency.shared_release',$1,true)")
+        .bind::<Text, _>(terms)
+        .execute(db)
+        .await?;
+    Ok(())
+}
+/// The terms of `release_terms`, or none (empty) when nothing is given back.
+async fn checked_terms(db: &mut AsyncPgConnection, runtime: &str, server: &str) -> Result<String> {
     let holder = sql_query(
         "SELECT (SELECT r.assignment_id FROM hagency_agent_v1.management_shared_runtimes r \
           WHERE r.id=$1 AND current_setting('hagency.shared_demand_reoffers',true)='on' \
@@ -345,20 +369,15 @@ pub(super) async fn release_terms(
     .get_result::<Holder>(db)
     .await?
     .assignment;
-    let mut terms = String::new();
     if let Some(assignment) = holder
         && !held_sent_again(db, runtime).await?
     {
         let now = clock(db).await?;
-        if let Ok(true) = intake::stands(db, &assignment, server, now).await {
-            terms = format!("{runtime} {assignment} {now}");
+        if intake::stands(db, &assignment, server, now).await? {
+            return Ok(format!("{runtime} {assignment} {now}"));
         }
     }
-    sql_query("SELECT set_config('hagency.shared_release',$1,true)")
-        .bind::<Text, _>(terms)
-        .execute(db)
-        .await?;
-    Ok(())
+    Ok(String::new())
 }
 /// The message process `runtime` holds was sent again by its sender to its
 /// Agent (`sent_again`): it is not given back.
