@@ -3160,12 +3160,13 @@ async fn shared_demand_v2_period_turn_ends_a_message_given_back() {
     assert_eq!(reply.demand.state, "retry_offered");
     assert_eq!(released(&f, &first.id).await, 1);
     // The Agent's allowance runs by day, and the day turns while the
-    // message waits to run again.
-    let calendar = crate::recurring_quota::Calendar {
-        cadence: crate::recurring_quota::Cadence::Daily,
-        time_zone: "UTC".into(),
-    };
+    // message waits to run again. It is a day in the zone whose midnight is
+    // the first whole hour (UTC) at least four minutes away: a day in UTC
+    // can end past the month the fixture's grant runs for, where the Agent
+    // no longer serves, and this one does only in a month's last hour.
+    let (calendar, midnight) = day_ending_soon(db_now(&f).await);
     let period = calendar.period_at(db_now(&f).await as u64).unwrap();
+    assert_eq!(period.end_ms as i64, midnight, "{calendar:?}");
     let mut db = AsyncPgConnection::establish(&f.url).await.unwrap();
     sql_query("INSERT INTO hagency_agent_v1.management_agent_recurring_terms(request_id,calendar,renewal_mode) VALUES($1,$2,'owner')")
         .bind::<Text, _>(&r.id)
@@ -3179,14 +3180,40 @@ async fn shared_demand_v2_period_turn_ends_a_message_given_back() {
         .unwrap();
     // It ends with its period, as every message of that period does.
     assert_eq!(recovered(&f, &lost).await.state, "expired");
-    // Not by its wait: the sweep finds nothing left to end.
+    // Not by its wait, which is over too: the sweep finds nothing left to
+    // end.
     f.domain.sweep_shared_attempt_timeouts().await.unwrap();
+    f.domain.reset_management_test_clock().await.unwrap();
     assert_eq!(block_payload(&f, &lost.offer.demand_id).await, None);
+    // Its end is recorded, and read on the real clock, inside the month, it
+    // can be sent again.
     assert_eq!(
         status_of(&f, &first.room_id, &f.outsider.p, "$period_given_back").await,
         json!(["expired", "event_expired", "event_expired", true])
     );
-    f.domain.reset_management_test_clock().await.unwrap();
+}
+/// A daily calendar whose day ends at the first whole hour (UTC) at least
+/// four minutes after `now`, in the zone of fixed offset whose midnight that
+/// is; and that moment.
+fn day_ending_soon(now: i64) -> (crate::recurring_quota::Calendar, i64) {
+    const HOUR: i64 = 3_600_000;
+    let midnight = (now + 240_000).div_euclid(HOUR) * HOUR + HOUR;
+    // A zone `ahead` hours ahead of UTC has its midnight at UTC hour
+    // 24 - `ahead`; the `Etc/GMT` names count the other way.
+    let ahead = match (24 - midnight.rem_euclid(24 * HOUR) / HOUR) % 24 {
+        a if a > 12 => a - 24,
+        a => a,
+    };
+    let time_zone = match ahead {
+        0 => "Etc/GMT".to_owned(),
+        a if a > 0 => format!("Etc/GMT-{a}"),
+        a => format!("Etc/GMT+{}", -a),
+    };
+    let calendar = crate::recurring_quota::Calendar {
+        cadence: crate::recurring_quota::Cadence::Daily,
+        time_zone,
+    };
+    (calendar, midnight)
 }
 
 /// Sets the end of the 24 hours of `demand`'s message just before now, as if
