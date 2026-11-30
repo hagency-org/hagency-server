@@ -3163,6 +3163,81 @@ async fn shared_demand_v2_budget_applied_after_a_release_opens_no_retry_and_the_
     }
 }
 
+/// Main's `a_stop_keeps_the_end_an_applied_budget_gave_a_started_message`
+/// for a message given back: a budget applied after the release ends it
+/// (`head_changed`, read with the `endReason` `budget_applied`), and its
+/// status reads that end before the budget poll has recorded it. A stop
+/// keeps that end: it records it first, as the poll would, in the budget
+/// queue's record as well, and logs it once, as the poll does.
+#[tokio::test]
+#[ignore = "requires dedicated PostgreSQL database via HAGENCY_AGENT_TEST_DATABASE_URL"]
+async fn shared_demand_v2_stop_keeps_the_end_an_applied_budget_gave_a_message_given_back() {
+    let (mut f, r, admin, a, m) = Box::pin(setup()).await;
+    f.policy = f
+        .policy
+        .clone()
+        .with_agent_budget_deltas(true)
+        .with_shared_budget_execution(true);
+    let (d, _) = qualify(&f).await;
+    let stopped = attempts::stop(&f, &d, 201).await;
+    retain(&f, &r, &m, "given_back_retired").await;
+    let (lost, issued, first, _) = given(&f, &m, &d, &stopped, true).await;
+    let demand = lost.offer.demand_id.clone();
+    record(&f, &issued, attempts::result(&issued, "stopped", 220))
+        .await
+        .unwrap();
+    assert_eq!(released(&f, &first.id).await, 1);
+    budget_tests::apply_delta(&f, &r, &admin, 25, 230).await;
+    // Its state, reason and end, as its sender reads them.
+    let end = async || {
+        let read = status_of(&f, &first.room_id, &f.outsider.p, "$given_back_retired").await;
+        json!([read[0], read[1], read[2]])
+    };
+    let retired = json!(["blocked", "head_changed", "budget_applied"]);
+    // Read before any budget poll: ended, and not yet recorded.
+    assert_eq!(end().await, retired);
+    assert_eq!(intake_of(&f, &demand).await, "pending/");
+    assert_eq!(logged(&demand), vec![("released".into(), None)]);
+    let revision = f
+        .domain
+        .shared_run_control(&f.owner.p, &a.id)
+        .await
+        .unwrap()
+        .revision;
+    f.domain
+        .change_shared_run_control(
+            &f.owner.p,
+            &f.policy,
+            &a.id,
+            intake_tests::change("stop_given_back_retired", revision, "paused"),
+            &m.gateway,
+        )
+        .await
+        .unwrap();
+    assert_eq!(end().await, retired, "the end read before the stop");
+    assert_eq!(intake_of(&f, &demand).await, "blocked/head_changed");
+    assert_eq!(
+        text(
+            &f,
+            "SELECT coalesce(string_agg(reason,','),'') AS value FROM hagency_agent_v1.management_shared_budget_demand_terminals WHERE demand_id=$1",
+            &demand,
+        )
+        .await
+        .as_deref(),
+        Some("head_changed")
+    );
+    // Logged once, as the budget poll logs it, and nothing is retried.
+    assert_eq!(
+        logged(&demand),
+        vec![
+            ("released".into(), None),
+            ("ended".into(), Some("budget_applied".into())),
+        ]
+    );
+    assert_eq!(recovered(&f, &lost).await.state, "blocked");
+    assert_eq!(retries_opened(&f, &demand).await, 0);
+}
+
 #[tokio::test]
 #[ignore = "requires dedicated PostgreSQL database via HAGENCY_AGENT_TEST_DATABASE_URL"]
 async fn shared_demand_v2_period_turn_ends_a_message_given_back() {

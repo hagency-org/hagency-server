@@ -136,7 +136,9 @@ pub(super) async fn terminal(db: &mut AsyncPgConnection, d: &Demand, reason: &st
 /// Ends, as the budget poll ends them (`head_changed`), the messages of
 /// assignment `id` that v2 started and no work was given for, now that a
 /// budget applied to their Agent has retired v2: the end the chat status
-/// works out for them before the poll comes. Only where the status reads
+/// works out for them before the poll comes (read with the `endReason`
+/// `budget_applied`), one given back to the queue included, whose end is
+/// then logged as the poll logs it (`terminal`). Only where the status reads
 /// that end: none of the ends it reads first holds (its room binding gone,
 /// its 24 hours or its period over, from `period_start` on; its Agent
 /// stopped; its reservation fenced for good), and it still waits, or waits
