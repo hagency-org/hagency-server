@@ -191,7 +191,9 @@ async fn period_start(db: &mut AsyncPgConnection, id: &str, now: i64) -> Result<
 /// Agent. A database failure is returned. No read or poll of another Agent
 /// fails for such an Agent: the chat status, a stop, the time bound,
 /// admission and the intake page read it as one without periods, and the
-/// demand polls, and the work poll of a v2 process, pass over it.
+/// demand polls pass over it. Its own processes can take no step: the
+/// calendar its reserve command carries refuses each of them
+/// (`periods::authorized`, `invalid_agent_period`).
 pub(super) async fn readable_period_start(
     db: &mut AsyncPgConnection,
     id: &str,

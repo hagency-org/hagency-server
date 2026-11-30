@@ -401,7 +401,9 @@ pub(super) async fn lapse(db: &mut AsyncPgConnection, id: &str, now: i64) -> Res
 /// of their own: whatever keeps them from being recorded (a database
 /// failure) is rolled back alone, with a warning, and the time bound still
 /// stops the process and ends what still waits. An Agent whose calendar
-/// cannot be read is read as one without periods.
+/// cannot be read is read as one without periods. In the budget's queue,
+/// where those ends leave a message blocked on allowance as it is, the end
+/// the chat status works out for it is kept (`budget::worked_out_end`).
 pub(super) async fn interrupt(db: &mut AsyncPgConnection, runtime: &str) -> Result<()> {
     let recorded = db
         .transaction::<_, Error, _>(async |db: &mut AsyncPgConnection| {
@@ -437,7 +439,22 @@ pub(super) async fn interrupt(db: &mut AsyncPgConnection, runtime: &str) -> Resu
         .optional()?;
     if let Some(id) = v3 {
         let d = load(db, &id.id).await?;
-        budget::terminal(db, &d, "head_changed").await?;
+        // A message blocked on allowance keeps its intake as it is through
+        // the ends recorded above, and so does one whose ends could not be
+        // recorded: the end the chat status works out for it is kept here.
+        // Its 24 hours or its period over is recorded as the budget poll
+        // records it (`expired`). Its room binding gone, its Agent stopped or
+        // its reservation fenced, it has ended already, and nothing offers
+        // it again. Only one that still waits ends here (`head_changed`).
+        let now = clock(db).await?;
+        match budget::worked_out_end(db, &d.intake_id, now)
+            .await?
+            .as_deref()
+        {
+            None => budget::terminal(db, &d, "head_changed").await?,
+            Some("event_expired") => budget::terminal(db, &d, "expired").await?,
+            Some(_) => {}
+        }
     }
     Ok(())
 }
@@ -577,7 +594,10 @@ pub(super) async fn promote(
     }
     enabled_demand(policy)?;
     let revision = intake::running_revision(db, &r.assignment_id).await?;
-    // Nothing is offered for an Agent whose calendar cannot be read.
+    // Nothing is offered for an Agent whose calendar cannot be read. (The
+    // work poll that calls this has refused such an Agent's process before
+    // here wherever its reserve command carries the calendar, as every one
+    // with recurring terms does: `invalid_agent_period`.)
     if intake::expire(db, &r.assignment_id, now).await?.is_none() {
         return Ok(());
     }

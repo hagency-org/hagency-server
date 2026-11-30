@@ -193,15 +193,22 @@ After acceptance:
   their own: whatever keeps them from being recorded (a database failure) is
   rolled back alone, with a warning, and the time bound still stops the
   process and ends what still waits, so that only then can a message whose
-  end was not recorded read the time bound's end. So does a computer's
-  report that it cannot start a message (its block), which is refused as no
-  longer current for a message that has ended; it is a request of its own,
-  in no fence, so a database failure there fails that request as a whole, as
-  it fails any other. An Agent whose calendar cannot be read (a time zone
-  that the time zone database no longer knows, say) fails none of these, nor
-  a read, nor a poll of another Agent, and each logs a warning naming it.
-  The status, a stop, the time bound and the intake of a message read it as
-  an Agent without periods: its period is read as beginning at 0, so no
+  end was not recorded read the time bound's end. In the budget's queue,
+  where those ends leave a message blocked on allowance as it is, the time
+  bound keeps the end the status works out for it: its 24 hours or its
+  period over, it records the end the budget poll records (`expired`); its
+  room binding gone, its Agent stopped or its reservation fenced, it records
+  none; only a message that still waits ends as `head_changed`. So does a
+  computer's report that it cannot start a message (its block), in either
+  queue, which is refused as no longer current for a message that has ended,
+  and in the budget's queue, as its start is, for one the queue would not
+  offer first now; it is a request of its own, in no fence, so a database
+  failure there fails that request as a whole, as it fails any other. An
+  Agent whose calendar cannot be read (a time zone that the time zone
+  database built into the server no longer knows, say) fails none of these,
+  nor a read, nor a poll of another Agent, and each logs a warning naming
+  it. The status, a stop, the time bound and the intake of a message read it
+  as an Agent without periods: its period is read as beginning at 0, so no
   period end is read or recorded for its messages, and the status sets
   `noPeriod` and sums its use of the allowance over its whole life: a sender
   may then read that only a budget lifts a block on allowance
@@ -210,12 +217,20 @@ After acceptance:
   started message included. A stop then ends what still waits, also a
   message whose period may have been over, and names each message it ends so
   in a warning, by its room, event and Agent. The demand polls pass over the
-  Agent, and so does the work poll of its v2 process where it would give
-  that process a waiting message: nothing is offered or given for it, its
-  messages wait until their 24 hours are over, and the other Agents of its
-  computer are offered as ever; a message to it is still taken in, and the
-  status lists the room's other messages as ever. Two ends are worked out
-  rather than recorded. One is that of a message blocked on allowance
+  Agent: nothing is offered for it, its messages wait until their 24 hours
+  are over, and the other Agents of its computer are offered as ever; a
+  message to it is still taken in, and the status lists the room's other
+  messages as ever. Its own processes can take no step, though: its reserve
+  command carries the calendar, as every one with recurring terms does, and
+  every work poll of its processes (in either queue), every step of a work
+  given to them (acknowledging it, starting it) and every renewal of a
+  process's lease is refused (`invalid_agent_period`). A turn under way ends
+  with its lease: the time bound then stops its process for good, and its
+  work ends as `unknown` (`cancelled` if not begun). Until its calendar can
+  be read again, the Agent answers nothing. So check the zones the stored
+  calendars name against the time zone database of a server before moving to
+  it (the operator notes say how). Two ends are worked out rather than
+  recorded. One is that of a message blocked on allowance
   (`budget_blocked`), whose record is its block, which no later end changes.
   The status reads its end, when it is read, in a fixed order: its room
   binding gone (`room_authority_changed`), its 24 hours or its period over
@@ -918,15 +933,20 @@ Going back:
   undo the newer ones first.
 - Lowering the window again is safe once step 1 is done, except behind a
   proxy that drops the date in front of a server from before #126, which
-  then gives a computer no time to read a proof with. There, a computer that
-  restarts or wakes while its session keeps an end longer than the window
-  the server now grants holds every proof to the first one's 30 s, and from
-  there to where the first one placed the session's end, up to the
-  difference (about 90 s from 120 s down to 30 s) before the server's: it is
-  without a proof that long, its own Agents stop as not authorized, and
-  pooled turns that are running lose their leases and are fenced for good
-  (Hagency Desktop's ADR 0016). Behind such a proxy, lower the window of
-  such a server only while no computer of an owner it serves hosts Agents.
+  then gives a computer no time to read a proof with. There, every computer
+  that renews while its session keeps an end longer than the window the
+  server now grants, not only one that restarts or wakes, holds each proof
+  to the first one's 30 s, and from there on to where the first one placed
+  the session's end, up to the difference (about 90 s from 120 s down to 30
+  s) before the server's; each later renewal moves that end on only as far
+  as the server moves its own, so the difference stays. Such a computer
+  holds no proof from about 30 s after that renewal until an answer carries
+  the server's time, or until it sleeps or restarts once that end has
+  passed, however long it keeps running: its own Agents stop as not
+  authorized, pooled turns that are running lose their leases and are fenced
+  for good, and nothing new starts (Hagency Desktop's ADR 0016, Known
+  bounds). Behind such a proxy, lower the window of such a server only while
+  no computer of an owner it serves hosts Agents.
 - Moving the server back to an older binary is safe for what it reads: the
   older binary reads everything a newer one wrote, because an offer never
   exceeds 30 seconds. A binary from before the second header (rule 6),
@@ -939,8 +959,9 @@ Going back:
   the longer window at every renewal, while no session keeps an end longer
   than the window the server grants. So after lowering the window, wait one
   old window (the longer one) before moving the server back before #126:
-  until then a session can keep such an end, and a computer that restarts or
-  wakes in that time is without a proof for up to the difference, as above.
+  until then a session can keep such an end, and a computer that renews
+  against it is without a proof until an answer carries the server's time,
+  or until it sleeps or restarts once that end has passed, as above.
 - Run the down migrations of #97, `2026-11-26-000154` and the identity
   migration `2026-11-26-000002`, only once the server runs a binary from
   before #97 again. A server with #97 writes what they take away: the first
@@ -1048,6 +1069,14 @@ Going back:
   Agent whose calendar cannot be read, it fails the intake of a message to
   it, its intake page and every demand poll of its computer, so that the
   other Agents of that computer are offered nothing.
+- The release in which the budget queue's block and the time bound in that
+  queue keep the end the status already reads adds no migration either. The
+  binary before it lets a block in the budget's queue turn a message whose
+  period was over into `usage_unrepresentable` (one whose 24 hours were over
+  it refuses, with a database error rather than as no longer current), and
+  the time bound turn the end the status works out for a message blocked on
+  allowance (its time or period over, its room binding gone, its Agent
+  stopped, its reservation fenced) into `head_changed`.
 - A message that the wait for its computer ended (rule 3) is ended by an
   ordinary block (`head_changed`, whose cause `never_started` is its
   payload), and a message that a replaced ledger ended is blocked as one

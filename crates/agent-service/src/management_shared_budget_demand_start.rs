@@ -130,7 +130,16 @@ impl DomainStore {
             {
                 return Err(Error::Conflict("shared_demand_changed"));
             }
-            if !matches!(q.state.as_str(),"pending"|"blocked") {
+            // A message whose 24 hours are over, or that the queue would not
+            // offer first now (its period over, say), has ended or waits
+            // behind another: as at its start (`fresh`), neither is current
+            // here, and the end the chat status reads for it stays.
+            if !matches!(q.state.as_str(),"pending"|"blocked")
+                || q.expires_at_ms <= now
+                || oldest(db, &q.assignment_id, q.control_revision)
+                    .await?
+                    .is_none_or(|v| v.id != q.id)
+            {
                 return Err(Error::Conflict("shared_demand_not_current"));
             }
             let (pin,_,known)=super::super::super::super::super::budget::execution_head(db,&w.request_id,&self.server).await?;

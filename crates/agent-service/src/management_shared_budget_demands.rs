@@ -121,6 +121,44 @@ pub(super) async fn terminal(db: &mut AsyncPgConnection, d: &Demand, reason: &st
         .bind::<Text,_>(&d.id).bind::<Text,_>(reason).bind::<Text,_>(&payload).bind::<Text,_>(hash(&payload)).execute(db).await?;
     intake::record_budget_end(db, &d.intake_id).await
 }
+/// The end the chat status works out, in its order, for the message of
+/// intake `id` that no record has ended yet, other than the end an applied
+/// budget gives (`head_changed`): its room binding gone
+/// (`room_authority_changed`), its 24 hours or its period over
+/// (`event_expired`), its Agent stopped (`explicit_stop`), its reservation
+/// fenced for good (`assignment_authority_changed`). `None` when none holds.
+/// An Agent whose calendar cannot be read is read as one without periods, as
+/// the chat status reads it.
+pub(super) async fn worked_out_end(
+    db: &mut AsyncPgConnection,
+    id: &str,
+    now: i64,
+) -> Result<Option<String>> {
+    #[derive(QueryableByName)]
+    struct End {
+        #[diesel(sql_type = diesel::sql_types::Nullable<Text>)]
+        reason: Option<String>,
+    }
+    let q = queued(db, id).await?;
+    let start = intake::readable_period_start(db, &q.assignment_id, now)
+        .await?
+        .unwrap_or(0);
+    Ok(sql_query("SELECT CASE \
+        WHEN q.room_binding_id IS NOT NULL AND NOT EXISTS(SELECT 1 FROM hagency_agent_v1.shared_room_memberships m WHERE m.binding_id=q.room_binding_id AND m.binding_generation=q.room_binding_generation) THEN 'room_authority_changed' \
+        WHEN q.expires_at_ms<=$2 OR q.received_at_ms<$3 THEN 'event_expired' \
+        WHEN control.mode IS DISTINCT FROM 'running' OR control.revision<>q.control_revision THEN 'explicit_stop' \
+        WHEN a.state='fenced' THEN 'assignment_authority_changed' END AS reason \
+        FROM hagency_agent_v1.management_shared_intake q \
+        JOIN hagency_agent_v1.management_shared_assignments a ON a.id=q.assignment_id \
+        LEFT JOIN hagency_agent_v1.management_shared_controls control ON control.assignment_id=a.id \
+        WHERE q.id=$1")
+        .bind::<Text, _>(id)
+        .bind::<BigInt, _>(now)
+        .bind::<BigInt, _>(start)
+        .get_result::<End>(db)
+        .await?
+        .reason)
+}
 /// Ends, as the budget poll ends them (`head_changed`), the messages of
 /// assignment `id` that v2 started and no work was given for, now that a
 /// budget applied to their Agent has retired v2: the end the chat status
