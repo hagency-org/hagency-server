@@ -338,11 +338,10 @@ pub(super) async fn release_terms(
     runtime: &str,
     server: &str,
 ) -> Result<()> {
-    let checked = db
-        .transaction::<_, Error, _>(async |db: &mut AsyncPgConnection| {
-            checked_terms(db, runtime, server).await
-        })
-        .await;
+    let checked = crate::database::savepoint(db, async |db: &mut AsyncPgConnection| {
+        checked_terms(db, runtime, server).await
+    })
+    .await;
     let terms = checked.unwrap_or_else(|error| {
         tracing::warn!(
             runtime_id = %runtime,
@@ -628,16 +627,15 @@ pub(super) async fn lapse(db: &mut AsyncPgConnection, id: &str, now: i64) -> Res
 /// stops the process and ends what still waits. An Agent whose calendar
 /// cannot be read is read as one without periods.
 pub(super) async fn interrupt(db: &mut AsyncPgConnection, runtime: &str) -> Result<()> {
-    let recorded = db
-        .transaction::<_, Error, _>(async |db: &mut AsyncPgConnection| {
-            let now = clock(db).await?;
-            let a = sql_query("SELECT assignment_id AS id FROM hagency_agent_v1.management_shared_runtimes WHERE id=$1")
-                .bind::<Text, _>(runtime)
-                .get_result::<Id>(db)
-                .await?;
-            intake::expire(db, &a.id, now).await.map(|_| ())
-        })
-        .await;
+    let recorded = crate::database::savepoint(db, async |db: &mut AsyncPgConnection| {
+        let now = clock(db).await?;
+        let a = sql_query("SELECT assignment_id AS id FROM hagency_agent_v1.management_shared_runtimes WHERE id=$1")
+            .bind::<Text, _>(runtime)
+            .get_result::<Id>(db)
+            .await?;
+        intake::expire(db, &a.id, now).await.map(|_| ())
+    })
+    .await;
     if let Err(error) = recorded {
         tracing::warn!(
             runtime_id = %runtime,

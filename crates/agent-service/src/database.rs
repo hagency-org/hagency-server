@@ -325,6 +325,40 @@ pub(crate) fn after_commit(note: ReofferNote) {
         note.emit();
     }
 }
+/// Run `callback` in a savepoint of the current transaction. What it queues
+/// for after the commit (`after_commit`) goes with its writes: kept when it
+/// is released, dropped when it rolls back, so that no line is written for
+/// what a rolled-back savepoint did. Every savepoint of a business
+/// transaction is made here. (What the database notes in the
+/// transaction-local setting `hagency.shared_reoffer_notes` PostgreSQL undoes
+/// with the savepoint itself.)
+#[allow(
+    clippy::manual_async_fn,
+    reason = "Nested transaction callbacks require the explicit Send + 'conn future bound"
+)]
+pub(crate) fn savepoint<'a, 'conn, T, F>(
+    db: &'conn mut AsyncPgConnection,
+    callback: F,
+) -> impl Future<Output = Result<T>> + Send + 'conn
+where
+    for<'r> F: AsyncFnOnce(&'r mut AsyncPgConnection) -> Result<T>
+        + horme::TransactionCallback<&'r mut AsyncPgConnection, Result<T>>
+        + Send
+        + 'a,
+    T: Send + 'a,
+    'a: 'conn,
+{
+    async move {
+        let queued = AFTER_COMMIT.try_with(|notes| notes.borrow().len()).ok();
+        let outcome = AsyncConnection::transaction(db, callback).await;
+        if outcome.is_err()
+            && let Some(queued) = queued
+        {
+            let _ = AFTER_COMMIT.try_with(|notes| notes.borrow_mut().truncate(queued));
+        }
+        outcome
+    }
+}
 /// The database's notes of this transaction (`hagency.shared_reoffer_notes`).
 async fn database_notes(conn: &mut AsyncPgConnection) -> Result<Vec<ReofferNote>> {
     use diesel_async::RunQueryDsl;
@@ -490,6 +524,130 @@ mod tests {
             pid().await,
             "expected business rollbacks reuse the session"
         );
+    }
+
+    /// A line queued for after the commit goes with the savepoint it was
+    /// queued in (`savepoint`): written once the transaction commits if the
+    /// savepoint was released, never if it was rolled back, at any depth.
+    /// Here the database refuses a write, as a failure the time bound's
+    /// savepoints are made for would.
+    #[tokio::test]
+    #[ignore = "requires dedicated PostgreSQL database via HAGENCY_AGENT_TEST_DATABASE_URL"]
+    async fn a_line_queued_in_a_savepoint_that_is_rolled_back_is_never_written() {
+        use diesel::sql_types::Text;
+        use diesel_async::RunQueryDsl;
+        #[derive(diesel::QueryableByName)]
+        struct Row {
+            #[diesel(sql_type = Text)]
+            value: String,
+        }
+        let url = std::env::var("HAGENCY_AGENT_TEST_DATABASE_URL").unwrap();
+        let mut setup = AsyncPgConnection::establish(&url).await.unwrap();
+        setup
+            .batch_execute(
+                "DROP TABLE IF EXISTS hagency_savepoint_note_test;\
+                 DROP FUNCTION IF EXISTS hagency_savepoint_note_refuse();\
+                 CREATE TABLE hagency_savepoint_note_test(value text);\
+                 CREATE FUNCTION hagency_savepoint_note_refuse() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'refused'; END $$;\
+                 CREATE TRIGGER hagency_savepoint_note_refuse BEFORE INSERT ON hagency_savepoint_note_test FOR EACH ROW WHEN (NEW.value LIKE 'refused%') EXECUTE FUNCTION hagency_savepoint_note_refuse()",
+            )
+            .await
+            .unwrap();
+        let id = format!("savepoint_note_{}", crate::secret_token());
+        let queue = |line: &str| {
+            after_commit(ReofferNote {
+                kind: "ended".into(),
+                demand: Some(format!("{id}/{line}")),
+                ..Default::default()
+            })
+        };
+        let insert = "INSERT INTO hagency_savepoint_note_test VALUES($1)";
+        let db = Database::connect(&url, 1).unwrap();
+        db.transaction(async |conn| {
+            // Released: its line is written.
+            savepoint(conn, async |conn: &mut AsyncPgConnection| {
+                queue("kept");
+                diesel::sql_query(insert)
+                    .bind::<Text, _>("kept")
+                    .execute(conn)
+                    .await?;
+                Ok(())
+            })
+            .await?;
+            // Rolled back: its line is not, nor that of a savepoint released
+            // inside it.
+            let refused = savepoint(conn, async |conn: &mut AsyncPgConnection| {
+                savepoint(conn, async |conn: &mut AsyncPgConnection| {
+                    queue("released_inside");
+                    diesel::sql_query(insert)
+                        .bind::<Text, _>("released_inside")
+                        .execute(conn)
+                        .await?;
+                    Ok(())
+                })
+                .await?;
+                queue("rolled_back");
+                diesel::sql_query(insert)
+                    .bind::<Text, _>("refused")
+                    .execute(conn)
+                    .await?;
+                Ok(())
+            })
+            .await;
+            assert!(refused.is_err());
+            // Rolled back inside one that is released: only its own line
+            // goes.
+            savepoint(conn, async |conn: &mut AsyncPgConnection| {
+                queue("around");
+                diesel::sql_query(insert)
+                    .bind::<Text, _>("around")
+                    .execute(conn)
+                    .await?;
+                let refused = savepoint(conn, async |conn: &mut AsyncPgConnection| {
+                    queue("rolled_back_inside");
+                    diesel::sql_query(insert)
+                        .bind::<Text, _>("refused_inside")
+                        .execute(conn)
+                        .await?;
+                    Ok(())
+                })
+                .await;
+                assert!(refused.is_err());
+                Ok(())
+            })
+            .await
+        })
+        .await
+        .unwrap();
+        let written: Vec<String> = EMITTED
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|n| {
+                n.demand
+                    .as_deref()?
+                    .strip_prefix(&format!("{id}/"))
+                    .map(str::to_owned)
+            })
+            .collect();
+        assert_eq!(written, ["kept", "around"]);
+        // The lines match what the transaction committed.
+        let rows =
+            diesel::sql_query("SELECT value FROM hagency_savepoint_note_test ORDER BY value")
+                .load::<Row>(&mut setup)
+                .await
+                .unwrap()
+                .into_iter()
+                .map(|r| r.value)
+                .collect::<Vec<_>>();
+        assert_eq!(rows, ["around", "kept"]);
+        setup
+            .batch_execute(
+                "DROP TABLE hagency_savepoint_note_test;\
+                 DROP FUNCTION hagency_savepoint_note_refuse()",
+            )
+            .await
+            .unwrap();
     }
 
     #[tokio::test]
