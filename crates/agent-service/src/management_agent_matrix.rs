@@ -186,7 +186,16 @@ impl DomainStore {
             let candidates=sql_query("SELECT m.* FROM hagency_agent_v1.management_agent_matrix m JOIN hagency_agent_v1.management_shared_assignments a ON a.id=m.assignment_id WHERE a.executor_owner_user_id=$1 AND a.executor_device_id=$2 AND m.state IN ('waiting_native','authorized') AND m.native_until_ms<=$4 ORDER BY (m.assignment_id<=COALESCE((SELECT assignment_id FROM hagency_agent_v1.management_agent_matrix_checks WHERE id=$3),$3)),m.assignment_id LIMIT 32").bind::<Text,_>(&p.user_id).bind::<Text,_>(device).bind::<Text,_>(input.after.as_deref().unwrap_or("")).bind::<BigInt,_>(now).load::<Membership>(db).await?;
             for m in candidates {
                 let w=original(db,&m).await?;
-                if p.device_generation!=Some(w.executor_generation)||!current(db,&m,&w,now).await? {continue;}
+                if p.device_generation!=Some(w.executor_generation) {continue;}
+                // An Agent whose authority cannot be read (the calendar of its
+                // pool grant no longer reads, say) is passed over, with a
+                // warning, so that the other Agents of this computer are checked.
+                match current(db,&m,&w,now).await {
+                    Ok(true)=>{}
+                    Ok(false)=>continue,
+                    Err(e@(Error::Invalid(_)|Error::Conflict(_)))=>{tracing::warn!(assignment_id=%m.assignment_id,request_id=%m.request_id,error=%e,"An Agent's authority cannot be read: the Matrix poll passes over it");continue;}
+                    Err(e)=>return Err(e),
+                }
                 if let Some(id)=&m.challenge_id {
                     let q=check(db,id).await?;
                     if q.expires_at_ms>now {return Ok(Some(delivery(db,p,&m,&w,&q,false).await?));}
