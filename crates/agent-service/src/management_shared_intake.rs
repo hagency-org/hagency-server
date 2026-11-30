@@ -128,7 +128,21 @@ pub(super) async fn retainable(
     now: i64,
 ) -> Result<bool> {
     let c: ManagedAgentReserveCommand = decode(&w.payload)?;
-    c.validate(server)?;
+    // The command is kept as it was validated, and bound by its digest
+    // (below), but for the calendar its pool grant carries: the time zone
+    // database built into this server may no longer know its zone, or read
+    // it otherwise. Whether the reservation stands is read without it, with
+    // a warning naming the Agent, so that no read or intake of its rooms,
+    // nor of another Agent, fails, and a message to it is still taken in
+    // and waits. Each step of its own processes validates the command in
+    // full, and is refused.
+    c.validate_kept(server)?;
+    if c.validate(server).is_err() {
+        tracing::warn!(
+            assignment_id = %id,
+            "The calendar of an Agent's pool grant cannot be read: whether its reservation stands is read without it"
+        );
+    }
     if allocation_digest(&c)? != w.digest
         || c.command_id != w.intent_id
         || w.intent_state == "fenced"
@@ -192,8 +206,8 @@ async fn period_start(db: &mut AsyncPgConnection, id: &str, now: i64) -> Result<
 /// fails for such an Agent: the chat status, a stop, the time bound,
 /// admission and the intake page read it as one without periods, and the
 /// demand polls pass over it. Its own processes can take no step: the
-/// calendar its reserve command carries refuses each of them
-/// (`periods::authorized`, `invalid_agent_period`).
+/// command of each carries the calendar, and each step validates it in full
+/// (`invalid_resource_grant_calendar`).
 pub(super) async fn readable_period_start(
     db: &mut AsyncPgConnection,
     id: &str,

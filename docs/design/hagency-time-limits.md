@@ -198,39 +198,50 @@ After acceptance:
   bound keeps the end the status works out for it: its 24 hours or its
   period over, it records the end the budget poll records (`expired`); its
   room binding gone, its Agent stopped or its reservation fenced, it records
-  none; only a message that still waits ends as `head_changed`. So does a
-  computer's report that it cannot start a message (its block), in either
-  queue, which is refused as no longer current for a message that has ended,
-  and in the budget's queue, as its start is, for one the queue would not
-  offer first now; it is a request of its own, in no fence, so a database
-  failure there fails that request as a whole, as it fails any other. An
-  Agent whose calendar cannot be read (a time zone that the time zone
-  database built into the server no longer knows, say) fails none of these,
-  nor a read, nor a poll of another Agent, and each logs a warning naming
-  it. The status, a stop, the time bound and the intake of a message read it
-  as an Agent without periods: its period is read as beginning at 0, so no
-  period end is read or recorded for its messages, and the status sets
-  `noPeriod` and sums its use of the allowance over its whole life: a sender
-  may then read that only a budget lifts a block on allowance
-  (`allowance_spent_no_period`), although the Agent has periods. Its other
-  ends are read and recorded as ever, the end an applied budget gives a
-  started message included. A stop then ends what still waits, also a
-  message whose period may have been over, and names each message it ends so
-  in a warning, by its room, event and Agent. The demand polls pass over the
-  Agent: nothing is offered for it, its messages wait until their 24 hours
-  are over, and the other Agents of its computer are offered as ever; a
-  message to it is still taken in, and the status lists the room's other
-  messages as ever. Its own processes can take no step, though: its reserve
-  command carries the calendar, as every one with recurring terms does, and
-  every work poll of its processes (in either queue), every step of a work
-  given to them (acknowledging it, starting it) and every renewal of a
-  process's lease is refused (`invalid_agent_period`). A turn under way ends
-  with its lease: the time bound then stops its process for good, and its
-  work ends as `unknown` (`cancelled` if not begun). Until its calendar can
-  be read again, the Agent answers nothing. So check the zones the stored
-  calendars name against the time zone database of a server before moving to
-  it (the operator notes say how). Two ends are worked out rather than
-  recorded. One is that of a message blocked on allowance
+  none; only a message that still waits ends as `head_changed`. A message so
+  left reads to its computer, once its process has stopped, as ended
+  (`head_changed`, which is recorded nowhere), so that it keeps that end
+  rather than send its start again on every walk, while the status keeps its
+  own. A computer's report that it cannot start a message (its block) keeps
+  the end the status reads too, in either queue: it is refused as no longer
+  current for a message that has ended, and in the budget's queue, as its
+  start is, for one the queue would not offer first now; it is a request of
+  its own, in no fence, so a database failure there fails that request as a
+  whole, as it fails any other. An Agent whose calendar cannot be read (a
+  time zone that the time zone database built into the server no longer
+  knows, say) fails none of these, nor a read, nor the intake or a poll of
+  another Agent, and each logs a warning naming it. Each stored copy of its
+  calendar is read so: its recurring terms, the pool grant its reserve
+  command carries, and the commands of its processes. Whether its
+  reservation stands, which the intake of a message, the status, the reads
+  of its run control and the polls read, is read without the calendar of its
+  grant, which is kept as it was validated and bound by its digest; a grant
+  that names such a zone is refused as it is published or admitted
+  (`invalid_resource_grant_calendar`). The status, a stop, the time bound
+  and the intake of a message read it as an Agent without periods: its
+  period is read as beginning at 0, so no period end is read or recorded for
+  its messages, and the status sets `noPeriod` and sums its use of the
+  allowance over its whole life: a sender may then read that only a budget
+  lifts a block on allowance (`allowance_spent_no_period`), although the
+  Agent has periods. Its other ends are read and recorded as ever, the end
+  an applied budget gives a started message included. A stop then ends what
+  still waits, also a message whose period may have been over, and names
+  each message it ends so in a warning, by its room, event and Agent. The
+  demand polls pass over the Agent: nothing is offered for it, its messages
+  wait until their 24 hours are over, and the other Agents of its computer
+  are offered as ever; a message to it is still taken in and waits, and the
+  status lists the room's other messages as ever. Its own processes can take
+  no step, though: the command of each carries the calendar, as every one
+  with recurring terms does, and each step validates it in full, so every
+  work poll of its processes (in either queue), every step of a work given
+  to them (acknowledging it, starting it) and every renewal of a process's
+  lease is refused (`invalid_resource_grant_calendar`). A turn under way
+  ends with its lease: the time bound then stops its process for good, and
+  its work ends as `unknown` (`cancelled` if not begun). Until its calendar
+  can be read again, the Agent answers nothing. So check the zones the
+  stored calendars name against the time zone database of a server before
+  moving to it (the operator notes say how). Two ends are worked out rather
+  than recorded. One is that of a message blocked on allowance
   (`budget_blocked`), whose record is its block, which no later end changes.
   The status reads its end, when it is read, in a fixed order: its room
   binding gone (`room_authority_changed`), its 24 hours or its period over
@@ -1077,6 +1088,18 @@ Going back:
   the time bound turn the end the status works out for a message blocked on
   allowance (its time or period over, its room binding gone, its Agent
   stopped, its reservation fenced) into `head_changed`.
+- The release in which whether a reservation stands is read without the
+  calendar of its pool grant, and in which a computer reads as ended a
+  message of the budget's queue that the time bound left with an end only
+  the status works out, adds no migration either. For a pool Agent whose
+  calendar cannot be read, the binary before it fails the status of every
+  room in which the Agent has a message listed, the intake of every message
+  to the rooms it is in (so that the other Agents of such a room may take in
+  none), the reads of its run control, its computer's encrypted intake and
+  its room allowance notices. And it leaves such a message as
+  `start_committed` to its computer for good once the time bound has stopped
+  its process, so that the computer sends its start again on every walk, and
+  is answered with the stopped command.
 - A message that the wait for its computer ended (rule 3) is ended by an
   ordinary block (`head_changed`, whose cause `never_started` is its
   payload), and a message that a replaced ledger ended is blocked as one
