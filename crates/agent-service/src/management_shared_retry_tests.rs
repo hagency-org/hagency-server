@@ -2278,6 +2278,88 @@ async fn shared_agent_serves_reads_a_pool_reservation_across_the_turn_as_the_ser
     assert_eq!(at(turn - 1).await, (true, true), "before the turn, renewed");
 }
 
+/// A pool Agent whose calendar the server can no longer read (its zone is
+/// one the time zone database built into the server does not know) serves
+/// by the one rule, as its chat status reads it: its reservation stands,
+/// read without the calendar of its grant. So a message its process held is
+/// given back at that process's fence, as for any Agent that serves,
+/// although the Agent's processes can take no step until its calendar can
+/// be read again. It waits for its computer a bounded time, as any message
+/// given back does, then ends (`retry_lapsed`), and its sender may send it
+/// again.
+#[tokio::test]
+#[ignore = "requires dedicated PostgreSQL database via HAGENCY_AGENT_TEST_DATABASE_URL"]
+async fn shared_demand_v2_message_of_an_agent_whose_calendar_cannot_be_read_is_given_back() {
+    let (mut f, request, assignment, m) = Box::pin(prepared_pool_calendar(true, true)).await;
+    f.policy = f
+        .policy
+        .clone()
+        .with_shared_durable_intake(true)
+        .with_shared_successors(true)
+        .with_shared_demands(true)
+        .with_shared_demand_reoffers(true);
+    f.domain
+        .set_shared_demand_reoffers(f.policy.shared_demand_reoffers());
+    let (d, _) = qualify(&f).await;
+    let zone = d
+        .command
+        .reserve_command
+        .pool_grant
+        .as_ref()
+        .and_then(|g| g.calendar.as_ref())
+        .expect("its grant carries its calendar")
+        .time_zone
+        .clone();
+    let stopped = attempts::stop(&f, &d, 201).await;
+    let room = request.room_id.clone();
+    let event = crate::transport::RoutedEvent {
+        event_id: "$calendar_given_back".into(),
+        room_id: room.clone(),
+        sender_mxid: f.outsider.p.mxid.clone(),
+        body: "Work on this".into(),
+        mentioned_mxids: Default::default(),
+        thread_root: Some("$calendar_given_back".into()),
+        encrypted: false,
+        is_edit: false,
+    };
+    f.domain
+        .route_shared_event(&f.policy, &event, now_ms(), &m.gateway)
+        .await
+        .unwrap();
+    let (lost, issued, first, _) = given(&f, &m, &d, &stopped, true).await;
+    // The server no longer knows the zone. Both parts of the rule read the
+    // Agent as one that serves.
+    let _forgotten = crate::recurring_quota::test_zones::forget(&zone);
+    let now = db_now(&f).await;
+    assert_eq!(
+        f.domain
+            .shared_agent_serves_at(&assignment.id, &room, now)
+            .await
+            .unwrap(),
+        (true, true)
+    );
+    // Its process goes silent, the time bound stops it, and the message is
+    // given back: it waits for its computer.
+    time_bound(&f, &issued).await;
+    assert_eq!(released(&f, &first.id).await, 1);
+    assert_eq!(recovered(&f, &lost).await.state, "start_committed");
+    let reading = async || status_of(&f, &room, &f.outsider.p, "$calendar_given_back").await;
+    assert_eq!(reading().await, json!(["pending", null, null, false]));
+    // At the bound of that wait it ends, and its sender may send it again.
+    let bound = issued.command.expires_at_ms + 30_000 + 180_000 + 180_000;
+    f.domain.set_management_test_clock(bound).await.unwrap();
+    f.domain.sweep_shared_attempt_timeouts().await.unwrap();
+    f.domain.reset_management_test_clock().await.unwrap();
+    assert_eq!(
+        block_payload(&f, &lost.offer.demand_id).await.as_deref(),
+        Some("\"retry_lapsed\"")
+    );
+    assert_eq!(
+        reading().await,
+        json!(["blocked", "head_changed", "retry_lapsed", true])
+    );
+}
+
 #[tokio::test]
 #[ignore = "requires dedicated PostgreSQL database via HAGENCY_AGENT_TEST_DATABASE_URL"]
 async fn shared_demand_v2_message_given_back_waits_for_its_executor_a_bounded_time() {

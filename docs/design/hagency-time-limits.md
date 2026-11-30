@@ -711,11 +711,15 @@ After the start:
   to them (acknowledging it, starting it) and every renewal of a process's
   lease is refused (`invalid_resource_grant_calendar`). A turn under way
   ends with its lease: the time bound then stops its process for good, and
-  its work ends as `unknown` (`cancelled` if not begun). Until its calendar
-  can be read again, the Agent answers nothing. So check the zones the
-  stored calendars name against the time zone database of a server before
-  moving to it (the operator notes say how). Two ends are worked out rather
-  than recorded. One is that of a message blocked on allowance
+  its work ends as `unknown` (`cancelled` if not begun). A message whose
+  work had not begun, from a start that said its computer takes messages
+  back, is given back to the queue at that fence, as the Agent serves by the
+  one rule (its reservation stands); it waits for its computer the bounded
+  time any such message waits, and then ends (`retry_lapsed`). Until its
+  calendar can be read again, the Agent answers nothing. So check the zones
+  the stored calendars name against the time zone database of a server
+  before moving to it (the operator notes say how). Two ends are worked out
+  rather than recorded. One is that of a message blocked on allowance
   (`budget_blocked`), whose record is its block, which no later end changes.
   The status reads its end, when it is read, in a fixed order: its room
   binding gone (`room_authority_changed`), its 24 hours or its period over
