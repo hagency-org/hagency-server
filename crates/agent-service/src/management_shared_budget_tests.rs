@@ -140,7 +140,7 @@ async fn fixture() -> (
         },
     )
 }
-fn evidence(
+pub(super) fn evidence(
     d: &SharedBudgetAttemptDelivery,
     state: &str,
     revision: i64,
