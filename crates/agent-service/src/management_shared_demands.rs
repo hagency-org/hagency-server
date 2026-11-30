@@ -618,7 +618,33 @@ pub(super) async fn lapse(db: &mut AsyncPgConnection, id: &str, now: i64) -> Res
 /// bounded time too: only that evidence may retry the event. A budget demand
 /// has no retry and ends now. Only a still-current, unbound, unblocked demand
 /// changes.
+///
+/// The ends a poll would record now are recorded first, as a stop records
+/// them, so that a message whose end the chat status already reads (its 24
+/// hours or its period over, its room binding gone) keeps that end: only
+/// one that still waits is ended here. They are recorded under a savepoint
+/// of their own: whatever keeps them from being recorded (a database
+/// failure) is rolled back alone, with a warning, and the time bound still
+/// stops the process and ends what still waits. An Agent whose calendar
+/// cannot be read is read as one without periods.
 pub(super) async fn interrupt(db: &mut AsyncPgConnection, runtime: &str) -> Result<()> {
+    let recorded = db
+        .transaction::<_, Error, _>(async |db: &mut AsyncPgConnection| {
+            let now = clock(db).await?;
+            let a = sql_query("SELECT assignment_id AS id FROM hagency_agent_v1.management_shared_runtimes WHERE id=$1")
+                .bind::<Text, _>(runtime)
+                .get_result::<Id>(db)
+                .await?;
+            intake::expire(db, &a.id, now).await.map(|_| ())
+        })
+        .await;
+    if let Err(error) = recorded {
+        tracing::warn!(
+            runtime_id = %runtime,
+            code = %error,
+            "The time bound ends a message before the ends a poll would record were recorded"
+        );
+    }
     let v2 = sql_query("SELECT s.demand_id AS id FROM (SELECT demand_id,runtime_id FROM hagency_agent_v1.management_shared_demand_starts UNION ALL SELECT demand_id,runtime_id FROM hagency_agent_v1.management_shared_demand_retry_starts) s JOIN hagency_agent_v1.management_shared_demands d ON d.id=s.demand_id JOIN hagency_agent_v1.management_shared_intake q ON q.id=d.intake_id JOIN hagency_agent_v1.management_shared_runtimes r ON r.id=s.runtime_id WHERE s.runtime_id=$1 AND (r.process_digest IS NOT NULL OR r.activity_epoch>0) AND NOT hagency_agent_v1.shared_start_reoffers(s.demand_id,s.runtime_id) AND q.state='pending' AND NOT EXISTS(SELECT 1 FROM hagency_agent_v1.management_shared_demand_bindings b WHERE b.demand_id=d.id) AND NOT EXISTS(SELECT 1 FROM hagency_agent_v1.management_shared_demand_blocks k WHERE k.demand_id=d.id) AND EXISTS(SELECT 1 FROM hagency_agent_v1.management_shared_controls c WHERE c.assignment_id=q.assignment_id AND c.mode='running' AND c.revision=q.control_revision)")
         .bind::<Text, _>(runtime)
         .get_result::<Id>(db)
@@ -720,7 +746,11 @@ impl DomainStore {
         self.db.write_transaction(async|db:&mut AsyncPgConnection|{
  Self::authorize(db,p,0).await?;let (device,generation)=device(p)?;let now=clock(db).await?;
  let ids=sql_query("SELECT a.id FROM hagency_agent_v1.management_shared_assignments a JOIN hagency_agent_v1.management_shared_controls c ON c.assignment_id=a.id WHERE a.executor_owner_user_id=$1 AND a.executor_device_id=$2 AND a.executor_generation=$3 AND NOT hagency_agent_v1.executor_ledger_replaced_request(a.request_id) AND c.mode='running' AND EXISTS(SELECT 1 FROM hagency_agent_v1.management_shared_runtimes root WHERE root.assignment_id=a.id AND NOT root.issuance_void AND (root.payload::jsonb->>'version'='1' OR ($5 AND root.payload::jsonb->>'version'='4') OR ($6 AND root.payload::jsonb->>'version'='5'))) AND EXISTS(SELECT 1 FROM hagency_agent_v1.management_shared_intake q WHERE q.assignment_id=a.id AND q.control_revision=c.revision AND q.state='pending') ORDER BY (a.id<=$4),a.id LIMIT 16").bind::<Text,_>(&p.user_id).bind::<Text,_>(device).bind::<BigInt,_>(generation).bind::<Text,_>(input.after.as_deref().unwrap_or("")).bind::<Bool,_>(allow_claude).bind::<Bool,_>(allow_octos).load::<Id>(db).await?;
- let mut found=None;let mut after=None;for id in ids {after=Some(id.id.clone());intake::expire(db,&id.id,now).await?;let revision=intake::running_revision(db,&id.id).await?;let Some(q)=oldest(db,&id.id,revision).await? else{continue};let w=match authorize(db,p,&q,&self.server,now,true).await {Ok(w)=>w,Err(Error::Conflict(_)|Error::NotFound(_))=>continue,Err(e)=>return Err(e)};let Some(h)=head(db,&id.id).await? else{continue};if runtime_version(&h)?==3 || has_applied_budget(db,&w.request_id).await? || awaits_first_start(db,&q,&h).await? || (policy.shared_demand_reoffers() && input.reoffers && holds_unbegun_reoffer(db,&q,&h).await?) {continue;}let d=ensure(db,&q,&h).await?;refresh(db,&d,&q,&h,now).await?;if status(db,&d).await?.state!="offered" && started(db,&d.id).await?.is_none(){continue}let c:ManagedAgentReserveCommand=decode(&w.payload)?;if known(db,&id.id).await?>=c.requested_tokens && started(db,&d.id).await?.is_none(){block(db,&d,&q,"budget_blocked",r#"{"reason":"budget_blocked","source":"known_consumption_exhausted"}"#).await?;}let value=visible(db,&d,input.retries,input.reoffers).await?;if matches!(value.state.as_str(),"offered"|"start_committed"|"retry_offered"){found=Some(value);break}}
+ let mut found=None;let mut after=None;for id in ids {after=Some(id.id.clone());
+ // An Agent whose calendar cannot be read is passed over, with a warning
+ // (`intake::readable_period_start`): its messages are given every end
+ // but that of their period, and the other Agents are still offered.
+ if intake::expire(db,&id.id,now).await?.is_none(){continue;}let revision=intake::running_revision(db,&id.id).await?;let Some(q)=oldest(db,&id.id,revision).await? else{continue};let w=match authorize(db,p,&q,&self.server,now,true).await {Ok(w)=>w,Err(Error::Conflict(_)|Error::NotFound(_))=>continue,Err(e)=>return Err(e)};let Some(h)=head(db,&id.id).await? else{continue};if runtime_version(&h)?==3 || has_applied_budget(db,&w.request_id).await? || awaits_first_start(db,&q,&h).await? || (policy.shared_demand_reoffers() && input.reoffers && holds_unbegun_reoffer(db,&q,&h).await?) {continue;}let d=ensure(db,&q,&h).await?;refresh(db,&d,&q,&h,now).await?;if status(db,&d).await?.state!="offered" && started(db,&d.id).await?.is_none(){continue}let c:ManagedAgentReserveCommand=decode(&w.payload)?;if known(db,&id.id).await?>=c.requested_tokens && started(db,&d.id).await?.is_none(){block(db,&d,&q,"budget_blocked",r#"{"reason":"budget_blocked","source":"known_consumption_exhausted"}"#).await?;}let value=visible(db,&d,input.retries,input.reoffers).await?;if matches!(value.state.as_str(),"offered"|"start_committed"|"retry_offered"){found=Some(value);break}}
  record_discovery(db,p,false).await?;
  Ok(SharedDemandPoll{demand:found,next_after:after})
  }).await
@@ -772,7 +802,10 @@ pub(super) async fn promote(
     }
     enabled_demand(policy)?;
     let revision = intake::running_revision(db, &r.assignment_id).await?;
-    intake::expire(db, &r.assignment_id, now).await?;
+    // Nothing is offered for an Agent whose calendar cannot be read.
+    if intake::expire(db, &r.assignment_id, now).await?.is_none() {
+        return Ok(());
+    }
     let Some(q) = oldest(db, &r.assignment_id, revision).await? else {
         return Ok(());
     };

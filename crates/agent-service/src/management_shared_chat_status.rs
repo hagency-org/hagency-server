@@ -129,19 +129,8 @@ async fn starts(
 /// its messages are listed without their period end, and the room's other
 /// messages as ever. A database failure ends the read.
 async fn readable_start(db: &mut AsyncPgConnection, id: &str, at: i64) -> Result<i64> {
-    use super::super::super::intake::period_start;
-    match period_start(db, id, at).await {
-        Err(e @ Error::Database(_)) => Err(e),
-        Err(e) => {
-            tracing::warn!(
-                assignment_id = %id,
-                code = %e,
-                "The chat status reads an Agent whose calendar cannot be read as one without periods"
-            );
-            Ok(0)
-        }
-        start => start,
-    }
+    use super::super::super::intake::readable_period_start;
+    Ok(readable_period_start(db, id, at).await?.unwrap_or(0))
 }
 
 /// Whether the Agent of a row (assignment `a`) can serve a new message in the
