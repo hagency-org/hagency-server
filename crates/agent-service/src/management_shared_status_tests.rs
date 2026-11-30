@@ -5211,3 +5211,266 @@ async fn an_agent_whose_calendar_cannot_be_read_holds_back_no_poll_of_its_comput
     attempts::stop(&f, &runtime, 102).await;
     drop(lost);
 }
+
+/// Nor does such an Agent hold back the Matrix poll of its computer, the
+/// issuance of first processes or the attempt poll. Here the zone of a pool
+/// is no longer known while an attempt of its first Agent is qualified, and
+/// while a second Agent of that pool waits for its room membership to be
+/// checked and, later, for its first process. An Agent of another pool on
+/// the same computer waits for each of these too. Each poll passes over what
+/// it cannot read, with a warning, and serves the other pool's Agent. Once
+/// the time bound has stopped the qualified attempt, its cleanup is
+/// delivered and its stop's receipt recorded.
+#[tokio::test]
+#[ignore = "requires dedicated PostgreSQL database via HAGENCY_AGENT_TEST_DATABASE_URL"]
+async fn an_agent_whose_calendar_cannot_be_read_holds_back_no_matrix_or_attempt_poll() {
+    use crate::management_pool_types::DecidePoolAgent;
+    use crate::management_shared_attempt_types::UNCERTAIN_TIMEOUT;
+    use crate::management_tests::allocations::pool_agents;
+    let (f, _request, _assignment, m, parts) =
+        Box::pin(prepared_pool_parts(false, true, None, false)).await;
+    let (pool, _) = parts.expect("a pool with periods");
+    // The first Agent's process stops, and an attempt of it is qualified.
+    let runtime = shared_poll(&f).await;
+    let zone = runtime
+        .command
+        .reserve_command
+        .pool_grant
+        .as_ref()
+        .and_then(|g| g.calendar.as_ref())
+        .expect("its grant carries its calendar")
+        .time_zone
+        .clone();
+    save(&f, &runtime, "qualified", 101).await.unwrap();
+    let stopped = attempts::stop(&f, &runtime, 102).await;
+    let attempt = f
+        .domain
+        .start_shared_attempt(
+            &f.owner.p,
+            &f.policy,
+            attempts::start(&runtime, &stopped),
+            &m.gateway,
+        )
+        .await
+        .unwrap();
+    let activity = f
+        .domain
+        .record_shared_attempt_process(
+            &f.owner.p,
+            &f.policy,
+            &attempt.command.command_id,
+            attempts::result(&attempt, "qualified", 110),
+        )
+        .await
+        .unwrap()
+        .activity
+        .expect("its activity lease");
+    // It is no longer reported on: its window and its activity lease end.
+    wait_until(
+        &f,
+        attempt.command.expires_at_ms.max(activity.expires_at_ms),
+    )
+    .await;
+    // A second Agent of the same pool, then an Agent of another pool, are
+    // reserved on the same computer.
+    let decide = |id: &str| DecidePoolAgent {
+        command_id: format!("{id}_approve"),
+        expected_revision: 1,
+        decision: crate::management_types::Decision::Approve,
+    };
+    // Each receipt of the computer reads a later ledger revision.
+    let reserve = async |request: &str, revision: i64| {
+        let d = poll(&f).await;
+        let AgentExecutorCommand::Reserve(c) = &d.command else {
+            panic!("a reservation")
+        };
+        assert_eq!(c.request_id, request);
+        let mut v = reservation(&d);
+        if let AgentExecutorReceipt::Reserve(r) = &mut v.receipt {
+            r.ledger_revision = revision;
+        }
+        f.domain
+            .record_managed_agent_executor_result(&f.owner.p, &f.policy, id(&d), v)
+            .await
+            .unwrap()
+            .assignment
+            .unwrap()
+    };
+    let mut input = pool_agents::input(&pool, "same_pool");
+    input.renewal_mode = Some(crate::recurring_quota::RenewalMode::Automatic);
+    let same = f
+        .domain
+        .request_pool_agent(&f.outsider.p, &f.policy, &pool.contribution.id, input)
+        .await
+        .unwrap();
+    f.domain
+        .decide_pool_agent(&f.owner.p, &f.policy, &same.id, decide("same_pool"))
+        .await
+        .unwrap();
+    let same_assignment = reserve(&same.id, 130).await;
+    let other = f
+        .domain
+        .create_contribution(
+            &f.owner.p,
+            &f.policy,
+            crate::management_tests::offer(&f, "other_capacity"),
+        )
+        .await
+        .unwrap();
+    let other = f
+        .domain
+        .decide_management_request(
+            &f.admin.p,
+            &f.policy,
+            &other.request.id,
+            crate::management_tests::approve("admit_other_capacity", 1),
+        )
+        .await
+        .unwrap();
+    let mut grant =
+        crate::management_tests::allocations::grant_input(&f, &other, &f.outsider.p).await;
+    grant.command_id = "publish_other_grant".into();
+    grant.receipt.version = 2;
+    grant.receipt.admission_request_id = Some(other.request.id.clone());
+    f.domain
+        .publish_management_grant(&f.owner.p, &f.policy, &other.contribution.id, grant)
+        .await
+        .unwrap();
+    let second = f
+        .domain
+        .request_pool_agent(
+            &f.outsider.p,
+            &f.policy,
+            &other.contribution.id,
+            pool_agents::input(&other, "other_pool"),
+        )
+        .await
+        .unwrap();
+    f.domain
+        .decide_pool_agent(&f.owner.p, &f.policy, &second.id, decide("other_pool"))
+        .await
+        .unwrap();
+    let second_assignment = reserve(&second.id, 140).await;
+    // Their rooms, as the first Agent's was before its membership was
+    // verified.
+    let events = || {
+        vec![
+            json!({"type":"m.room.create","state_key":"","content":{}}),
+            json!({"type":"m.room.join_rules","state_key":"","content":{"join_rule":"invite"}}),
+            json!({"type":"m.room.history_visibility","state_key":"","content":{"history_visibility":"joined"}}),
+            json!({"type":"m.room.guest_access","state_key":"","content":{"guest_access":"forbidden"}}),
+            json!({"type":"m.room.member","state_key":f.outsider.p.mxid,"content":{"membership":"join"}}),
+            json!({"type":"m.room.member","state_key":SERVICE,"content":{"membership":"invite"}}),
+        ]
+    };
+    let rooms = matrix_fixture_from_states(HashMap::from([
+        (same.room_id.clone(), events()),
+        (second.room_id.clone(), events()),
+    ]))
+    .await;
+    let verify = async |a: &PendingManagedAssignment, request: &str, revision: i64| {
+        let d = f
+            .domain
+            .poll_managed_agent_matrix(&f.owner.p, &f.policy, ExecutorPollInput::default())
+            .await
+            .unwrap()
+            .expect("a Matrix check is delivered");
+        assert_eq!(d.command.assignment_id, a.id);
+        let observation = ManagedAgentMatrixObservation {
+            version: 1,
+            command_id: d.command.command_id.clone(),
+            command_digest: d.command_digest.clone(),
+            assignment_id: a.id.clone(),
+            agent_reservation_id: a.agent_reservation_id.clone(),
+            reserve_command_digest: d.command.reserve_command_digest.clone(),
+            reserve_receipt_digest: a.reserve_receipt_digest.clone(),
+            observed_ledger_revision: revision,
+            eligible: true,
+            reason: None,
+            valid_until_ms: d.command.expires_at_ms,
+        };
+        f.domain
+            .record_managed_agent_matrix(
+                &f.owner.p,
+                &f.policy,
+                &d.command.command_id,
+                AgentMatrixResultInput {
+                    command_digest: d.command_digest,
+                    token: d.token,
+                    observation,
+                },
+            )
+            .await
+            .unwrap();
+        f.domain
+            .reconcile_managed_agent_matrix(&a.id, &rooms.gateway, &rooms.matrix, Some(&f.policy))
+            .await
+            .unwrap();
+        let membership = f
+            .domain
+            .managed_agent_matrix(&f.outsider.p, &f.policy, request)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(membership.state, "matrix_verified");
+    };
+    // The pool's zone is no longer known. The Matrix poll passes over the
+    // second Agent of that pool, which comes first, and checks the other
+    // pool's Agent.
+    assert!(same_assignment.id < second_assignment.id);
+    let lost = crate::recurring_quota::test_zones::forget(&zone);
+    verify(&second_assignment, &second.id, 150).await;
+    // Known again, it checks that Agent too; known no longer, the runtime
+    // poll issues no first process for it, and issues the other's.
+    drop(lost);
+    verify(&same_assignment, &same.id, 160).await;
+    let lost = crate::recurring_quota::test_zones::forget(&zone);
+    let issued = shared_poll(&f).await;
+    assert_eq!(issued.command.assignment_id, second_assignment.id);
+    // The other Agent's process stops, and an attempt of it starts. The
+    // attempt poll passes over the first Agent's attempt, which comes first,
+    // and delivers the other Agent's.
+    save(&f, &issued, "qualified", 301).await.unwrap();
+    let second_stopped = attempts::stop(&f, &issued, 302).await;
+    let second_attempt = f
+        .domain
+        .start_shared_attempt(
+            &f.owner.p,
+            &f.policy,
+            attempts::start(&issued, &second_stopped),
+            &rooms.gateway,
+        )
+        .await
+        .unwrap();
+    assert!(attempt.command.command_id < second_attempt.command.command_id);
+    let attempt_poll = async || {
+        f.domain
+            .poll_shared_attempt(&f.owner.p, &f.policy, ExecutorPollInput::default())
+            .await
+            .unwrap()
+            .expect("an attempt is delivered")
+    };
+    let served = attempt_poll().await;
+    assert_eq!(served.command.command_id, second_attempt.command.command_id);
+    assert!(served.execution_allowed);
+    // Once the time bound has stopped it, its cleanup is delivered, and its
+    // stop's receipt is recorded.
+    let bound = attempt.command.expires_at_ms.max(activity.expires_at_ms) + 30_000 + 180_000;
+    f.domain
+        .set_management_test_clock(bound + 1000)
+        .await
+        .unwrap();
+    let cleanup = attempt_poll().await;
+    assert_eq!(cleanup.command.command_id, attempt.command.command_id);
+    assert!(cleanup.cleanup_allowed && !cleanup.execution_allowed);
+    let mut receipt = attempts::result(&cleanup, "stopped", 320);
+    receipt.receipt.reason = Some(UNCERTAIN_TIMEOUT.into());
+    let ack = f
+        .domain
+        .record_shared_attempt_process(&f.owner.p, &f.policy, &attempt.command.command_id, receipt)
+        .await
+        .unwrap();
+    assert_eq!(ack.state, "stopped");
+    f.domain.reset_management_test_clock().await.unwrap();
+    drop(lost);
+}

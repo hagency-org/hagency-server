@@ -235,12 +235,15 @@ async fn ended_unrecorded(
 /// since), a computer keeps the first end it reads, and the only end
 /// recorded later for such a message is `expired`. Never `cancelled`, which
 /// a computer before Hagency Desktop #304 reads as its owner's stop. Nothing
-/// is recorded, so the chat status keeps its own end. Only a message blocked
-/// on allowance is read so, as nothing records an end on its intake: one
-/// that v2 left waiting is given its end by the next v2 poll or by a stop
-/// (`cancelled`, for its room binding gone or the stop), which an `expired`
-/// read first would contradict; one blocked on usage is given `head_changed`
-/// by this queue's poll.
+/// is recorded, so the chat status keeps its own end. The code reads any
+/// message that v2 blocked, but one this queue blocked on usage (given
+/// `head_changed` by this queue's poll); only one blocked on allowance
+/// reaches it, as a message that v2 blocked otherwise has no pin of this
+/// queue (its records refuse one, `validate_shared_budget_demand`), and
+/// `status` reads nothing without it. Nothing records an end on the intake
+/// of such a message. One that v2 left waiting is not read so: the next v2
+/// poll or a stop records its end (`cancelled`, for its room binding gone or
+/// the stop), which an `expired` read first would contradict.
 async fn ended_unoffered(db: &mut AsyncPgConnection, d: &Demand, q: &Queued) -> Result<bool> {
     if q.state != "blocked" || blocked_on_usage(db, &d.id).await? {
         return Ok(false);

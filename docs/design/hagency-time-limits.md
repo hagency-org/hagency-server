@@ -259,31 +259,39 @@ After acceptance:
   authority away or ends a process is read as it was issued, without the
   calendar of the grant: its fence, the delivery of a process of it for
   cleanup or for its history, and the receipt of a process's stop. So the
-  Agent can still be fenced and its processes stopped. A command or process
-  whose delivery would grant authority under that calendar (its reservation,
-  the renewal of its period, the start of a process) is passed over, with a
-  warning naming it, by the executor's command poll, the runtime poll and
-  the attempt poll, which deliver the commands of the other Agents of the
-  computer. A computer keeps its place in a poll that fails, so one command
-  that failed every poll would hold back every later one of its kind; an
-  attempt under a budget never carries a calendar, as no budget is applied
-  to an Agent with periods. Until its calendar can be read again, the Agent
-  answers nothing. The rules of a zone the database knows can change too
-  (its offset, say) during the period of a grant, so that the grant no
-  longer reads its period as it was stored. Its recurring terms are then
-  read with the new rules: the status, a stop, the time bound and the intake
-  read the Agent's periods as the database now gives them. Each step of its
-  processes is refused as above, a start included, so the demand poll passes
-  over the Agent in the same way, with a warning naming it, rather than
-  offer a message whose start would be refused. The budget's poll never
+  Agent can still be fenced and its processes stopped, though not at once:
+  while the server holds a process of it as running, and the Agent is
+  neither stopped nor fenced, it reads whether the Agent's authority stands
+  before it delivers that process or records its stop, and that read needs
+  the calendar, so the process is passed over meanwhile. The time bound
+  stops an attempt at most 180 seconds after its last evidence
+  (`UNCERTAIN_GRACE_MS`); a first process, which the time bound does not
+  cover, waits until its Agent is stopped or fenced. A command, process or
+  check whose delivery would grant authority under that calendar (its
+  reservation, the renewal of its period, the start of a process, the check
+  of its room membership) is passed over, with a warning naming it, by the
+  executor's command poll, the runtime poll, the attempt poll and the Matrix
+  poll, which serve the other Agents of the computer; the runtime poll
+  issues no first process for it. A computer keeps its place in a poll that
+  fails, so one command that failed every poll would hold back every later
+  one of its kind; an attempt under a budget never carries a calendar, as no
+  budget is applied to an Agent with periods. Until its calendar can be read
+  again, the Agent answers nothing. The rules of a zone the database knows
+  can change too (its offset, say) during the period of a grant, so that the
+  grant no longer reads its period as it was stored. Its recurring terms are
+  then read with the new rules: the status, a stop, the time bound and the
+  intake read the Agent's periods as the database now gives them. Each step
+  of its processes is refused as above, a start included, so the demand poll
+  passes over the Agent in the same way, with a warning naming it, rather
+  than offer a message whose start would be refused. The budget's poll never
   serves such an Agent: no budget is applied to an Agent with periods
   (`agent_period_allowance_fixed`). So check the zones the stored calendars
   name against the time zone database of a server before moving to it (the
   operator notes say how). Two ends are worked out rather than recorded. One
   is that of a message blocked on allowance (`budget_blocked`), whose record
-  is its block, which no later end changes.
-  The status reads its end, when it is read, in a fixed order: its room
-  binding gone (`room_authority_changed`), its 24 hours or its period over
+  is its block, which no later end changes. The status reads its end, when
+  it is read, in a fixed order: its room binding gone
+  (`room_authority_changed`), its 24 hours or its period over
   (`event_expired`), its Agent stopped (`explicit_stop`), its reservation
   fenced for good (`assignment_authority_changed`), a start that an applied
   budget retired (`head_changed`, which the next poll or stop records in the
@@ -1170,6 +1178,13 @@ Going back:
   of its computer fails, and the runtime and attempt polls fail at its
   process, so that the computer, which keeps its place in a poll that
   fails, is delivered no later command of that kind.
+- The release in which the Matrix poll passes over such an Agent too, and
+  the runtime poll validates a reserve command before it reads whether the
+  reservation stands, adds no migration either. The binary before it fails
+  every Matrix poll of a computer that reaches such an Agent's check of its
+  room membership, so that the other Agents after it on that computer are
+  not checked, and every runtime poll of a computer on which such an Agent
+  is due its first process, for at most 30 seconds.
 - The release in which a computer reads as ended (`expired`) a message of
   the budget's queue that v2 blocked on allowance, that the queue offered,
   that no start took and that has an end only the status works out, adds no

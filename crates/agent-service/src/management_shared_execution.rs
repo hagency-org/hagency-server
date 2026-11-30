@@ -564,8 +564,10 @@ impl DomainStore {
                 if policy.shared_durable_intake() && !intake::running(db,&id.assignment_id).await? { continue; }
                 let w=sql_query(format!("{WORK} JOIN hagency_agent_v1.management_shared_assignments a ON a.request_id=i.request_id WHERE a.id=$1 AND w.operation='agent.reserve'")).bind::<Text,_>(&id.assignment_id).get_result::<Work>(db).await?;
                 let reserve:ManagedAgentReserveCommand=decode(&w.payload)?;
-                if !live(db,&w,&reserve,now).await? {continue;}
+                // Validated first: `live` reads the calendar too, and would
+                // fail the whole poll where it cannot read it.
                 if let Err(e)=reserve.validate(&self.server) {tracing::warn!(assignment_id=%id.assignment_id,error=%e,"The reserve command of an Agent cannot be validated: the runtime poll issues no process for it");continue;}
+                if !live(db,&w,&reserve,now).await? {continue;}
                 let provider=sql_query("SELECT c.runtime AS id FROM hagency_agent_v1.management_agent_requests ar LEFT JOIN hagency_agent_v1.management_projects p ON p.id=ar.plan_id JOIN hagency_agent_v1.management_contributions c ON c.id=COALESCE(ar.pool_contribution_id,p.contribution_id) WHERE ar.id=$1").bind::<Text,_>(&reserve.request_id).get_result::<Id>(db).await?;
                 let (version,capability,execution_policy)=match provider.id.as_str() {
                     "codex" => (1,SHARED_EXECUTION_CAPABILITY,SHARED_TEXT_POLICY),
