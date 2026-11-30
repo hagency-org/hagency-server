@@ -2816,10 +2816,10 @@ async fn budget_execution_v3_process_revision_is_free_again_in_a_newly_declared_
     let mut db = AsyncPgConnection::establish(&f.url).await.unwrap();
     assert!(sql_query("SELECT array_agg(o.ledger_epoch ORDER BY o.ledger_revision)=ARRAY[0,0,1]::bigint[] AS matched FROM hagency_agent_v1.management_shared_process_receipts o JOIN hagency_agent_v1.management_shared_runtimes r ON r.id=o.runtime_id WHERE r.assignment_id=$1").bind::<Text, _>(&assignment).get_result::<Check>(&mut db).await.unwrap().matched);
 }
-/// A message that waited out its 24 hours reads as ended one claim window
-/// later, before any poll records it, and reading it writes nothing. The end
-/// the budget poll records, and a message that arrived already past its 24
-/// hours, read the same.
+/// A message that waited out its time (its 24 hours, cut here to a minute)
+/// reads as ended one claim window later, before any poll records it, and
+/// reading it writes nothing. The end the budget poll records, and a message
+/// that arrived already past its 24 hours, read the same.
 #[tokio::test]
 #[ignore = "dedicated PostgreSQL"]
 async fn budget_execution_v3_message_past_its_time_reads_ended_before_any_poll() {
@@ -2831,6 +2831,18 @@ async fn budget_execution_v3_message_past_its_time_reads_ended_before_any_poll()
     let (mut f, r, _, m, i) = Box::pin(fixture()).await;
     running(&mut f, &m, &i.assignment_id).await;
     let received = retain_event(&f, &r, &m, "budget_waits_out").await;
+    // Its time ends a minute after it arrived, not a day: a day ahead can be
+    // past the month the fixture's grant runs for, where its Agent no longer
+    // serves and nothing can be sent again.
+    let mut db = AsyncPgConnection::establish(&f.url).await.unwrap();
+    db.batch_execute(&format!(
+        "ALTER TABLE hagency_agent_v1.management_shared_intake DISABLE TRIGGER USER;\
+         UPDATE hagency_agent_v1.management_shared_intake SET expires_at_ms=received_at_ms+60000 WHERE assignment_id='{id}' AND event_id='$budget_waits_out';\
+         ALTER TABLE hagency_agent_v1.management_shared_intake ENABLE TRIGGER USER",
+        id = i.assignment_id
+    ))
+    .await
+    .unwrap();
     let offer = offered(&f).await;
     assert_eq!(offer.offer.event_id, "$budget_waits_out");
     let room = work::message(&f, &r, "scope").await.room_id;
@@ -2841,9 +2853,9 @@ async fn budget_execution_v3_message_past_its_time_reads_ended_before_any_poll()
             json!(["pending", null, null, false])
         );
     }
-    // A day and a claim window later, with no poll in between.
+    // A claim window after its time, with no poll in between.
     f.domain
-        .set_management_test_clock(received + 86_400_000 + crate::identity::CLAIM_WINDOW_MS)
+        .set_management_test_clock(received + 60_000 + crate::identity::CLAIM_WINDOW_MS)
         .await
         .unwrap();
     for (reader, again) in readers {
@@ -2852,7 +2864,6 @@ async fn budget_execution_v3_message_past_its_time_reads_ended_before_any_poll()
             json!(["expired", "event_expired", "event_expired", again])
         );
     }
-    let mut db = AsyncPgConnection::establish(&f.url).await.unwrap();
     let state = sql_query(
         "SELECT state AS payload FROM hagency_agent_v1.management_shared_intake WHERE event_id=$1",
     )
@@ -2863,9 +2874,8 @@ async fn budget_execution_v3_message_past_its_time_reads_ended_before_any_poll()
     .payload;
     assert_eq!(state, "pending", "a read records nothing");
     // The budget poll records this end as the demand's terminal `expired`,
-    // which reads as the same end. A test cannot run that poll a day ahead,
-    // because its executor's declaration is trusted for 300 s, so the row is
-    // written as it does.
+    // which reads as the same end. The row is written here as that poll
+    // writes it.
     let payload =
         serde_json::to_string(&json!({"demandDigest":offer.demand_digest,"reason":"expired"}))
             .unwrap();
