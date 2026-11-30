@@ -141,6 +141,11 @@ impl DomainStore {
                 let o = offer(&d, &q)?;
                 let now = clock(db).await?;
                 let w = authorize(db, p, &q, &self.server, now, true).await?;
+                // The ends a poll would record now are recorded first, as a
+                // stop records them: a message whose end the chat status
+                // already reads keeps it, and is no longer current here.
+                intake::expire(db, &q.assignment_id, now).await?;
+                let q = queued(db, &d.intake_id).await?;
                 if d.digest != input.demand_digest
                     || o.control_revision != input.expected_control_revision
                     || started(db, id).await?.is_some()

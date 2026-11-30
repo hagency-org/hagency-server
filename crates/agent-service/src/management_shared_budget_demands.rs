@@ -296,6 +296,10 @@ impl DomainStore {
                 .bind::<Text,_>(&p.user_id).bind::<Text,_>(device).bind::<BigInt,_>(generation).bind::<Text,_>(input.after.as_deref().unwrap_or("")).bind::<Bool,_>(allow_claude).bind::<Bool,_>(allow_octos).load::<Id>(db).await?;
             let mut found=None;let mut after=None;
             'scan: for id in ids {after=Some(id.id.clone());let revision=intake::running_revision(db,&id.id).await?;
+                // An Agent whose calendar cannot be read is passed over, with
+                // a warning, as the v2 poll passes over it; the others are
+                // still offered.
+                if intake::readable_period_start(db,&id.id,now).await?.is_none(){continue;}
                 // Bounded expired-head draining; the next page resumes without
                 // replacing event IDs or spinning forever on one expired block.
                 for _ in 0..16 {
