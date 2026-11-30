@@ -4815,3 +4815,150 @@ async fn an_agent_whose_calendar_cannot_be_read_can_take_no_step_of_its_work() {
     }
     drop(lost);
 }
+
+/// A message of the budget's queue that v2 blocked on allowance, that the
+/// queue offered and that no start took, reads to its computer as ended
+/// (`expired`) once it has an end that only the status works out: its room
+/// binding gone, its period over, its Agent stopped (also once it runs
+/// again), its reservation fenced. The queue no longer offers such a
+/// message, so a start its computer saved would otherwise hold the Agent's
+/// place for good. Nothing is recorded, and the chat status keeps its own
+/// end.
+#[tokio::test]
+#[ignore = "requires dedicated PostgreSQL database via HAGENCY_AGENT_TEST_DATABASE_URL"]
+async fn a_budget_message_the_queue_no_longer_offers_reads_as_ended_to_its_computer() {
+    for case in ["room", "period", "stop", "fence"] {
+        let (mut f, r, admin, a, m) = Box::pin(setup()).await;
+        f.policy = f
+            .policy
+            .clone()
+            .with_agent_budget_deltas(true)
+            .with_shared_budget_execution(true);
+        let event = format!("$unoffered_{case}");
+        let (d, _) = qualify(&f).await;
+        let stopped = attempts::stop(&f, &d, 201).await;
+        let received = retain(&f, &r, &m, &event[1..]).await;
+        // v2 blocks it on allowance; then a budget is applied, and the
+        // budget's queue offers it.
+        let v2 = demand(&f).await;
+        let mut start = attempts::start(&d, &stopped);
+        start.budget_observation.retained_tokens = 100;
+        start.budget_observation.remaining_tokens = 0;
+        f.domain
+            .block_shared_demand(
+                &f.owner.p,
+                &v2.offer.demand_id,
+                SharedDemandBlockInput {
+                    demand_digest: v2.demand_digest.clone(),
+                    expected_control_revision: v2.offer.control_revision,
+                    reason: "budget_blocked".into(),
+                    budget: Some(start.budget_observation.clone()),
+                    retries: false,
+                    reoffers: false,
+                },
+            )
+            .await
+            .unwrap();
+        budget_tests::apply_delta(&f, &r, &admin, 25, 230).await;
+        let offered = f
+            .domain
+            .poll_shared_budget_demand(&f.owner.p, &f.policy, ExecutorPollInput::default())
+            .await
+            .unwrap()
+            .demand
+            .expect("the blocked message is offered");
+        assert_eq!(offered.offer.event_id, event);
+        let executor = async || {
+            f.domain
+                .recover_shared_budget_demand(
+                    &f.owner.p,
+                    &offered.offer.demand_id,
+                    SharedDemandRecoverInput {
+                        demand_digest: offered.demand_digest.clone(),
+                        retries: false,
+                        reoffers: false,
+                    },
+                )
+                .await
+                .unwrap()
+                .state
+        };
+        assert_eq!(executor().await, "offered", "{case}");
+        let mut db = AsyncPgConnection::establish(&f.url).await.unwrap();
+        let room = work::message(&f, &r, "scope").await.room_id;
+        let read = match case {
+            "room" => {
+                binding_left(&f, &a, &event).await;
+                ["cancelled", "room_authority_changed"]
+            }
+            "period" => {
+                // Its Agent's periods are UTC days, and the next one began.
+                periods(&mut db, &a).await;
+                let next = received - received.rem_euclid(86_400_000) + 86_400_000 + 60_000;
+                db.batch_execute(
+                    "UPDATE hagency_agent_v1.sessions SET valid_until_ms=valid_until_ms+3*86400000",
+                )
+                .await
+                .unwrap();
+                f.domain.set_management_test_clock(next).await.unwrap();
+                ["expired", "event_expired"]
+            }
+            "stop" => {
+                let revision = f
+                    .domain
+                    .shared_run_control(&f.outsider.p, &a.id)
+                    .await
+                    .unwrap()
+                    .revision;
+                for (command, revision, mode) in [
+                    ("unoffered_stop", revision, "paused"),
+                    ("unoffered_run", revision + 1, "running"),
+                ] {
+                    f.domain
+                        .change_shared_run_control(
+                            &f.outsider.p,
+                            &f.policy,
+                            &a.id,
+                            intake_tests::change(command, revision, mode),
+                            &m.gateway,
+                        )
+                        .await
+                        .unwrap();
+                }
+                ["cancelled", "explicit_stop"]
+            }
+            "fence" => {
+                db.batch_execute(&format!(
+                    "ALTER TABLE hagency_agent_v1.management_shared_assignments DISABLE TRIGGER USER;\
+                     UPDATE hagency_agent_v1.management_shared_assignments SET state='fenced' WHERE id='{}';\
+                     ALTER TABLE hagency_agent_v1.management_shared_assignments ENABLE TRIGGER USER",
+                    a.id
+                ))
+                .await
+                .unwrap();
+                ["blocked", "assignment_authority_changed"]
+            }
+            _ => unreachable!(),
+        };
+        let status = status_of(&f, &room, &f.outsider.p, &event).await;
+        assert_eq!(json!([status[0], status[1]]), json!(read), "{case}");
+        assert_eq!(executor().await, "expired", "{case}");
+        // Nothing is recorded: the chat status keeps its end, and so does
+        // what its computer reads, also once the message's 24 hours are
+        // over.
+        let recorded = sql_query("SELECT reason AS payload FROM hagency_agent_v1.management_shared_budget_demand_terminals WHERE demand_id=$1")
+            .bind::<Text, _>(&offered.offer.demand_id)
+            .load::<Payload>(&mut db)
+            .await
+            .unwrap();
+        assert!(recorded.is_empty(), "{case}");
+        let status = status_of(&f, &room, &f.outsider.p, &event).await;
+        assert_eq!(json!([status[0], status[1]]), json!(read), "{case}");
+        f.domain
+            .set_management_test_clock(received + 86_400_000 + 3_600_000)
+            .await
+            .unwrap();
+        assert_eq!(executor().await, "expired", "{case}: a day later");
+        f.domain.reset_management_test_clock().await.unwrap();
+    }
+}
