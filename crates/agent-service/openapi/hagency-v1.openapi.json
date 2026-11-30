@@ -348,10 +348,17 @@
                       "format": "int64",
                       "minimum": 1000,
                       "description": "Milliseconds. Default configured maximum 120000. Lease expiry is always clipped to current finite authorization expiry."
+                    },
+                    "observedAtMs": {
+                      "type": "integer",
+                      "format": "int64",
+                      "minimum": 1,
+                      "description": "The server's time, in milliseconds since 1970, on the server process clock that counted validUntilMs: read after the request arrived and after that end was set, so validUntilMs minus observedAtMs is never more than the proof had left when it was answered. A client counts that from when it sent the request, and reads it as the server's time in preference to the Date header, which a proxy may drop; like the Date, it is the server's time only in an answer that no cache kept."
                     }
                   },
                   "required": [
-                    "validUntilMs"
+                    "validUntilMs",
+                    "observedAtMs"
                   ],
                   "additionalProperties": false
                 }
@@ -16210,13 +16217,20 @@
           "validUntilMs": {
             "type": "integer",
             "format": "int64"
+          },
+          "observedAtMs": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 1,
+            "description": "The server's time, in milliseconds since 1970, on the server process clock that counted validUntilMs: read after the request arrived and after that end was set, so validUntilMs minus observedAtMs is never more than the proof had left when it was answered. A client counts that from when it sent the request, and reads it as the server's time in preference to the Date header, which a proxy may drop; like the Date, it is the server's time only in an answer that no cache kept."
           }
         },
         "required": [
           "token",
           "userId",
           "mxid",
-          "validUntilMs"
+          "validUntilMs",
+          "observedAtMs"
         ],
         "additionalProperties": false,
         "x-rust-dto": {
@@ -16226,7 +16240,8 @@
             "token",
             "user_id",
             "mxid",
-            "valid_until_ms"
+            "valid_until_ms",
+            "observed_at_ms"
           ],
           "strictInput": false
         },
@@ -16236,7 +16251,8 @@
             "token": "example",
             "userId": "example",
             "mxid": "example",
-            "validUntilMs": 1
+            "validUntilMs": 1,
+            "observedAtMs": 1
           }
         ]
       },
@@ -17997,6 +18013,12 @@
           },
           "issuer": {
             "type": "string"
+          },
+          "observedAtMs": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 1,
+            "description": "The server's time, in milliseconds since 1970, on the server process clock that counted validUntilMs: read after the request arrived and after that end was set, so validUntilMs minus observedAtMs is never more than the proof had left when it was answered. A client counts that from when it sent the request, and reads it as the server's time in preference to the Date header, which a proxy may drop; like the Date, it is the server's time only in an answer that no cache kept."
           }
         },
         "required": [
@@ -18005,7 +18027,8 @@
           "subject",
           "clientId",
           "validUntilMs",
-          "issuer"
+          "issuer",
+          "observedAtMs"
         ],
         "additionalProperties": false,
         "examples": [
@@ -18015,7 +18038,8 @@
             "subject": "example",
             "clientId": "example",
             "validUntilMs": 1000,
-            "issuer": "example"
+            "issuer": "example",
+            "observedAtMs": 1
           }
         ]
       },
@@ -22629,7 +22653,7 @@
     }
   },
   "x-source-sha256": {
-    "crates/agent-service/src/api.rs": "47f43829eedb13bdb689ce997d18d659921c0dea128aac9f1b49e0c379c35454",
+    "crates/agent-service/src/api.rs": "9f5ba00e9a771c048b62285c78e2e2a33bbe1f9c8fe7cebdf9e4d37c4a248d1b",
     "crates/agent-service/src/api_transport.rs": "6ae8f015419f7d02db2e1dc252e27c24659beab94658264195cff8046c84ddf7",
     "crates/agent-service/src/transport_history.rs": "1d61b13ea345751e23d7d9078acb5c389d1fc8e71a827a25db9ebfb3c389266e",
     "crates/agent-service/src/api_configuration.rs": "300a8bc39ea2de23d653b7492787d7392323cc37c2fb979d6a60c83d6fa6c81f",

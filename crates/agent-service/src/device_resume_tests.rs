@@ -12,7 +12,7 @@ use diesel_async::{AsyncConnection, AsyncPgConnection, RunQueryDsl};
 use salvo::{
     Service,
     http::StatusCode,
-    test::{ResponseExt, TestClient},
+    test::{RequestBuilder, ResponseExt, TestClient},
 };
 use serde_json::{Value, json};
 use std::sync::{
@@ -378,6 +378,86 @@ async fn postgres_unreadable_second_window_header_keeps_the_default_window() {
         assert!((1..=30_000).contains(&ahead), "renewal {window}: {ahead}");
     }
     store.sign_out(&owner.token).await.unwrap();
+    task.abort();
+}
+/// Sends a request that must succeed, and returns the server's clock when it
+/// was sent, its answer, and the server's clock when the answer was read.
+async fn timed(app: &Service, request: RequestBuilder) -> (i64, Value, i64) {
+    let sent = now_ms();
+    let mut response = request.send(app).await;
+    assert_eq!(response.status_code, Some(StatusCode::OK));
+    let answer: Value = response.take_json().await.unwrap();
+    (sent, answer, now_ms())
+}
+/// The server's time an answer carries: read after its request was sent and
+/// before the answer was read.
+fn observed((sent, answer, read): &(i64, Value, i64)) -> i64 {
+    let at = answer["observedAtMs"]
+        .as_i64()
+        .unwrap_or_else(|| panic!("no observedAtMs in {answer}"));
+    assert!((*sent..=*read).contains(&at), "{sent} <= {at} <= {read}");
+    at
+}
+fn until((_, answer, _): &(i64, Value, i64)) -> i64 {
+    answer["validUntilMs"].as_i64().unwrap()
+}
+/// Each answer that carries the session's end carries the server's time
+/// beside it, so that a host can count the end from its request without the
+/// `Date` header (design rule 5). It is read after the end was counted, so
+/// what it leaves is never more than the window of a new end, and it is
+/// what makes a kept longer end readable: such an end is further ahead of it
+/// than the renewal asked for.
+#[tokio::test]
+#[ignore = "requires dedicated PostgreSQL database via HAGENCY_AGENT_TEST_DATABASE_URL"]
+async fn postgres_session_answers_carry_the_servers_time() {
+    let url = std::env::var("HAGENCY_AGENT_TEST_DATABASE_URL").unwrap();
+    let store = Store::open(&url, "example.test", ISSUER).await.unwrap();
+    let name = format!("observed_{}", secret_token());
+    let (upstream, task) = upstream(name, Arc::new(AtomicBool::new(false))).await;
+    let app = service_within(store.clone(), &upstream, 120_000);
+    let proof = json!({"accessToken":"synthetic-fresh-upstream-token"});
+    let grant = timed(
+        &app,
+        TestClient::post("https://example.test/hagency/api/v1/sessions/pasion")
+            .add_header("host", "example.test", true)
+            .add_header(SECOND, "120000", true)
+            .json(&proof),
+    )
+    .await;
+    let left = until(&grant) - observed(&grant);
+    assert!((1..=120_000).contains(&left), "grant: {left}");
+    let token = grant.1["token"].as_str().unwrap().to_owned();
+    let renew = |window: Option<&'static str>| {
+        let mut request =
+            TestClient::post("https://example.test/hagency/api/v1/sessions/current/renew")
+                .add_header("host", "example.test", true)
+                .bearer_auth(&token);
+        if let Some(window) = window {
+            request = request.add_header(SECOND, window, true);
+        }
+        request.json(&proof)
+    };
+    let longer = timed(&app, renew(Some("120000"))).await;
+    let left = until(&longer) - observed(&longer);
+    assert!((1..=120_000).contains(&left), "renewal: {left}");
+    // A renewal that asks for 30 s is answered with the longer end the
+    // session keeps (rule 2). The time beside it shows that end as further
+    // ahead than was asked for, which is what a host must not cut to 30 s.
+    let kept = timed(&app, renew(None)).await;
+    assert_eq!(until(&kept), until(&longer));
+    let left = until(&kept) - observed(&kept);
+    assert!(left > 30_000, "kept renewal: {left}");
+    let identity = timed(
+        &app,
+        TestClient::get("https://example.test/hagency/api/v1/identity")
+            .add_header("host", "example.test", true)
+            .bearer_auth(&token),
+    )
+    .await;
+    assert_eq!(until(&identity), until(&longer));
+    let left = until(&identity) - observed(&identity);
+    assert!(left > 30_000, "identity: {left}");
+    store.sign_out(&token).await.unwrap();
     task.abort();
 }
 #[tokio::test]
