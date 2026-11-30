@@ -74,6 +74,17 @@ impl SharedRuntimeCommand {
         }
     }
     pub fn validate(&self, server: &str) -> Result<()> {
+        self.checked(server, true)
+    }
+    /// `validate` for a command kept as it was issued, bound by its digest,
+    /// but for the calendar of the pool grant its reserve command carries,
+    /// which the time zone database built into this server may no longer read
+    /// as it was validated: a command that grants no execution (a fence, a
+    /// cleanup or history delivery, a stop receipt) is read with it.
+    pub(crate) fn validate_kept(&self, server: &str) -> Result<()> {
+        self.checked(server, false)
+    }
+    fn checked(&self, server: &str, calendar: bool) -> Result<()> {
         for id in [
             &self.command_id,
             &self.assignment_id,
@@ -81,7 +92,11 @@ impl SharedRuntimeCommand {
         ] {
             key(id)?;
         }
-        self.reserve_command.validate(server)?;
+        if calendar {
+            self.reserve_command.validate(server)?;
+        } else {
+            self.reserve_command.validate_kept(server)?;
+        }
         if self.runtime().is_err()
             || self.operation != "agent.execution.provision"
             || self.assignment_generation != 1
