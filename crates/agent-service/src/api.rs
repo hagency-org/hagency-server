@@ -521,7 +521,10 @@ impl App {
                 elapsed_ms = started.elapsed().as_millis() as u64,
                 "Owner session renewed"
             );
-            return Ok(json!({"validUntilMs":until}));
+            // The server's time on the clock that counted the end, read after
+            // it (design rule 5): a host counts the end from its request with
+            // it, also behind a proxy that drops the `Date` header.
+            return Ok(json!({"validUntilMs":until,"observedAtMs":now_ms()}));
         }
         if path == "/hagency/api/v1/sessions/current" && method == salvo::http::Method::DELETE {
             self.store.sign_out(&credential).await?;
@@ -530,7 +533,7 @@ impl App {
         if path == "/hagency/api/v1/identity" && method == salvo::http::Method::GET {
             let p = self.store.authenticate(&credential, now, false).await?;
             return Ok(
-                json!({"userId":p.user_id,"mxid":p.mxid,"subject":p.subject,"clientId":p.client_id,"validUntilMs":p.valid_until_ms,"issuer":self.issuer}),
+                json!({"userId":p.user_id,"mxid":p.mxid,"subject":p.subject,"clientId":p.client_id,"validUntilMs":p.valid_until_ms,"issuer":self.issuer,"observedAtMs":now_ms()}),
             );
         }
         if path == "/hagency/api/v1/devices/current" && method == salvo::http::Method::GET {
