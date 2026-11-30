@@ -187,25 +187,43 @@ After acceptance:
   started and no work was given for, once a budget applied to its Agent has
   retired v2: `head_changed`), its room binding gone, its 24 hours or its
   period over. So a stop ends only the messages that still wait, and never
-  turns an end the status already read into its own, but in one case: when
-  its Agent's calendar cannot be read (a time zone that the time zone
-  database no longer knows, say), the stop records the ends that need no
-  calendar (the budget queue's recorded ones, its room binding gone, its 24
-  hours over) and ends the rest at the stop (`explicit_stop`), also a
-  message whose period was over, or that an applied budget had retired; each
-  message it ends so is named in a warning, by its room, event and Agent.
-  The status reads such an Agent as one without periods: its messages are
-  listed without their period end, and the room's other messages as ever.
-  Two ends are worked out rather than recorded. One is that of a message
-  blocked on allowance (`budget_blocked`), whose record is its block, which
-  no later end changes. The status reads its end, when it is read, in a
-  fixed order: its room binding gone (`room_authority_changed`), its 24
-  hours or its period over (`event_expired`), its Agent stopped
-  (`explicit_stop`), its reservation fenced for good
-  (`assignment_authority_changed`), a start that an applied budget retired
-  (`head_changed`, which the next poll or stop records in the budget queue's
-  record). Its reason can therefore change between reads, to one earlier in
-  that order: a message whose reservation was fenced reads
+  turns an end the status already read into its own. So does the time bound,
+  which records those ends first before it ends the message of a process it
+  stopped that no work was given for. It records them under a savepoint of
+  their own: whatever keeps them from being recorded (a database failure) is
+  rolled back alone, with a warning, and the time bound still stops the
+  process and ends what still waits, so that only then can a message whose
+  end was not recorded read the time bound's end. So does a computer's
+  report that it cannot start a message (its block), which is refused as no
+  longer current for a message that has ended; it is a request of its own,
+  in no fence, so a database failure there fails that request as a whole, as
+  it fails any other. An Agent whose calendar cannot be read (a time zone
+  that the time zone database no longer knows, say) fails none of these, nor
+  a read, nor a poll of another Agent, and each logs a warning naming it.
+  The status, a stop, the time bound and the intake of a message read it as
+  an Agent without periods: its period is read as beginning at 0, so no
+  period end is read or recorded for its messages, and the status sets
+  `noPeriod` and sums its use of the allowance over its whole life: a sender
+  may then read that only a budget lifts a block on allowance
+  (`allowance_spent_no_period`), although the Agent has periods. Its other
+  ends are read and recorded as ever, the end an applied budget gives a
+  started message included. A stop then ends what still waits, also a
+  message whose period may have been over, and names each message it ends so
+  in a warning, by its room, event and Agent. The demand polls pass over the
+  Agent, and so does the work poll of its v2 process where it would give
+  that process a waiting message: nothing is offered or given for it, its
+  messages wait until their 24 hours are over, and the other Agents of its
+  computer are offered as ever; a message to it is still taken in, and the
+  status lists the room's other messages as ever. Two ends are worked out
+  rather than recorded. One is that of a message blocked on allowance
+  (`budget_blocked`), whose record is its block, which no later end changes.
+  The status reads its end, when it is read, in a fixed order: its room
+  binding gone (`room_authority_changed`), its 24 hours or its period over
+  (`event_expired`), its Agent stopped (`explicit_stop`), its reservation
+  fenced for good (`assignment_authority_changed`), a start that an applied
+  budget retired (`head_changed`, which the next poll or stop records in the
+  budget queue's record). Its reason can therefore change between reads, to
+  one earlier in that order: a message whose reservation was fenced reads
   `assignment_authority_changed`, and `event_expired` once its 24 hours or
   its period are over. The other is that of an encrypted message that no
   computer has admitted yet (a candidate, below), whose record holds only
@@ -289,7 +307,14 @@ After acceptance:
     of the latest read of each scope (the room, or one of its threads): a
     later read of the same scope replaces them, and so drops an offer of a
     message that it no longer lists; a later read of another scope replaces
-    what they say only of the messages it lists.
+    what they say only of the messages it lists. Hagency Desktop reads a
+    message in its own scope only when it is the reader's own and a read of
+    the room leaves it out, 32 at a time at most, each at most once in 30
+    seconds and no more once its rows are final, and does not read one again
+    whose own scope listed nothing until a read of the room or of a thread
+    lists it (Hagency Desktop's ADR 0016, Known bounds). Like every read of
+    the status, these reads take no writer lock (neither the server's domain
+    writer nor its process's).
 
   A message that ended without a turn is offered by this rule, whichever
   record ended it: work that was given to a process that never began it, a
@@ -1015,6 +1040,14 @@ Going back:
   it yet, lets a stop over an Agent whose calendar cannot be read go by
   without a log line, and fails the whole status of a room in which such an
   Agent has a message listed.
+- The release in which the time bound and a computer's block record the ends
+  a poll would record first, and in which an Agent whose calendar cannot be
+  read fails no read, nor a poll of another Agent, adds no migration either.
+  The binary before it lets the time bound or a block turn an end the status
+  already read into its own (`head_changed`, or the block's reason). For an
+  Agent whose calendar cannot be read, it fails the intake of a message to
+  it, its intake page and every demand poll of its computer, so that the
+  other Agents of that computer are offered nothing.
 - A message that the wait for its computer ended (rule 3) is ended by an
   ordinary block (`head_changed`, whose cause `never_started` is its
   payload), and a message that a replaced ledger ended is blocked as one

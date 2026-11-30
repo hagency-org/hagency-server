@@ -4041,3 +4041,315 @@ async fn an_agent_whose_calendar_cannot_be_read_leaves_its_room_readable() {
     );
     assert_eq!(kept().await, waits);
 }
+
+/// The time bound stops a process whose message no work was given for, and
+/// ends that message, but not one whose time was over before it: as a stop
+/// does, it records first the end the status already reads
+/// (`event_expired`), and leaves it.
+#[tokio::test]
+#[ignore = "requires dedicated PostgreSQL database via HAGENCY_AGENT_TEST_DATABASE_URL"]
+async fn the_time_bound_leaves_the_end_of_a_message_whose_time_was_over() {
+    let (f, r, _admin, a, m) = Box::pin(setup()).await;
+    let (d, _) = qualify(&f).await;
+    let stopped = attempts::stop(&f, &d, 201).await;
+    retain(&f, &r, &m, "bound_time_over").await;
+    let lost = demand(&f).await;
+    assert_eq!(lost.offer.event_id, "$bound_time_over");
+    let issued = f
+        .domain
+        .start_shared_demand(
+            &f.owner.p,
+            &f.policy,
+            &lost.offer.demand_id,
+            start_input(&lost, &d, &stopped),
+            &m.gateway,
+        )
+        .await
+        .unwrap();
+    // Its process reports, then falls silent before the message is given
+    // to it.
+    let activity = record(&f, &issued, attempts::result(&issued, "qualified", 203))
+        .await
+        .unwrap()
+        .activity
+        .unwrap();
+    wait_until(&f, issued.command.expires_at_ms.max(activity.expires_at_ms)).await;
+    let due = issued.command.expires_at_ms + 30_000 + 180_000 + 1_000;
+    // The message's 24 hours ended a moment after it arrived.
+    let mut db = AsyncPgConnection::establish(&f.url).await.unwrap();
+    db.batch_execute(&format!(
+        "ALTER TABLE hagency_agent_v1.management_shared_intake DISABLE TRIGGER USER;\
+         UPDATE hagency_agent_v1.management_shared_intake SET expires_at_ms=received_at_ms+1 WHERE assignment_id='{}' AND event_id='$bound_time_over';\
+         ALTER TABLE hagency_agent_v1.management_shared_intake ENABLE TRIGGER USER",
+        a.id,
+    ))
+    .await
+    .unwrap();
+    f.domain.set_management_test_clock(due).await.unwrap();
+    let room = work::message(&f, &r, "scope").await.room_id;
+    let end = async || {
+        let read = status_of(&f, &room, &f.outsider.p, "$bound_time_over").await;
+        json!([read[0], read[1], read[2]])
+    };
+    let expired = json!(["expired", "event_expired", "event_expired"]);
+    assert_eq!(end().await, expired);
+    assert_eq!(
+        recorded(&mut db, &a.id, "$bound_time_over").await,
+        "pending/"
+    );
+    for _ in 0..64 {
+        f.domain.sweep_shared_attempt_timeouts().await.unwrap();
+        if runtime_state(&f, &issued.command.command_id).await.0 == "stopped" {
+            break;
+        }
+    }
+    assert_eq!(
+        runtime_state(&f, &issued.command.command_id).await.0,
+        "stopped"
+    );
+    assert_eq!(end().await, expired, "the end read before the time bound");
+    assert_eq!(
+        recorded(&mut db, &a.id, "$bound_time_over").await,
+        "expired/event_expired"
+    );
+    f.domain.reset_management_test_clock().await.unwrap();
+}
+
+/// What keeps the time bound from recording the ends a poll would record
+/// (here a database failure) does not keep it from stopping the process:
+/// those ends are recorded under a savepoint of their own, which is rolled
+/// back alone, with a warning, and the time bound ends what still waits,
+/// as before.
+#[tokio::test]
+#[ignore = "requires dedicated PostgreSQL database via HAGENCY_AGENT_TEST_DATABASE_URL"]
+async fn the_time_bound_stops_a_process_whose_ends_cannot_be_recorded() {
+    let (f, r, _admin, a, m) = Box::pin(setup()).await;
+    let (d, _) = qualify(&f).await;
+    let stopped = attempts::stop(&f, &d, 201).await;
+    retain(&f, &r, &m, "bound_refused").await;
+    let lost = demand(&f).await;
+    assert_eq!(lost.offer.event_id, "$bound_refused");
+    let issued = f
+        .domain
+        .start_shared_demand(
+            &f.owner.p,
+            &f.policy,
+            &lost.offer.demand_id,
+            start_input(&lost, &d, &stopped),
+            &m.gateway,
+        )
+        .await
+        .unwrap();
+    let activity = record(&f, &issued, attempts::result(&issued, "qualified", 203))
+        .await
+        .unwrap()
+        .activity
+        .unwrap();
+    wait_until(&f, issued.command.expires_at_ms.max(activity.expires_at_ms)).await;
+    let due = issued.command.expires_at_ms + 30_000 + 180_000 + 1_000;
+    // Its 24 hours are over, and the database refuses to record that end
+    // for this Agent (the tests share a database: only its rows, and only
+    // until the time bound has run).
+    let mut db = AsyncPgConnection::establish(&f.url).await.unwrap();
+    db.batch_execute(&format!(
+        "ALTER TABLE hagency_agent_v1.management_shared_intake DISABLE TRIGGER USER;\
+         UPDATE hagency_agent_v1.management_shared_intake SET expires_at_ms=received_at_ms+1 WHERE assignment_id='{id}' AND event_id='$bound_refused';\
+         ALTER TABLE hagency_agent_v1.management_shared_intake ENABLE TRIGGER USER;\
+         CREATE FUNCTION hagency_agent_v1.test_refuse_expiry() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'test_refuse_expiry'; END $$;\
+         CREATE TRIGGER test_refuse_expiry BEFORE UPDATE ON hagency_agent_v1.management_shared_intake FOR EACH ROW WHEN (NEW.state='expired' AND NEW.assignment_id='{id}') EXECUTE FUNCTION hagency_agent_v1.test_refuse_expiry()",
+        id = a.id,
+    ))
+    .await
+    .unwrap();
+    f.domain.set_management_test_clock(due).await.unwrap();
+    for _ in 0..64 {
+        // Other steps of the pass that record the same end fail, and the
+        // pass says so; the stop does not.
+        let _ = f.domain.sweep_shared_attempt_timeouts().await;
+        if runtime_state(&f, &issued.command.command_id).await.0 == "stopped" {
+            break;
+        }
+    }
+    db.batch_execute(
+        "DROP TRIGGER test_refuse_expiry ON hagency_agent_v1.management_shared_intake;\
+         DROP FUNCTION hagency_agent_v1.test_refuse_expiry()",
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        runtime_state(&f, &issued.command.command_id).await.0,
+        "stopped"
+    );
+    assert_eq!(
+        recorded(&mut db, &a.id, "$bound_refused").await,
+        "blocked/head_changed"
+    );
+    f.domain.reset_management_test_clock().await.unwrap();
+}
+
+/// A computer's report that it cannot start a message (its block) comes
+/// too late for one whose time was over: the ends a poll would record are
+/// worked out first, the block is refused as no longer current, and the
+/// message keeps the end its status already read. The refused call records
+/// nothing; the next poll records that end.
+#[tokio::test]
+#[ignore = "requires dedicated PostgreSQL database via HAGENCY_AGENT_TEST_DATABASE_URL"]
+async fn a_block_leaves_the_end_of_a_message_whose_time_was_over() {
+    use crate::identity::CLAIM_WINDOW_MS;
+    let (f, r, _admin, a, m) = Box::pin(setup()).await;
+    let (d, _) = qualify(&f).await;
+    attempts::stop(&f, &d, 201).await;
+    let received = retain(&f, &r, &m, "block_time_over").await;
+    let o = demand(&f).await;
+    assert_eq!(o.offer.event_id, "$block_time_over");
+    let mut db = AsyncPgConnection::establish(&f.url).await.unwrap();
+    db.batch_execute(&format!(
+        "ALTER TABLE hagency_agent_v1.management_shared_intake DISABLE TRIGGER USER;\
+         UPDATE hagency_agent_v1.management_shared_intake SET expires_at_ms=received_at_ms+1 WHERE assignment_id='{}' AND event_id='$block_time_over';\
+         ALTER TABLE hagency_agent_v1.management_shared_intake ENABLE TRIGGER USER",
+        a.id,
+    ))
+    .await
+    .unwrap();
+    f.domain
+        .set_management_test_clock(received + 1 + CLAIM_WINDOW_MS + 1_000)
+        .await
+        .unwrap();
+    let room = work::message(&f, &r, "scope").await.room_id;
+    let end = async || {
+        let read = status_of(&f, &room, &f.outsider.p, "$block_time_over").await;
+        json!([read[0], read[1], read[2]])
+    };
+    let expired = json!(["expired", "event_expired", "event_expired"]);
+    assert_eq!(end().await, expired);
+    let refused = f
+        .domain
+        .block_shared_demand(
+            &f.owner.p,
+            &o.offer.demand_id,
+            SharedDemandBlockInput {
+                demand_digest: o.demand_digest.clone(),
+                expected_control_revision: o.offer.control_revision,
+                reason: "usage_unrepresentable".into(),
+                budget: None,
+                retries: false,
+                reoffers: false,
+            },
+        )
+        .await;
+    assert!(
+        matches!(
+            refused,
+            Err(crate::Error::Conflict("shared_demand_not_current"))
+        ),
+        "{refused:?}"
+    );
+    assert_eq!(end().await, expired, "the end read before the block");
+    assert_eq!(
+        recorded(&mut db, &a.id, "$block_time_over").await,
+        "pending/"
+    );
+    f.domain.reset_management_test_clock().await.unwrap();
+}
+
+/// An Agent whose calendar cannot be read does not keep the demand polls
+/// of its computer from offering the other Agents' messages: both polls
+/// pass over it, its messages still wait, and a message to it is still
+/// taken in.
+#[tokio::test]
+#[ignore = "requires dedicated PostgreSQL database via HAGENCY_AGENT_TEST_DATABASE_URL"]
+async fn demand_polls_pass_over_an_agent_whose_calendar_cannot_be_read() {
+    for budget in [false, true] {
+        let (mut f, r, admin, a, m) = Box::pin(setup()).await;
+        if budget {
+            f.policy = f
+                .policy
+                .clone()
+                .with_agent_budget_deltas(true)
+                .with_shared_budget_execution(true);
+        }
+        let (d, _) = qualify(&f).await;
+        attempts::stop(&f, &d, 201).await;
+        let (second, b) = Box::pin(work::another_assignment(&f, &r, &admin, &m, 2)).await;
+        let runtime = shared_poll(&f).await;
+        assert_eq!(runtime.command.assignment_id, b.id);
+        save(&f, &runtime, "qualified", 310).await.unwrap();
+        attempts::stop(&f, &runtime, 311).await;
+        // Each pass has event IDs of its own.
+        let event = |name: &str| format!("calendar_{name}_{budget}");
+        retain(&f, &r, &m, &event("a")).await;
+        retain(&f, &second, &m, &event("b")).await;
+        if budget {
+            budget_tests::apply_delta(&f, &r, &admin, 25, 330).await;
+            budget_tests::apply_delta(&f, &second, &admin, 25, 340).await;
+        }
+        // The polls go by assignment id. The first Agent's calendar names
+        // a time zone that no time zone database knows.
+        let ((lost, lost_request, lost_event), other) = if a.id < b.id {
+            ((&a.id, &r, event("a")), event("b"))
+        } else {
+            ((&b.id, &second, event("b")), event("a"))
+        };
+        let mut db = AsyncPgConnection::establish(&f.url).await.unwrap();
+        sql_query("INSERT INTO hagency_agent_v1.management_agent_recurring_terms(request_id,calendar,renewal_mode) SELECT request_id,$2,'owner' FROM hagency_agent_v1.management_shared_assignments WHERE id=$1")
+            .bind::<Text, _>(lost)
+            .bind::<Text, _>(r#"{"cadence":"daily","timeZone":"Mars/Olympus_Mons"}"#)
+            .execute(&mut db)
+            .await
+            .unwrap();
+        let offered = if budget {
+            f.domain
+                .poll_shared_budget_demand(&f.owner.p, &f.policy, ExecutorPollInput::default())
+                .await
+                .unwrap()
+                .demand
+                .expect("the other Agent's message is offered")
+                .offer
+                .event_id
+        } else {
+            demand(&f).await.offer.event_id
+        };
+        assert_eq!(offered, format!("${other}"), "budget: {budget}");
+        assert_eq!(
+            recorded(&mut db, lost, &format!("${lost_event}")).await,
+            "pending/"
+        );
+        // A message to it is taken in, as by an Agent without periods.
+        retain(&f, lost_request, &m, &event("later")).await;
+        assert_eq!(
+            recorded(&mut db, lost, &format!("${}", event("later"))).await,
+            "pending/"
+        );
+    }
+}
+
+/// The work poll of a process whose Agent's calendar cannot be read goes on:
+/// no waiting message of that Agent is given to it, and the message waits.
+#[tokio::test]
+#[ignore = "requires dedicated PostgreSQL database via HAGENCY_AGENT_TEST_DATABASE_URL"]
+async fn the_work_poll_of_an_agent_whose_calendar_cannot_be_read_goes_on() {
+    let (f, r, _admin, a, m) = Box::pin(setup()).await;
+    let (_, activity) = qualify(&f).await;
+    retain(&f, &r, &m, "work_calendar_lost").await;
+    let mut db = AsyncPgConnection::establish(&f.url).await.unwrap();
+    sql_query("INSERT INTO hagency_agent_v1.management_agent_recurring_terms(request_id,calendar,renewal_mode) SELECT request_id,$2,'owner' FROM hagency_agent_v1.management_shared_assignments WHERE id=$1")
+        .bind::<Text, _>(&a.id)
+        .bind::<Text, _>(r#"{"cadence":"daily","timeZone":"Mars/Olympus_Mons"}"#)
+        .execute(&mut db)
+        .await
+        .unwrap();
+    let polled = f
+        .domain
+        .poll_shared_work(
+            &f.owner.p,
+            &f.policy,
+            activity.authority.clone(),
+            &m.gateway,
+        )
+        .await;
+    assert!(matches!(polled, Ok(None)), "{polled:?}");
+    assert_eq!(
+        recorded(&mut db, &a.id, "$work_calendar_lost").await,
+        "pending/"
+    );
+}
