@@ -4815,3 +4815,96 @@ async fn an_agent_whose_calendar_cannot_be_read_can_take_no_step_of_its_work() {
     }
     drop(lost);
 }
+
+/// The demand poll passes over an Agent whose pool grant no longer reads its
+/// period as the time zone database built into the server reads its
+/// calendar, although that database knows its zone: here the rules of its
+/// zone changed, so its periods now begin elsewhere. Its start would be
+/// refused (`invalid_resource_grant_calendar`), so nothing is offered for it,
+/// with a warning, and the poll of its computer goes on; a message to it is
+/// taken in and waits. Once the calendar reads the period again, the message
+/// is offered.
+#[tokio::test]
+#[ignore = "requires dedicated PostgreSQL database via HAGENCY_AGENT_TEST_DATABASE_URL"]
+async fn the_demand_poll_passes_over_an_agent_whose_grant_period_reads_otherwise() {
+    use crate::recurring_quota::{Cadence, Calendar};
+    let (f, request, assignment, m) = Box::pin(prepared_pool_calendar(true, true)).await;
+    let runtime = shared_poll(&f).await;
+    let grant = runtime
+        .command
+        .reserve_command
+        .pool_grant
+        .clone()
+        .expect("a pool Agent");
+    let zone = grant
+        .calendar
+        .as_ref()
+        .expect("its grant carries its calendar")
+        .time_zone
+        .clone();
+    save(&f, &runtime, "qualified", 101).await.unwrap();
+    attempts::stop(&f, &runtime, 102).await;
+    // The zone's rules become those of a zone whose day is still the
+    // grant's (so that its reservation stands), but begins at another time,
+    // for some minutes yet: the grant's period no longer reads as stored.
+    let now = u64::try_from(now_ms()).unwrap();
+    let rules = [
+        "America/Denver",
+        "Pacific/Honolulu",
+        "Europe/Paris",
+        "Atlantic/Azores",
+    ]
+    .into_iter()
+    .find(|rules| {
+        let period = Calendar {
+            cadence: Cadence::Daily,
+            time_zone: (*rules).into(),
+        }
+        .period_at(now)
+        .unwrap();
+        period.key == grant.period_key
+            && i64::try_from(period.start_ms).ok() != Some(grant.period_start_ms)
+            && period.end_ms > now + 300_000
+    })
+    .expect("a zone whose day is the grant's");
+    let changed = crate::recurring_quota::test_zones::read_as(&zone, rules);
+    assert!(
+        matches!(
+            grant.validate("example.test"),
+            Err(crate::Error::Invalid("invalid_resource_grant_calendar"))
+        ),
+        "{zone} read as {rules}"
+    );
+    grant.validate_kept("example.test").unwrap();
+    let event = crate::transport::RoutedEvent {
+        event_id: "$rules_changed".into(),
+        room_id: request.room_id.clone(),
+        sender_mxid: f.outsider.p.mxid.clone(),
+        body: "Work on this".into(),
+        mentioned_mxids: Default::default(),
+        thread_root: Some("$rules_changed".into()),
+        encrypted: false,
+        is_edit: false,
+    };
+    f.domain
+        .route_shared_event(&f.policy, &event, now_ms(), &m.gateway)
+        .await
+        .unwrap();
+    let mut db = AsyncPgConnection::establish(&f.url).await.unwrap();
+    let poll = async || {
+        f.domain
+            .poll_shared_demand(&f.owner.p, &f.policy, SharedDemandPollInput::default())
+            .await
+            .unwrap()
+            .demand
+            .map(|d| d.offer.event_id)
+    };
+    assert_eq!(poll().await, None, "nothing that cannot start is offered");
+    assert_eq!(
+        recorded(&mut db, &assignment.id, "$rules_changed").await,
+        "pending/",
+        "the message waits"
+    );
+    drop(changed);
+    assert_eq!(poll().await.as_deref(), Some("$rules_changed"));
+}

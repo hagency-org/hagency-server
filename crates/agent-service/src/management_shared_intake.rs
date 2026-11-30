@@ -118,6 +118,25 @@ pub(super) async fn member_for(
 ) -> Result<Membership> {
     sql_query("SELECT m.binding_id,m.binding_generation,m.room_id,m.space_id,m.puppet_mxid,u.mxid AS manager_mxid,q.pool_contribution_id IS NOT NULL AS pool_agent FROM hagency_agent_v1.shared_room_memberships m JOIN hagency_agent_v1.management_shared_assignments a ON a.id=m.assignment_id JOIN hagency_agent_v1.management_agent_requests q ON q.id=a.request_id JOIN hagency_agent_v1.users u ON u.id=a.manager_user_id WHERE a.id=$1 AND m.room_id=$2 AND m.state='matrix_verified'").bind::<Text,_>(id).bind::<Text,_>(room).get_result(db).await.optional()?.ok_or(Error::NotFound("shared_matrix_not_verified"))
 }
+/// Whether each step of the processes of assignment `id` can validate its
+/// reserve command (`w`) in full, as each does: the time zone database built
+/// into this server may no longer read the calendar of its pool grant as it
+/// was validated (its zone unknown, or the rules of its zone changed during
+/// the grant's period, so that the period reads otherwise), and then each
+/// step, a start included, is refused (`invalid_resource_grant_calendar`).
+/// The demand poll then passes over the Agent, with a warning naming it, so
+/// that it offers no message that could not be started; the message waits.
+pub(super) fn steps_validate(id: &str, w: &Work, server: &str) -> Result<bool> {
+    let c: ManagedAgentReserveCommand = decode(&w.payload)?;
+    if c.validate(server).is_ok() {
+        return Ok(true);
+    }
+    tracing::warn!(
+        assignment_id = %id,
+        "The calendar of an Agent's pool grant cannot be read: the demand poll passes over it"
+    );
+    Ok(false)
+}
 // Retention is not execution authorization. Deliberately ignore only transient
 // executor-session expiry; revoked/replaced identity and all durable pins remain.
 pub(super) async fn retainable(
