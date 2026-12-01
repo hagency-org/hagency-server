@@ -14,18 +14,9 @@ async fn fresh(
     // Before the message's state is read: a host relies on this order
     // (Hagency Desktop #280). With a budget applied to its Agent, a saved
     // first start of a message blocked on allowance is refused here, not as
-    // `shared_demand_not_current` below.
-    if has_applied_budget(db, &original.request_id).await? {
-        return Err(Error::Conflict("shared_budget_execution_required"));
-    }
-    if q.state != "pending"
-        || q.expires_at_ms <= now
-        || oldest(db, &q.assignment_id, q.control_revision)
-            .await?
-            .is_none_or(|v| v.id != q.id)
-        || binding(db, &d.id).await?.is_some()
-    {
-        return Err(Error::Conflict("shared_demand_not_current"));
+    // `shared_demand_not_current` (`start_refusal` checks the budget first).
+    if let Some(code) = start_refusal(db, d, q, &original, now).await? {
+        return Err(Error::Conflict(code));
     }
     let state = status(db, d).await?.state;
     match input.retry {
@@ -172,7 +163,7 @@ impl DomainStore {
                     _ => return Err(Error::Invalid("invalid_shared_demand_block")),
                 }
                 block(db, &d, &q, &input.reason, &wire(&input)?).await?;
-                visible(db, &d, input.retries).await
+                visible(db, &d, input.retries, input.reoffers).await
             })
             .await
     }

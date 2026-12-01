@@ -304,12 +304,11 @@ pub(super) async fn automatic(
     for id in &ids {
         // Each Agent gets a savepoint: malformed/oversized durable input cannot
         // poison the executor transaction or suppress unrelated delivery.
-        let result = db
-            .transaction::<_, Error, _>(async |db: &mut AsyncPgConnection| {
-                let r = row(db, &id.request_id).await?;
-                enqueue(db, &r, now, false, server).await
-            })
-            .await;
+        let result = crate::database::savepoint(db, async |db: &mut AsyncPgConnection| {
+            let r = row(db, &id.request_id).await?;
+            enqueue(db, &r, now, false, server).await
+        })
+        .await;
         match result {
             Ok(_) | Err(Error::Conflict(_) | Error::NotFound(_)) => {}
             Err(Error::Invalid(reason) | Error::Unavailable(reason)) => {

@@ -45,14 +45,40 @@ async fn reservation_stands(
     server: &str,
     now: i64,
 ) -> Result<bool> {
-    use super::super::super::intake;
-    let stands = match intake::assignment(db, id).await {
-        Ok(w) => intake::retainable(db, id, &w, server, now).await,
-        Err(e) => Err(e),
-    };
-    match stands {
-        Err(Error::Conflict(_) | Error::NotFound(_)) => Ok(false),
-        stands => stands,
+    super::super::super::intake::stands(db, id, server, now).await
+}
+
+#[cfg(test)]
+impl DomainStore {
+    /// The two parts of the one rule of whether the Agent of `assignment`
+    /// serves a new message in `room` at `now`, read in one of the service's
+    /// transactions: the database's (`shared_agent_serves()`) and the
+    /// service's check of the reservation. The Agent serves when both say
+    /// so. This status reads both on the reservation a copy would meet
+    /// (`addressee`, `SERVES`), and the release at a process's fence on the
+    /// message's own (`demands::release_terms`).
+    pub(crate) async fn shared_agent_serves_at(
+        &self,
+        assignment: &str,
+        room: &str,
+        now: i64,
+    ) -> Result<(bool, bool)> {
+        self.db
+            .transaction(async |db| {
+                let serves =
+                    sql_query("SELECT hagency_agent_v1.shared_agent_serves($1,$2,$3) AS matched")
+                        .bind::<Text, _>(assignment)
+                        .bind::<Text, _>(room)
+                        .bind::<BigInt, _>(now)
+                        .get_result::<Flag>(db)
+                        .await?
+                        .matched;
+                Ok((
+                    serves,
+                    reservation_stands(db, assignment, &self.server, now).await?,
+                ))
+            })
+            .await
     }
 }
 
@@ -108,14 +134,21 @@ async fn readable_start(db: &mut AsyncPgConnection, id: &str, at: i64) -> Result
 }
 
 /// Whether the Agent of a row (assignment `a`) can serve a new message in the
-/// room `{room}` now. A copy goes to the Agent by its Matrix ID, so this is
-/// read on the reservation the copy would meet (`addressee`, the Agent's live
-/// assignment), not on the one the message was given: it stands (neither it
-/// nor its intent is fenced, and its time is not over: `{standing}`, read by
-/// the check a new message meets when it arrives and the polls make before
-/// they offer one), its executor's ledger was not replaced, it runs, and it
-/// is a verified member of the room. An Agent with an applied budget serves
-/// too, through its own queue. The one definition of an available Agent.
+/// room `{room}` at `{now}`. A copy goes to the Agent by its Matrix ID, so this
+/// is read on the reservation the copy would meet (`addressee`, the Agent's
+/// live assignment), not on the one the message was given, by the rule that
+/// also decides whether a message is given back at its process's fence. The
+/// rule has two parts, and the Agent serves when both say so. The database's
+/// (`shared_agent_serves()`, migration 2026-12-01-000169): the reservation
+/// stands (neither it nor its intent is fenced, and its time is not over), its
+/// executor's ledger was not replaced, it runs, and it is a verified member of
+/// the room. An Agent with an applied budget serves too, through its own
+/// queue. And the service's (`{standing}`, `intake::stands`): the check a new
+/// message meets when it arrives and the polls make before they offer one,
+/// which also holds the reservation to the command, the people and the device
+/// it was approved for. The release reads the same two parts, the service's
+/// through the terms it sets for the fence (`demands::release_terms`). The one
+/// definition of an available Agent.
 /// The Agent is retired when it has no reservation that is not fenced for
 /// good: nothing a copy is sent to then can run it, unless the Agent is
 /// reserved again (a pool Agent's successor keeps its Matrix ID).
@@ -127,14 +160,8 @@ const SERVES: &str = r#"
             WHERE x.agent_id=a.agent_id AND x.state='pending_native'
         ) addressee ON true
         CROSS JOIN LATERAL (
-            SELECT coalesce(addressee.mode='running'
-                    AND addressee.id=ANY({standing}::text[])
-                    AND NOT hagency_agent_v1.executor_ledger_replaced_request(addressee.request_id)
-                    AND EXISTS(SELECT 1 FROM hagency_agent_v1.management_agent_intents ai
-                        WHERE ai.request_id=addressee.request_id AND ai.state<>'fenced')
-                    AND EXISTS(SELECT 1 FROM hagency_agent_v1.shared_room_memberships m
-                        WHERE m.assignment_id=addressee.id AND m.room_id={room}
-                          AND m.state='matrix_verified'), false) AS available,
+            SELECT coalesce(hagency_agent_v1.shared_agent_serves(addressee.id, {room}, {now})
+                    AND addressee.id=ANY({standing}::text[]), false) AS available,
                 addressee.mode IS NOT DISTINCT FROM 'running' AS runs,
                 addressee.id IS NULL
                     OR hagency_agent_v1.executor_ledger_replaced_request(addressee.request_id)
@@ -291,6 +318,13 @@ pub(super) async fn query(
                 -- start is recorded for accepted work only, so nothing of
                 -- this message has run or will.
                 WHEN w.state='cancelled' AND w.started_at_ms IS NULL THEN ended.reason
+                -- A message given back by a process that ended before its
+                -- turn, which then ended without one, reads as any end of a
+                -- waiting message: `head_changed`, with its block's cause as
+                -- `endReason` (the causes of a v2 end, below). Hagency Desktop reads
+                -- that as "did not process" when the row names the Agent; a
+                -- released Hagency Desktop up to rc.19 shows "Message could
+                -- not start". Neither reads these values of `endReason`.
                 ELSE i.reason END,
             'resourceRecovery', CASE WHEN queue.reason='budget_blocked' AND req.id IS NOT NULL
                 THEN jsonb_build_object('requestId',req.id,'role',
@@ -472,10 +506,27 @@ pub(super) async fn query(
                 -- 24 hours or its period ran out before its process began it.
                 WHEN w.id IS NOT NULL THEN
                     CASE WHEN lapsed_work.work_id IS NOT NULL THEN 'event_expired' ELSE 'never_started' END
-                -- A v2 end names its cause: head_changed, retry_exhausted,
-                -- retry_unsupported, or usage_unrepresentable (a block on
-                -- usage, which nothing lifts in its period).
+                -- A v2 end names its cause: head_changed (a later process
+                -- took the queue), never_started (the wait for the executor
+                -- of an attempt that never reported a process is over),
+                -- retry_not_requested (the process stopped and its executor
+                -- did not ask for a retry), time_bound_stopped (the time
+                -- bound gave up a process that had reported),
+                -- retry_exhausted, retry_unsupported, budget_applied (below),
+                -- or usage_unrepresentable (a block on usage, which nothing
+                -- lifts in its period), and for a message whose executor
+                -- takes messages back also retry_lapsed (the same wait) or
+                -- reoffer_unsupported. One given back whose sender recorded
+                -- that they sent it again ends as retry_not_requested.
                 WHEN v2_end.reason IS NOT NULL THEN v2_end.reason
+                -- A message v2 had started when a budget was applied to its
+                -- Agent ends because of that budget, read so before any
+                -- record and once the budget's queue has recorded its end
+                -- (as `head_changed`); a block v2 records before the queue
+                -- does says so too (the first end stays the message's).
+                WHEN coalesce(t.reason, lapse.reason)='head_changed' AND applied.revision IS NOT NULL
+                    AND EXISTS(SELECT 1 FROM hagency_agent_v1.management_shared_demand_starts s WHERE s.demand_id=d.id)
+                    THEN 'budget_applied'
                 -- Ended by the budget's queue, whatever its intake records
                 -- later (a stop, its time, a fence).
                 WHEN t.reason IS NOT NULL THEN t.reason
@@ -515,6 +566,7 @@ pub(super) async fn query(
         ORDER BY i.received_at_ms DESC, i.id DESC
     "#.replace("{serves}", &SERVES
         .replace("{room}", "i.event_payload::jsonb->>'room_id'")
+        .replace("{now}", "$4")
         .replace("{standing}", "$5")))
     .bind::<Text, _>(&p.user_id)
     .bind::<Text, _>(&p.mxid)
@@ -708,6 +760,7 @@ pub(super) async fn query(
         SELECT listed.payload, newest.unread FROM listed JOIN newest USING (event_id)
     "#.replace("{serves}", &SERVES
         .replace("{room}", "$3")
+        .replace("{now}", "$4")
         .replace("{standing}", "$6")))
         .bind::<Text,_>(&p.user_id).bind::<Text,_>(&p.mxid).bind::<Text,_>(room)
         .bind::<BigInt,_>(now).bind::<Nullable<Text>,_>(thread)

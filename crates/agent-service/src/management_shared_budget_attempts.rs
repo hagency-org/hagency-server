@@ -398,7 +398,7 @@ impl DomainStore {
         }
         self.db.write_transaction(async|db:&mut AsyncPgConnection|{
             Self::authorize(db,p,0).await?;let (device,_)=device(p)?;let now=clock(db).await?;sweep(db,p,now).await?;
-            timeouts::sweep(db,Some((p.user_id.as_str(),device)),now).await?;
+            timeouts::sweep(db,Some((p.user_id.as_str(),device)),now,&self.server).await?;
             // A process stop does not acknowledge its work receipt. Recover
             // missing accounting with a history ticket, never execution authority.
             // A time-bound stop stays discoverable until its explicit evidence.

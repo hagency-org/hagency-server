@@ -119,7 +119,19 @@ pub(super) async fn terminal(db: &mut AsyncPgConnection, d: &Demand, reason: &st
     let payload = wire(&json!({"demandDigest":d.digest,"reason":reason}))?;
     sql_query("INSERT INTO hagency_agent_v1.management_shared_budget_demand_terminals SELECT d.id,$2,$3,$4 FROM hagency_agent_v1.management_shared_demands d JOIN hagency_agent_v1.management_shared_intake q ON q.id=d.intake_id WHERE d.id=$1 AND (q.state='pending' OR (q.state='blocked' AND (q.reason='budget_blocked' OR EXISTS(SELECT 1 FROM hagency_agent_v1.management_shared_demand_blocks b WHERE b.demand_id=d.id AND b.reason<>'budget_blocked')))) ON CONFLICT(demand_id) DO NOTHING")
         .bind::<Text,_>(&d.id).bind::<Text,_>(reason).bind::<Text,_>(&payload).bind::<Text,_>(hash(&payload)).execute(db).await?;
-    intake::record_budget_end(db, &d.intake_id).await
+    let waited = queued(db, &d.intake_id).await?.state == "pending";
+    intake::record_budget_end(db, &d.intake_id).await?;
+    // A message given back to the queue (migration 2026-12-01-000169) that
+    // this end is the first end of is reported as a block of it would be:
+    // v2 had started it, and a budget was applied (`budget_applied`).
+    if waited
+        && reason == "head_changed"
+        && queued(db, &d.intake_id).await?.state != "pending"
+        && super::released(db, &d.id).await?
+    {
+        super::note_end(&d.id, Some("budget_applied".into()));
+    }
+    Ok(())
 }
 /// The end the chat status works out, in its order, for the message of
 /// intake `id` that no record has ended yet, other than the end an applied
@@ -162,7 +174,9 @@ pub(super) async fn worked_out_end(
 /// Ends, as the budget poll ends them (`head_changed`), the messages of
 /// assignment `id` that v2 started and no work was given for, now that a
 /// budget applied to their Agent has retired v2: the end the chat status
-/// works out for them before the poll comes. Only where the status reads
+/// works out for them before the poll comes (read with the `endReason`
+/// `budget_applied`), one given back to the queue included, whose end is
+/// then logged as the poll logs it (`terminal`). Only where the status reads
 /// that end: none of the ends it reads first holds (its room binding gone,
 /// its 24 hours or its period over, from `period_start` on; its Agent
 /// stopped; its reservation fenced for good), and it still waits, or waits

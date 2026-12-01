@@ -2,31 +2,39 @@
 //! never claimed, claimed with an unknown process, or whose stop is
 //! unconfirmed never holds an Agent's queue indefinitely.
 //!
-//! After the grace period the server fences and stops the attempt and ends the
-//! demand that started it. A demand whose attempt never reported a process
-//! waits for the executor's evidence instead, a bounded time (see
-//! `STOPPED_WAIT_MS`). The server invents no receipt, process identity or
-//! usage: the executor then supplies explicit evidence, `not_started` when
+//! After the grace period the server fences and stops the attempt. It ends a
+//! budget demand the attempt started, and a v2 demand whose attempt reported
+//! a process unless that demand's start said its executor takes messages
+//! back. Such a demand, and one whose attempt never reported a process,
+//! waits for the executor's evidence instead, a bounded time once per message
+//! (see `STOPPED_WAIT_MS`). The server invents no receipt, process identity
+//! or usage: the executor supplies explicit evidence, `not_started` when
 //! nothing was claimed or a `stopped` receipt with reason `uncertain_timeout`,
 //! and the next attempt names that evidence as its predecessor stop.
 use super::*;
 
 /// Grace after the attempt's own deadline or the last process evidence.
 pub(super) const UNCERTAIN_GRACE_MS: i64 = 180_000;
-/// How long a message whose attempt stopped without its turn, and without
-/// reporting a process, waits for the executor beyond the time bound above:
-/// for its evidence that nothing was claimed (`not_started`), which may ask
-/// for the event to be retried, and for that retry's start. It is counted
-/// once per message, from its first process: from the end of that process's
-/// time bound (its last evidence and `UNCERTAIN_GRACE_MS`) or from the
-/// executor's first request for a retry, whichever is later. Later attempts
-/// do not move it. Then the message ends (`head_changed`, with the cause
-/// `never_started`, or `head_changed` once a budget was applied to its
-/// Agent), no new attempt starts for it, and the queue moves on. No turn of
-/// such a message began: it was never bound to a process, so no work of it
-/// exists. A message bound to work is never ended here. An attempt whose
-/// start is committed is not ended while it runs; if it stops without its
-/// turn after the bound, the message ends at once.
+/// How long a message whose attempt stopped without its turn waits for its
+/// executor beyond the time bound above, when it waits for it at all: when a
+/// retry was opened for it, for that retry's start; when its attempt never
+/// reported a process, for the executor's evidence that nothing was claimed
+/// (`not_started`), which may ask for the event to be retried; and when its
+/// start said that its executor takes messages back (time-limit rule 3),
+/// whether or not the attempt reported a process, for the executor's
+/// evidence that the process stopped, which may ask for the retry too. It is
+/// one wait, counted once per message, from its first process: from the end
+/// of that process's time bound (its last evidence and `UNCERTAIN_GRACE_MS`)
+/// or from the executor's first request for a retry, whichever is later.
+/// Later attempts do not move it. Then the message ends (`head_changed`, with
+/// the cause `retry_lapsed` when its latest start said that its executor
+/// takes messages back and `never_started` otherwise, or `budget_applied`
+/// once a budget was applied to its Agent), no new attempt starts for it,
+/// and the queue moves on. No turn of such a message began: it is not bound to a process, and
+/// work of it given back by a process had not begun there. A message bound
+/// to work is never ended here. An attempt whose start is committed is not
+/// ended while it runs; if it stops without its turn after the bound, the
+/// message ends at once.
 pub(super) const STOPPED_WAIT_MS: i64 = UNCERTAIN_GRACE_MS;
 
 // Execute tickets never outlive `expires_at_ms`, so the attempt deadline also
@@ -68,20 +76,23 @@ pub(super) async fn awaiting_evidence(db: &mut AsyncPgConnection, r: &Runtime) -
 }
 
 /// Stop every due attempt (optionally only one executor's) and end the demand
-/// each one started. Bounded per call; a later call continues.
+/// each one started where `demands::interrupt` says so. Bounded per call; a
+/// later call continues.
 pub(super) async fn sweep(
     db: &mut AsyncPgConnection,
     executor: Option<(&str, &str)>,
     now: i64,
+    server: &str,
 ) -> Result<()> {
     let ids = candidates(db, executor, now).await?;
     for id in ids {
         // A savepoint each: an attempt that cannot be stopped is rolled back
         // alone and logged as the background sweep logs it, and neither the
         // other attempts nor the poll that sweeps are held back by it.
-        let stopped = db
-            .transaction::<_, Error, _>(async |db: &mut AsyncPgConnection| stop(db, &id.id).await)
-            .await;
+        let stopped = crate::database::savepoint(db, async |db: &mut AsyncPgConnection| {
+            stop(db, &id.id, server).await
+        })
+        .await;
         if let Err(error) = stopped {
             tracing::warn!(runtime_id = %id.id, code = %error, "Shared attempt time bound failed");
         }
@@ -102,7 +113,9 @@ async fn candidates(
 }
 
 // A demand whose latest attempt has stopped and which still waits: no
-// binding, no block. `$1` narrows it to one demand.
+// binding, no block. `$1` narrows it to one demand. The operations guide
+// counts the same demands before the binary goes back
+// (`docs/OPERATIONS.md`): keep the two alike.
 const WAITING: &str = "SELECT d.id FROM hagency_agent_v1.management_shared_intake q \
  JOIN hagency_agent_v1.management_shared_demands d ON d.intake_id=q.id \
  JOIN LATERAL (SELECT runtime_id FROM (SELECT 0::bigint AS retry,runtime_id FROM hagency_agent_v1.management_shared_demand_starts WHERE demand_id=d.id \
@@ -129,7 +142,14 @@ async fn waits_over(db: &mut AsyncPgConnection, demand: Option<&str>, now: i64) 
         .await?)
 }
 
-async fn stop(db: &mut AsyncPgConnection, id: &str) -> Result<()> {
+async fn stop(db: &mut AsyncPgConnection, id: &str, server: &str) -> Result<()> {
+    // The fence's record says that the time bound gave this process up
+    // (`stopSource`, migration 2026-12-01-000169).
+    sql_query("SELECT set_config('hagency.time_bound_stop',$1,true)")
+        .bind::<Text, _>(id)
+        .execute(db)
+        .await?;
+    demands::release_terms(db, id, server).await?;
     sql_query("UPDATE hagency_agent_v1.management_shared_runtimes SET state='stopped',permanent_fence=true,activity_until_ms=0 WHERE id=$1")
         .bind::<Text,_>(id).execute(db).await?;
     demands::interrupt(db, id).await
@@ -158,7 +178,7 @@ impl DomainStore {
                 .write_transaction(async |db| {
                     let now = clock(db).await?;
                     if due(db, &id.id, now).await? {
-                        stop(db, &id.id).await?;
+                        stop(db, &id.id, &self.server).await?;
                     }
                     Ok(())
                 })

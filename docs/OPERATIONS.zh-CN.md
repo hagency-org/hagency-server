@@ -175,11 +175,43 @@ PostgreSQL runner 创建并删除专用随机测试库，不对现有业务库�
 
 数据库规则所做的收回没有 `source`，迁移 `2026-11-27-000158` 之前的服务器所做的收回也没有。该迁移的回退保留所有记录；回退期间新写的记录既没有 `source`，也没有这四个时间。
 
-资源池 Agent 的进程被作废（fenced）时，同样在 `hagency_agent_v1.management_shared_runtime_fences` 留下一条记录：`fenced_at_ms`；`cause` 为 `dependency`（数据库规则所为：Agent 被停止，或它的预留被收回）或 `service`（服务所为：发现租约已过期，或超时兜底放弃了该进程）；`facts` 记下 `stateBefore`、`stopped`、`leaseEndedMsAgo`（作废时活动租约已过期多久；为负表示租约当时还有时间，即原因不是租约）、`startWindowEndedMsAgo`、`controlMode`、`assignmentState`、`reservationFenced`，以及该进程已拿到但从未开始的消息数（`workNeverStarted`）和结果未知的消息数（`workUnknown`）。据此可以判断是哪个时限结束了一次运行。迁移 `2026-11-26-000156` 的回退只停止写入这两类新记录，已有记录保留。
+资源池 Agent 的进程被作废（fenced）时，同样在 `hagency_agent_v1.management_shared_runtime_fences` 留下一条记录：`fenced_at_ms`；`cause` 为 `dependency`（数据库规则所为：Agent 被停止，或它的预留被收回）或 `service`（服务所为：发现租约已过期，或超时兜底放弃了该进程）；以及 `facts`。预留的记录在 `source` 中写明是服务的哪一部分作废了它；与之对应，进程的记录在 `stopSource` 中写明是谁结束了该进程：`computer` 表示它的电脑报告了停止，`time_bound` 表示服务器的超时兜底放弃了它，`server` 表示服务或数据库规则的其他决定。紧挨着它，`released` 记下该进程有几条消息被放回队列，`releaseFailed` 记下有几条满足放回条件却未能放回（这三项从迁移 `2026-12-01-000169` 起才有）。其余的 `facts` 为 `stateBefore`、`stopped`、`leaseEndedMsAgo`（作废时活动租约已过期多久；为负表示租约当时还有时间，即原因不是租约）、`startWindowEndedMsAgo`、`controlMode`、`assignmentState`、`reservationFenced`，以及该进程已拿到但从未开始的消息数（`workNeverStarted`）和结果未知的消息数（`workUnknown`）。据此可以判断是哪个时限结束了一次运行。迁移 `2026-11-26-000156` 的回退只停止写入这两类新记录，已有记录保留。
 
-发送者的客户端把一条消息再发给它的某些 Agent 之后，会把这件事记入 `hagency_agent_v1.management_shared_sent_again`：每条消息、每个 Agent 一行（`room_id`、`event_id`、`agent_mxid`），记下发送者（`sender_mxid`）、最先指明的副本（`copy_event_id`）和 `recorded_at_ms`。此后，一旦该消息未经一轮运行就已结束，Room 的状态就不再向发送者提示把它再发给该 Agent；运行消息的任何部分都不读这张表。没有任何操作删除这些行，这是有意的：它们与明文消息的行（`management_shared_intake`）一样，没有期限地保留；一条仍在发送者最新 16 条之内的明文消息，如果它的这一行没了，就会再次被提示可以再发。每再发一条消息给一个 Agent，表中就多一行。迁移 `2026-11-30-000166` 的回退会删除这张表及其所有行；只有在服务端已经运行该迁移之前的版本时才执行它。
+进程在轮次开始之前就结束时，它拿到的消息只有在 `[management]` 下设置了 `enable_shared_demand_reoffers` 时才会被放回队列并再次提供（[Agent 执行的时限](design/hagency-time-limits.md) 规则 3）。该开关默认关闭，并且只在需求重试的各开关都打开时生效；它关闭时需求重试照常工作。只有在能读取电脑 `reoffers` 字段的版本已经上线之后才打开它。消息只有在其 Agent 能为它服务时才会被放回：判断规则与聊天状态决定是否向发送者提供“再次发送”的规则相同（预留仍然有效且未到期、执行端的账本未被替换、Agent 正在运行并且是该房间已验证的成员；`shared_agent_serves()` 加上服务对预留的检查，聊天状态在消息副本会到达的那个预留上读取它；放回时，服务在作废之前做这项检查，并把结果连同它的时钟通过 `hagency.shared_release` 交给数据库），并且只在该 Agent 没有已应用的预算时；停止（Stop）不会放回任何消息。发送者已记录为“已再次发送”给该 Agent 的消息（`management_shared_sent_again`）不会被放回，也不会重试，因为它的副本会代替它运行：在记录之前已被放回的消息，按没有请求重试的情形结束（`retry_not_requested`）。被放回的消息保留自己的 24 小时，从它到达时算起：它的重试进程只在这段时间内拿到它，时间一过就像对待任何从未开始的任务一样放弃它（`event_expired`，见下文 `queue.event_ttl_ms`）；这样放弃的任务不会再被放回。打开期间，发现接口列出 `shared-demand-retry-v2`，服务只按 ID 和原因记录日志：每条被放回的消息（`message given back to the queue at its process's fence`），以及每条未能放回的消息：一条警告 `message could not be given back to the queue; it ends as before`，带该消息的 `demand` 和 `work` ID、它的进程（`runtime`）以及 SQLSTATE（`kind` 为 `release_failed`；若查找这类消息本身失败，则为 `release_search_failed`，只带进程）。这样的消息随后照旧结束，其进程的作废记录在 `releaseFailed` 中计入它。无论开关是否打开，被放回的消息之后若被队列在未开始轮次的情况下结束，也会记一行（`message that was given back to the queue ended`，原因取自它的阻止记录：`retry_lapsed`、`retry_not_requested`、`retry_exhausted`、`reoffer_unsupported`、`retry_unsupported`、`time_bound_stopped`、`budget_applied` 或 `head_changed`）；被停止或过期的消息与任何等待中的消息一样结束，不记这一行。其预留被收回（迁移 `2026-11-29-000162`）或账本被替换时，它也这样结束。Agent 的预算队列在它等待执行端结束之前就记下它的结束时，这一行照样写出，与区块结束时相同，原因为 `budget_applied`。回退时：先关闭开关并重启服务；等到不再有消息在其进程结束后仍等待执行端（被放回过的消息、进程声明会收回消息却在拿到它之前就已结束的消息，以及尝试从未报告过进程的消息），即下面的查询返回 0。无论开关是否打开，每条都会在它唯一一次有界的等待结束时、几分钟内结束。较旧的程序会立即结束进程已报告过（被放回过的消息也在其中）且尚未打开重试的消息，不等执行端可能仍会请求的重试；早于迁移 `2026-11-28-000160` 的程序还会一直等待从未报告进程的启动的证据，直到消息自己的时限结束：
 
-记录从不妨碍它所记的收回：写不进时，收回照常进行，只是没有记录。从迁移 `2026-11-28-000160` 起，数据库此时会在自己的日志里写一条警告，只写 ID 和错误的 SQLSTATE，不写别的：预留为 `agent_fence_record_failed intent=… request=… sqlstate=…`，进程为 `shared_runtime_fence_record_failed runtime=… assignment=… sqlstate=…`。服务看不到这些警告（它的数据库驱动不转交），请在 PostgreSQL 服务器日志中查找；按默认的 `log_min_messages`，警告会写入该日志。该迁移的回退恢复原来的做法：这类错误不再留下警告。从迁移 `2026-11-29-000162` 起，收回结束其预留下等待消息的那条规则也这样警告，并且从不妨碍收回：`fenced_assignment_waits_not_ended assignment=… request=… sqlstate=…`。它没能结束的消息在数据库里仍是等待状态，聊天状态照样把它们读作已被收回结束。预留的记录读不出其预留命令何时结束时，照常写入，只是没有 `reserveEndedMsAgo`，并留下 `agent_fence_reserve_end_unread intent=… request=… sqlstate=…`。`000162` 的回退恢复 `000160` 的做法：这类错误不再留下警告。Diesel 先回退最新的迁移：要回退较早的迁移，须先回退比它新的迁移。
+```sql
+SELECT count(*) FROM hagency_agent_v1.management_shared_intake q
+JOIN hagency_agent_v1.management_shared_demands d ON d.intake_id = q.id
+JOIN LATERAL (
+  SELECT runtime_id FROM (
+    SELECT 0::bigint AS retry, runtime_id FROM hagency_agent_v1.management_shared_demand_starts WHERE demand_id = d.id
+    UNION ALL
+    SELECT retry, runtime_id FROM hagency_agent_v1.management_shared_demand_retry_starts WHERE demand_id = d.id
+  ) x ORDER BY retry DESC LIMIT 1) s ON true
+JOIN hagency_agent_v1.management_shared_runtimes r ON r.id = s.runtime_id
+WHERE q.state = 'pending' AND r.state = 'stopped'
+  AND NOT EXISTS (SELECT 1 FROM hagency_agent_v1.management_shared_demand_bindings b WHERE b.demand_id = d.id)
+  AND NOT EXISTS (SELECT 1 FROM hagency_agent_v1.management_shared_demand_blocks k WHERE k.demand_id = d.id);
+```
+
+然后把程序退回到能读取 `reoffers` 的版本或更新的版本；要退得更早，必须先等所有带 `reoffers` 的需求启动结束，因为电脑会按原始字节重发已保存的启动，而更早的版本拒绝这个字段。这种拒绝（`invalid_management_payload`，HTTP 400）不记录任何东西，Hagency Desktop 也不因此结束任何消息：它每一轮都重发同一个启动，服务端则一直把那条消息作为该 Agent 最早的消息提供，所以在那条消息的 24 小时结束或 Agent 被停止之前，该 Agent 后面的消息都不会运行。`2026-12-01-000169` 的回退步骤只能在程序退回之后再运行（也可以不运行），因为本版本启动时会重新应用这个迁移。回退步骤移除放回消息的触发器，恢复它放宽的守卫和之前的作废记录，保留任务启动守卫对已放回任务的拒绝，并保留 `management_shared_demand_released_bindings` 及其守卫和函数。不运行它，较旧的程序也不会放回任何消息，因为只有本版本会设置触发器所需的会话设置（`hagency.shared_demand_reoffers`）。
+
+之后要找出未能放回队列的消息（例如日志已经轮转之后），可以读取在 `releaseFailed` 中计入了它们的作废记录。每一行是已结束的进程仍持有、且从未开始的一条消息，只列出 ID：
+
+```sql
+SELECT f.runtime_id, f.fenced_at_ms, x.demand_id, x.work_id, q.event_id
+FROM hagency_agent_v1.management_shared_runtime_fences f
+JOIN hagency_agent_v1.management_shared_demand_bindings x ON x.runtime_id = f.runtime_id
+JOIN hagency_agent_v1.management_shared_work w ON w.id = x.work_id
+JOIN hagency_agent_v1.management_shared_demands d ON d.id = x.demand_id
+JOIN hagency_agent_v1.management_shared_intake q ON q.id = d.intake_id
+WHERE (f.facts::jsonb ->> 'releaseFailed')::bigint > 0
+  AND w.started_at_ms IS NULL;
+```
+
+发送者的客户端把一条消息再发给它的某些 Agent 之后，会把这件事记入 `hagency_agent_v1.management_shared_sent_again`：每条消息、每个 Agent 一行（`room_id`、`event_id`、`agent_mxid`），记下发送者（`sender_mxid`）、最先指明的副本（`copy_event_id`）和 `recorded_at_ms`。此后，一旦该消息未经一轮运行就已结束，Room 的状态就不再向发送者提示把它再发给该 Agent。在消息会被放回的情形下（见上文），这样记录的消息也不会被放回或重试；除此之外，运行消息的任何部分都不读这张表。没有任何操作删除这些行，这是有意的：它们与明文消息的行（`management_shared_intake`）一样，没有期限地保留；一条仍在发送者最新 16 条之内的明文消息，如果它的这一行没了，就会再次被提示可以再发。每再发一条消息给一个 Agent，表中就多一行。迁移 `2026-11-30-000166` 的回退会删除这张表及其所有行；只有在服务端已经运行该迁移之前的版本时才执行它。
+
+记录从不妨碍它所记的收回：写不进时，收回照常进行，只是没有记录。从迁移 `2026-11-28-000160` 起，数据库此时会在自己的日志里写一条警告，只写 ID 和错误的 SQLSTATE，不写别的：预留为 `agent_fence_record_failed intent=… request=… sqlstate=…`，进程为 `shared_runtime_fence_record_failed runtime=… assignment=… sqlstate=…`。服务看不到这些警告（它的数据库驱动不转交），请在 PostgreSQL 服务器日志中查找；按默认的 `log_min_messages`，警告会写入该日志。该迁移的回退恢复原来的做法：这类错误不再留下警告。从迁移 `2026-11-29-000162` 起，收回结束其预留下等待消息的那条规则也这样警告，并且从不妨碍收回：`fenced_assignment_waits_not_ended assignment=… request=… sqlstate=…`。它没能结束的消息在数据库里仍是等待状态，聊天状态照样把它们读作已被收回结束。预留的记录读不出其预留命令何时结束时，照常写入，只是没有 `reserveEndedMsAgo`，并留下 `agent_fence_reserve_end_unread intent=… request=… sqlstate=…`。`000162` 的回退恢复 `000160` 的做法：这类错误不再留下警告。迁移 `2026-12-01-000169` 重建进程的这条规则时保留同样的警告，它的回退恢复 `000160` 的规则。Diesel 先回退最新的迁移：要回退较早的迁移，须先回退比它新的迁移，`000169` 也在其中。`000169` 比 `2026-11-30-000164` 到 `2026-11-30-000167` 都新，与它们互不涉及对方的任何对象，所以从它退回只需运行它自己的回退步骤（有测试比较所得的结构）。运行过放回消息的早期草稿（编号 `2026-11-28-000161` 或 `2026-11-29-000163`）的数据库里记着这个版本，却没有对应的迁移。`000169` 会在草稿的改动之上再做一遍同样的改动，得到的结构相同；Diesel 回退到这个版本就会停下：`000169` 的回退步骤运行之后（它会撤销草稿所做的改动），手动删除草稿的那几行（`DELETE FROM public.__diesel_schema_migrations WHERE version IN ('20261128000161', '20261129000163');`），再继续回退。
 
 离线未开始请求的期限由 `queue.event_ttl_ms` 配置，默认 24 小时，范围 1 秒至 30 天，按可信 AS 入站时间计时，路由重试不延长。发给资源池 Agent 的消息不受此项影响，固定等待 24 小时（见 [Agent 执行的时限](design/hagency-time-limits.md)（英文））。资源池 Agent 的进程已接受却始终没有开始的任务，同样只在这 24 小时内归该进程：此后该进程第一次可能开始它的步骤（任务轮询、该任务的开始请求，或活动租约的续期；活着的进程大约每十秒续期一次）放弃该任务（`cancelled`，时间记在 `hagency_agent_v1.management_shared_work_expiries`），消息显示为已过期（`event_expired`）；那次开始请求以及之后的开始请求都会被拒绝。对有周期的 Agent，周期一换，同样这些步骤也放弃这类任务，消息同样显示为已过期；记录的 `cause` 说明是哪一种（`day` 或 `period`，自迁移 `2026-11-30-000164` 起）。`000164` 的回退删除该列并保留全部记录；只有在服务端已换回此迁移之前的二进制后才能执行，因为本版本没有该列就无法记录它放弃的任务。更早的二进制也能在带有该迁移的数据库上运行，它在周期更换时放弃任务而不留记录，消息随后显示为从未开始。过期请求不能领取、ACK 或开始新的模型/工具动作；已开始任务的已知原结果仍须核验当前权限后结算及发送，unknown 与成本保留不自动释放。设备 poll 必须指定 `bindingId`，只领取明确启动的 Room。发现所有者成员资格或关联失效、傀儡被移除后，撤销受影响 binding 并递增 generation，进入 leaving 并在确认实际退群后 left；重新加入不自动恢复，需显式重新绑定/采纳，旧 dispatch 不复活。发送还核验傀儡当前 `m.room.message` power level；已观测撤权的旧回复不会在恢复权限后自动发送。
 
@@ -209,12 +241,16 @@ leaving，实际 Matrix 退群确认后成为 left。后台也检查 suspended�
 和错误码），这一轮记为失败（`shared_attempt_timeouts_failed`），下一轮再试。
 执行端的尝试轮询也会在自己的事务里先以同样方式放弃该电脑上无消息的进程：放弃失败的
 那个进程以同一行日志记录、单独回滚，轮询继续进行。
-同一轮还会结束这样的资源池消息：它的启动被放弃时进程从未报告过，此后 180 秒内（若电脑之后才
-首次请求重试，则从该请求起 180 秒内）电脑既没有报告这次启动未开始，也没有启动它请求的重试
-（时限规则 3）。这样的消息以"从未开始"（`never_started`）结束；若该 Agent 已应用预算，
-其队列把这一结束记为 `head_changed`，与旧协议已启动的每条消息相同。无论哪种情况，只有在
-该 Agent 能接收新消息时，发送者才会被提示可以再发一次。某条消息结束失败时记入日志
-（`Shared message wait bound failed`，带需求 ID 和错误码），这一轮同样记为失败。
+同一轮还会结束在进程未开始轮次就结束后仍等待电脑的资源池消息（时限规则 3）：启动被放弃时进程
+从未报告过的消息，以及启动时声明其电脑会收回消息的消息。两者都只等待一次、且有界：从进程被放弃起
+180 秒（若电脑之后才首次请求重试，则从该请求起 180 秒）。届时仍在等待电脑的报告、或等待它所请求
+的重试启动的消息就此结束：以"从未开始"（`never_started`）结束；若其启动声明电脑会收回
+消息，则以等待结束（`retry_lapsed`）结束。若其 Agent 已应用预算，则两者都因该预算结束
+（`budget_applied`），其队列把这一结束记为 `head_changed`，与旧协议已启动的每条消息相同。
+无论哪种情况，只有在该 Agent 能接收新消息时，发送者才会被提示可以再发一次。已经结束的消息
+（24 小时已过、被停止、其预留被收回、账本被替换、Agent 的预算队列已记下结束）保留那个结束。
+某条消息结束失败时记入日志（`Shared message wait bound failed`，带需求 ID 和错误码），这一轮
+同样记为失败。
 
 SIGTERM 先停止领取新工作，内部 Matrix listener 继续处理已领取的上传/发送，
 最多排空 35 秒并保存原回执，再优雅停止 HTTP 与 Pasion。Compose 停机宽限为

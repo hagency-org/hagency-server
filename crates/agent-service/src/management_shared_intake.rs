@@ -108,6 +108,27 @@ pub(super) async fn running_revision(db: &mut AsyncPgConnection, id: &str) -> Re
 pub(super) async fn assignment(db: &mut AsyncPgConnection, id: &str) -> Result<Work> {
     sql_query(format!("{WORK} JOIN hagency_agent_v1.management_shared_assignments a ON a.request_id=i.request_id WHERE a.id=$1 AND w.operation='agent.reserve'")).bind::<Text,_>(id).get_result(db).await.map_err(hidden)
 }
+/// Whether the reservation of assignment `id` stands at `now`: the check a new
+/// message meets when it arrives and the polls make before they offer one
+/// (`retainable`). A reservation that is gone or changed does not stand. With
+/// `shared_agent_serves()` in the database it is the one rule of whether an
+/// Agent can serve a new message, which the chat status reads and by which a
+/// message is given back at its process's fence (`demands::release_terms`).
+pub(super) async fn stands(
+    db: &mut AsyncPgConnection,
+    id: &str,
+    server: &str,
+    now: i64,
+) -> Result<bool> {
+    let stands = match assignment(db, id).await {
+        Ok(w) => retainable(db, id, &w, server, now).await,
+        Err(e) => Err(e),
+    };
+    match stands {
+        Err(Error::Conflict(_) | Error::NotFound(_)) => Ok(false),
+        stands => stands,
+    }
+}
 pub(super) async fn member(db: &mut AsyncPgConnection, id: &str) -> Result<Membership> {
     sql_query("SELECT m.binding_id,m.binding_generation,m.room_id,m.space_id,m.puppet_mxid,u.mxid AS manager_mxid,q.pool_contribution_id IS NOT NULL AS pool_agent FROM hagency_agent_v1.shared_room_memberships m JOIN hagency_agent_v1.management_shared_assignments a ON a.id=m.assignment_id JOIN hagency_agent_v1.management_agent_requests q ON q.id=a.request_id JOIN hagency_agent_v1.users u ON u.id=a.manager_user_id WHERE a.id=$1 AND m.binding_id IS NULL AND m.state='matrix_verified'").bind::<Text,_>(id).get_result(db).await.optional()?.ok_or(Error::NotFound("shared_matrix_not_verified"))
 }

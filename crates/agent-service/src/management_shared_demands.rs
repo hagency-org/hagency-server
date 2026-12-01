@@ -163,6 +163,21 @@ async fn block(
         }
         return Ok(());
     }
+    // Once a budget was applied to its Agent, a message v2 had started ends
+    // because of that budget (`budget_applied`), whatever ends it: the status
+    // reads that end from the budget's application on, and the budget's
+    // queue records it as `head_changed` (what every computer keeps of that
+    // queue). Its block says so too, so the message reads one way whichever
+    // record ends it first. One that ended before keeps its own cause.
+    let retired = reason == "head_changed" && started(db, &d.id).await?.is_some() && {
+        let request = intake::assignment(db, &q.assignment_id).await?.request_id;
+        has_applied_budget(db, &request).await?
+    };
+    let payload = if retired {
+        "\"budget_applied\""
+    } else {
+        payload
+    };
     sql_query("INSERT INTO hagency_agent_v1.management_shared_demand_blocks VALUES($1,$2,$3,$4)")
         .bind::<Text, _>(&d.id)
         .bind::<Text, _>(reason)
@@ -173,7 +188,23 @@ async fn block(
     if q.state == "pending" {
         sql_query("UPDATE hagency_agent_v1.management_shared_intake SET state='blocked',reason=$2 WHERE id=$1").bind::<Text,_>(&q.id).bind::<Text,_>(reason).execute(db).await?;
     }
+    // A message given back to the queue that ends is reported, as its
+    // release was: by ids and the block's reason. (A budget block is not an
+    // end: the message goes on when allowance is granted.)
+    if reason == "head_changed" && released(db, &d.id).await? {
+        note_end(&d.id, serde_json::from_str::<String>(payload).ok());
+    }
     Ok(())
+}
+/// Reports the end of a message given back to the queue, by its demand id and
+/// the cause, once the transaction commits.
+fn note_end(demand: &str, reason: Option<String>) {
+    crate::database::after_commit(crate::database::ReofferNote {
+        kind: "ended".into(),
+        demand: Some(demand.into()),
+        reason,
+        ..Default::default()
+    });
 }
 async fn status(db: &mut AsyncPgConnection, d: &Demand) -> Result<SharedDemandStatus> {
     let q = queued(db, &d.intake_id).await?;
@@ -210,29 +241,161 @@ async fn status(db: &mut AsyncPgConnection, d: &Demand) -> Result<SharedDemandSt
         retry,
     })
 }
-/// The status an executor can read. One that does not run retries never sees
-/// `retry_offered` or `retry`: an unbound retry it cannot finish ends the
-/// event as before (head_changed), and a bound one reads as bound.
+/// The status an executor can read. One that does not take messages back
+/// never sees one that was (a downgrade): an unbound message that a process
+/// gave back ends as before (head_changed, `reoffer_unsupported`), whether or
+/// not a retry was opened or started for it. Nor does any executor see one
+/// given back, or with a retry offered, whose sender has recorded that they
+/// sent it again to its Agent (`sent_again`): it ends as if its executor had
+/// not asked for the retry (head_changed, `retry_not_requested`), as the
+/// copy runs instead.
+/// One that does not run retries never sees `retry_offered` or `retry`: an
+/// unbound retry it cannot finish ends the event as before (head_changed,
+/// `retry_unsupported`), and a bound one reads as bound. A status of a
+/// stopped Run is left as it is.
 async fn visible(
     db: &mut AsyncPgConnection,
     d: &Demand,
     retries: bool,
+    reoffers: bool,
 ) -> Result<SharedDemandStatus> {
     let mut s = status(db, d).await?;
-    if retries || s.retry.is_none() {
-        return Ok(s);
-    }
     if s.binding.is_none() && matches!(s.state.as_str(), "retry_offered" | "start_committed") {
-        let q = queued(db, &d.intake_id).await?;
-        let running = sql_query("SELECT EXISTS(SELECT 1 FROM hagency_agent_v1.management_shared_controls c WHERE c.assignment_id=$1 AND c.mode='running' AND c.revision=$2) AS matched")
-            .bind::<Text, _>(&q.assignment_id).bind::<BigInt, _>(q.control_revision).get_result::<Flag>(db).await?.matched;
-        if running {
-            block(db, d, &q, "head_changed", "\"retry_unsupported\"").await?;
-            s = status(db, d).await?;
+        let end = if !reoffers && released(db, &d.id).await? {
+            Some("\"reoffer_unsupported\"")
+        } else if (s.state == "retry_offered" || released(db, &d.id).await?)
+            && sent_again(db, &d.intake_id).await?
+        {
+            Some("\"retry_not_requested\"")
+        } else if !retries && s.retry.is_some() {
+            Some("\"retry_unsupported\"")
+        } else {
+            None
+        };
+        if let Some(payload) = end {
+            let q = queued(db, &d.intake_id).await?;
+            let running = sql_query("SELECT EXISTS(SELECT 1 FROM hagency_agent_v1.management_shared_controls c WHERE c.assignment_id=$1 AND c.mode='running' AND c.revision=$2) AS matched")
+                .bind::<Text, _>(&q.assignment_id).bind::<BigInt, _>(q.control_revision).get_result::<Flag>(db).await?.matched;
+            if running {
+                block(db, d, &q, "head_changed", payload).await?;
+                s = status(db, d).await?;
+            }
         }
     }
-    s.retry = None;
+    if !retries {
+        s.retry = None;
+    }
     Ok(s)
+}
+/// A process gave this demand's message back at its fence.
+async fn released(db: &mut AsyncPgConnection, id: &str) -> Result<bool> {
+    Ok(sql_query("SELECT EXISTS(SELECT 1 FROM hagency_agent_v1.management_shared_demand_released_bindings WHERE demand_id=$1) AS matched")
+        .bind::<Text, _>(id).get_result::<Flag>(db).await?.matched)
+}
+/// The sender of the message of intake `id` has recorded that they sent it
+/// again to its Agent (migration 2026-11-30-000166): a copy is on its way to
+/// the Agent as a new message, so the message itself is never retried. It is
+/// not given back at its process's fence (`release_terms`), and no retry is
+/// opened for it: it ends as if its executor had not asked for one
+/// (`retry_not_requested`). One given back, or with a retry offered, before
+/// the record ends so when it is next read, and its retry's start is refused.
+/// The status offers a copy only of a message that has ended, which none of
+/// these has, so such a record was made outside that offer. The record is
+/// read on the Agent's Matrix ID, as the status reads it.
+async fn sent_again(db: &mut AsyncPgConnection, id: &str) -> Result<bool> {
+    Ok(sql_query("SELECT EXISTS(SELECT 1 FROM hagency_agent_v1.management_shared_intake i \
+        JOIN hagency_agent_v1.management_agent_matrix mx ON mx.assignment_id=i.assignment_id \
+        JOIN hagency_agent_v1.management_shared_sent_again s ON s.room_id=i.event_payload::jsonb->>'room_id' \
+          AND s.event_id=i.event_id AND s.agent_mxid=mx.puppet_mxid AND s.sender_mxid=i.event_payload::jsonb->>'sender_mxid' \
+        WHERE i.id=$1) AS matched")
+        .bind::<Text, _>(id).get_result::<Flag>(db).await?.matched)
+}
+#[derive(QueryableByName)]
+struct Holder {
+    #[diesel(sql_type = Nullable<Text>)]
+    assignment: Option<String>,
+}
+/// Sets the terms on which the database gives back the messages of process
+/// `runtime` that never began, at the fence the caller makes next (migration
+/// 2026-12-01-000169). A message is given back only while its Agent serves by
+/// the one rule the chat status reads, on the reservation the message was
+/// given. The rule has two parts: the database reads its own
+/// (`shared_agent_serves()`), at the time the terms carry, and the service's
+/// part is its check of the reservation (`intake::stands`), which the terms
+/// say held at that time. So the terms are the process, the reservation and
+/// the service's clock, set only while the switch is on, the process holds a
+/// message that its sender has not recorded as sent again to its Agent
+/// (`sent_again`: the copy runs instead), and the reservation stands;
+/// otherwise they are empty, and nothing is given back. A fence that the
+/// service does not make after setting them (a Stop, a withdrawal, a replaced
+/// ledger, all of which end the Agent's service first) gives nothing back. A
+/// failed check gives nothing back either, and never stands in the way of the
+/// fence: the checks run under a savepoint, so one that fails in the database
+/// rolls back alone, and leaves the caller's transaction, which makes the
+/// fence, as it was.
+pub(super) async fn release_terms(
+    db: &mut AsyncPgConnection,
+    runtime: &str,
+    server: &str,
+) -> Result<()> {
+    let checked = crate::database::savepoint(db, async |db: &mut AsyncPgConnection| {
+        checked_terms(db, runtime, server).await
+    })
+    .await;
+    let terms = checked.unwrap_or_else(|error| {
+        tracing::warn!(
+            runtime_id = %runtime,
+            code = %error,
+            "Shared release check failed; nothing is given back"
+        );
+        String::new()
+    });
+    sql_query("SELECT set_config('hagency.shared_release',$1,true)")
+        .bind::<Text, _>(terms)
+        .execute(db)
+        .await?;
+    Ok(())
+}
+/// The terms of `release_terms`, or none (empty) when nothing is given back.
+async fn checked_terms(db: &mut AsyncPgConnection, runtime: &str, server: &str) -> Result<String> {
+    let holder = sql_query(
+        "SELECT (SELECT r.assignment_id FROM hagency_agent_v1.management_shared_runtimes r \
+          WHERE r.id=$1 AND current_setting('hagency.shared_demand_reoffers',true)='on' \
+           AND EXISTS(SELECT 1 FROM hagency_agent_v1.management_shared_demand_bindings b \
+            WHERE b.runtime_id=r.id)) AS assignment",
+    )
+    .bind::<Text, _>(runtime)
+    .get_result::<Holder>(db)
+    .await?
+    .assignment;
+    if let Some(assignment) = holder
+        && !held_sent_again(db, runtime).await?
+    {
+        let now = clock(db).await?;
+        if intake::stands(db, &assignment, server, now).await? {
+            return Ok(format!("{runtime} {assignment} {now}"));
+        }
+    }
+    Ok(String::new())
+}
+/// The message process `runtime` holds was sent again by its sender to its
+/// Agent (`sent_again`): it is not given back.
+async fn held_sent_again(db: &mut AsyncPgConnection, runtime: &str) -> Result<bool> {
+    #[derive(QueryableByName)]
+    struct Held {
+        #[diesel(sql_type = Text)]
+        intake_id: String,
+    }
+    let held = sql_query("SELECT d.intake_id FROM hagency_agent_v1.management_shared_demand_bindings b JOIN hagency_agent_v1.management_shared_demands d ON d.id=b.demand_id WHERE b.runtime_id=$1")
+        .bind::<Text, _>(runtime)
+        .load::<Held>(db)
+        .await?;
+    for h in held {
+        if sent_again(db, &h.intake_id).await? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 async fn authorize(
     db: &mut AsyncPgConnection,
@@ -275,6 +438,41 @@ async fn awaits_first_start(db: &mut AsyncPgConnection, q: &Queued, h: &Runtime)
     }
     Ok(!sql_query("SELECT EXISTS(SELECT 1 FROM hagency_agent_v1.management_shared_demands WHERE intake_id=$1) AS matched")
         .bind::<Text, _>(&q.id)
+        .get_result::<Flag>(db)
+        .await?
+        .matched)
+}
+/// Time-limit rule 3: while the last process holds a message whose turn has
+/// not begun, from a start that said its executor takes messages back, the
+/// next message gets no demand yet. If the process ends first, the message
+/// is taken back and runs first, in the next process; a demand made now
+/// would name a process that is no longer the last one, and could only end
+/// (`head_changed`). Once the turn has begun, or the message has ended, the
+/// next one is offered. Asked only for an executor that takes messages back
+/// while the re-offer is on; an existing demand is left to its own course.
+/// Whether the Agent serves, and whether a budget was applied to it, are
+/// left to the release, which asks them at the fence: asked here, at the
+/// poll, an Agent that serves again by the fence would have its first
+/// message given back and run in the next process, and the next message,
+/// offered meanwhile behind the process that ended, could only end. The
+/// hold lifts once the work begins, or once the fence, a budget, or its
+/// message's 24 hours or its period end it (`cancelled`: the first step of
+/// its process that could begin it gives up work never begun then,
+/// `work::lapse_unbegun`). An Agent with an applied budget is offered
+/// nothing here.
+async fn holds_unbegun_reoffer(
+    db: &mut AsyncPgConnection,
+    q: &Queued,
+    h: &Runtime,
+) -> Result<bool> {
+    Ok(sql_query("SELECT NOT EXISTS(SELECT 1 FROM hagency_agent_v1.management_shared_demands WHERE intake_id=$1) \
+        AND EXISTS(SELECT 1 FROM hagency_agent_v1.management_shared_demand_bindings b \
+          JOIN hagency_agent_v1.management_shared_work w ON w.id=b.work_id \
+          WHERE b.runtime_id=$2 AND w.state IN('queued','acknowledged') AND w.started_at_ms IS NULL AND w.latest_receipt IS NULL \
+            AND NOT EXISTS(SELECT 1 FROM hagency_agent_v1.management_shared_work_refusals x WHERE x.work_id=w.id) \
+            AND hagency_agent_v1.shared_start_reoffers(b.demand_id,b.runtime_id)) AS matched")
+        .bind::<Text, _>(&q.id)
+        .bind::<Text, _>(&h.id)
         .get_result::<Flag>(db)
         .await?
         .matched)
@@ -323,6 +521,11 @@ async fn refresh(
     h: &Runtime,
     now: i64,
 ) -> Result<()> {
+    // A message has one end, its first: one that no longer waits (its time,
+    // a Stop, a fence of its reservation, a replaced ledger or the budget's
+    // queue ended it) keeps that end, and every end below is written only
+    // onto a message that still waits (the database refuses a block of any
+    // other).
     if q.state != "pending" || binding(db, &d.id).await?.is_some() {
         return Ok(());
     }
@@ -335,49 +538,67 @@ async fn refresh(
     if h.id != expected {
         return block(db, d, q, "head_changed", "\"head_changed\"").await;
     }
-    if s.is_none() || h.state != "stopped" {
+    let Some(s) = s else { return Ok(()) };
+    if h.state != "stopped" {
         return Ok(());
     }
-    // A retry the executor asked for waits for its start. An attempt that
-    // never reported a process, stopped by the time bound, waits for the
-    // executor's evidence: not_started may still retry its event, and only
-    // the executor can prove it (ADR-193 amendment). Both waits are bounded,
-    // once per message, so that a message never waits for an executor that
-    // does not come back (`timeouts::STOPPED_WAIT_MS`).
-    if retries::offered(db, &d.id).await?.is_some()
-        || (h.process_digest.is_none()
-            && h.activity_epoch == 0
-            && attempts::latest_evidence(db, &h.id, None).await?.is_none())
-    {
+    // The message waits for its executor: for the start of a retry it asked
+    // for; for an executor that takes messages back (time-limit rule 3),
+    // whether or not the attempt had reported a process, for its evidence
+    // that the process stopped, with which it may ask for the event to be
+    // retried; and for an attempt that never reported a process, stopped by
+    // the time bound, for the executor's evidence: not_started may still
+    // retry its event, and only the executor can prove it (ADR-193
+    // amendment). It is one wait, bounded once per message, so that a
+    // message never waits for an executor that does not come back
+    // (`timeouts::STOPPED_WAIT_MS`).
+    let waits = retries::offered(db, &d.id).await?.is_some()
+        || if s.reoffers {
+            timeouts::awaiting_evidence(db, h).await?
+        } else {
+            h.process_digest.is_none()
+                && h.activity_epoch == 0
+                && attempts::latest_evidence(db, &h.id, None).await?.is_none()
+        };
+    if waits {
         if timeouts::wait_over(db, &d.id, now).await? {
             return end_wait(db, d, q).await;
         }
         return Ok(());
     }
-    // Evidence that came without a request to retry ends the event.
-    block(db, d, q, "head_changed", "\"head_changed\"").await
+    // Evidence that came without a request to retry ends the event: the
+    // process had reported, or its executor proved the stop and did not ask
+    // for the retry (`retry_not_requested`).
+    block(db, d, q, "head_changed", "\"retry_not_requested\"").await
 }
 /// End a message whose wait for its executor is over. No turn of it began:
-/// it is not bound to a process, and the one it was started for stopped. It
-/// ends as never started (`never_started`), so its sender may send it again,
-/// unless a budget was applied to its Agent since: then it ends as every
-/// message the earlier protocol had started when the budget was applied
-/// (`head_changed`), which its status has read since then and the budget's
-/// queue records as it moves on. So it reads one way whichever record ends
-/// it first.
+/// it is not bound to a process, the one it was started for stopped, and
+/// work of it that a process gave back had not begun there. Its cause names
+/// the case refresh waited in: a message whose latest start said that its
+/// executor takes messages back ends by its wait (`retry_lapsed`), given
+/// back or not; any other waited for the evidence of an attempt that never
+/// reported a process, or for a retry asked for with it, and ends as never
+/// started (`never_started`). Either way its sender may send it again. Once
+/// a budget was applied to its Agent, it ends as every message the earlier
+/// protocol had started when the budget was applied (`budget_applied`, see
+/// block), which its status has read since then and the budget's queue
+/// records as it moves on.
 async fn end_wait(db: &mut AsyncPgConnection, d: &Demand, q: &Queued) -> Result<()> {
-    let w = intake::assignment(db, &q.assignment_id).await?;
-    let payload = if has_applied_budget(db, &w.request_id).await? {
-        "\"head_changed\""
+    let reoffers = retries::latest_start(db, &d.id)
+        .await?
+        .is_some_and(|s| s.reoffers);
+    let cause = if reoffers {
+        "\"retry_lapsed\""
     } else {
         "\"never_started\""
     };
-    block(db, d, q, "head_changed", payload).await
+    block(db, d, q, "head_changed", cause).await
 }
 /// What the next poll would record for demand `id`, once its wait for its
 /// executor is over (`timeouts::wait_over`, checked again in refresh in
-/// this transaction): the time limits of its intake first, as the poll
-/// applies them, then its end. The queue then moves on.
+/// this transaction): the ends of its intake first, as the poll applies
+/// them (its time limits, and the end that a budget applied since it was
+/// started gives it), then its end. The queue then moves on.
 pub(super) async fn lapse(db: &mut AsyncPgConnection, id: &str, now: i64) -> Result<()> {
     let d = load(db, id).await?;
     let q = queued(db, &d.intake_id).await?;
@@ -389,10 +610,13 @@ pub(super) async fn lapse(db: &mut AsyncPgConnection, id: &str, now: i64) -> Res
     refresh(db, &d, &q, &h, now).await
 }
 /// The time bound stopped `runtime` without a work binding. If it reported a
-/// process, end the demand that started it now (as a later poll would). A v2
-/// attempt that never did keeps its demand for the executor's evidence, a
-/// bounded time (see refresh): only that evidence may retry the event. Only
-/// a still-current, unbound, unblocked demand changes.
+/// process, end the demand that started it now (as a later poll would), unless
+/// that start said its executor takes messages back: such a demand waits for
+/// the executor's evidence, a bounded time (see refresh). A v2 attempt that
+/// never reported a process keeps its demand for the executor's evidence, a
+/// bounded time too: only that evidence may retry the event. A budget demand
+/// has no retry and ends now. Only a still-current, unbound, unblocked demand
+/// changes.
 ///
 /// The ends a poll would record now are recorded first, as a stop records
 /// them, so that a message whose end the chat status already reads (its 24
@@ -405,16 +629,15 @@ pub(super) async fn lapse(db: &mut AsyncPgConnection, id: &str, now: i64) -> Res
 /// where those ends leave a message blocked on allowance as it is, the end
 /// the chat status works out for it is kept (`budget::worked_out_end`).
 pub(super) async fn interrupt(db: &mut AsyncPgConnection, runtime: &str) -> Result<()> {
-    let recorded = db
-        .transaction::<_, Error, _>(async |db: &mut AsyncPgConnection| {
-            let now = clock(db).await?;
-            let a = sql_query("SELECT assignment_id AS id FROM hagency_agent_v1.management_shared_runtimes WHERE id=$1")
-                .bind::<Text, _>(runtime)
-                .get_result::<Id>(db)
-                .await?;
-            intake::expire(db, &a.id, now).await.map(|_| ())
-        })
-        .await;
+    let recorded = crate::database::savepoint(db, async |db: &mut AsyncPgConnection| {
+        let now = clock(db).await?;
+        let a = sql_query("SELECT assignment_id AS id FROM hagency_agent_v1.management_shared_runtimes WHERE id=$1")
+            .bind::<Text, _>(runtime)
+            .get_result::<Id>(db)
+            .await?;
+        intake::expire(db, &a.id, now).await.map(|_| ())
+    })
+    .await;
     if let Err(error) = recorded {
         tracing::warn!(
             runtime_id = %runtime,
@@ -422,7 +645,7 @@ pub(super) async fn interrupt(db: &mut AsyncPgConnection, runtime: &str) -> Resu
             "The time bound ends a message before the ends a poll would record were recorded"
         );
     }
-    let v2 = sql_query("SELECT s.demand_id AS id FROM (SELECT demand_id,runtime_id FROM hagency_agent_v1.management_shared_demand_starts UNION ALL SELECT demand_id,runtime_id FROM hagency_agent_v1.management_shared_demand_retry_starts) s JOIN hagency_agent_v1.management_shared_demands d ON d.id=s.demand_id JOIN hagency_agent_v1.management_shared_intake q ON q.id=d.intake_id JOIN hagency_agent_v1.management_shared_runtimes r ON r.id=s.runtime_id WHERE s.runtime_id=$1 AND (r.process_digest IS NOT NULL OR r.activity_epoch>0) AND q.state='pending' AND NOT EXISTS(SELECT 1 FROM hagency_agent_v1.management_shared_demand_bindings b WHERE b.demand_id=d.id) AND NOT EXISTS(SELECT 1 FROM hagency_agent_v1.management_shared_demand_blocks k WHERE k.demand_id=d.id) AND EXISTS(SELECT 1 FROM hagency_agent_v1.management_shared_controls c WHERE c.assignment_id=q.assignment_id AND c.mode='running' AND c.revision=q.control_revision)")
+    let v2 = sql_query("SELECT s.demand_id AS id FROM (SELECT demand_id,runtime_id FROM hagency_agent_v1.management_shared_demand_starts UNION ALL SELECT demand_id,runtime_id FROM hagency_agent_v1.management_shared_demand_retry_starts) s JOIN hagency_agent_v1.management_shared_demands d ON d.id=s.demand_id JOIN hagency_agent_v1.management_shared_intake q ON q.id=d.intake_id JOIN hagency_agent_v1.management_shared_runtimes r ON r.id=s.runtime_id WHERE s.runtime_id=$1 AND (r.process_digest IS NOT NULL OR r.activity_epoch>0) AND NOT hagency_agent_v1.shared_start_reoffers(s.demand_id,s.runtime_id) AND q.state='pending' AND NOT EXISTS(SELECT 1 FROM hagency_agent_v1.management_shared_demand_bindings b WHERE b.demand_id=d.id) AND NOT EXISTS(SELECT 1 FROM hagency_agent_v1.management_shared_demand_blocks k WHERE k.demand_id=d.id) AND EXISTS(SELECT 1 FROM hagency_agent_v1.management_shared_controls c WHERE c.assignment_id=q.assignment_id AND c.mode='running' AND c.revision=q.control_revision)")
         .bind::<Text, _>(runtime)
         .get_result::<Id>(db)
         .await
@@ -430,7 +653,7 @@ pub(super) async fn interrupt(db: &mut AsyncPgConnection, runtime: &str) -> Resu
     if let Some(id) = v2 {
         let d = load(db, &id.id).await?;
         let q = queued(db, &d.intake_id).await?;
-        block(db, &d, &q, "head_changed", "\"head_changed\"").await?;
+        block(db, &d, &q, "head_changed", "\"time_bound_stopped\"").await?;
     }
     let v3 = sql_query("SELECT s.demand_id AS id FROM hagency_agent_v1.management_shared_budget_demand_starts s WHERE s.runtime_id=$1 AND NOT EXISTS(SELECT 1 FROM hagency_agent_v1.management_shared_budget_demand_bindings b WHERE b.demand_id=s.demand_id) AND NOT EXISTS(SELECT 1 FROM hagency_agent_v1.management_shared_budget_demand_terminals t WHERE t.demand_id=s.demand_id)")
         .bind::<Text, _>(runtime)
@@ -545,7 +768,7 @@ impl DomainStore {
  if intake::expire(db,&id.id,now).await?.is_none(){continue;}let revision=intake::running_revision(db,&id.id).await?;let Some(q)=oldest(db,&id.id,revision).await? else{continue};let w=match authorize(db,p,&q,&self.server,now,true).await {Ok(w)=>w,Err(Error::Conflict(_)|Error::NotFound(_))=>continue,Err(e)=>return Err(e)};
  // So is one whose calendar is read, but whose pool grant no longer reads
  // its period (the rules of its zone changed): its start would be refused.
- if !intake::steps_validate(&id.id,&w,&self.server)?{continue;}let Some(h)=head(db,&id.id).await? else{continue};if runtime_version(&h)?==3 || has_applied_budget(db,&w.request_id).await? || awaits_first_start(db,&q,&h).await? {continue;}let d=ensure(db,&q,&h).await?;refresh(db,&d,&q,&h,now).await?;if status(db,&d).await?.state!="offered" && started(db,&d.id).await?.is_none(){continue}let c:ManagedAgentReserveCommand=decode(&w.payload)?;if known(db,&id.id).await?>=c.requested_tokens && started(db,&d.id).await?.is_none(){block(db,&d,&q,"budget_blocked",r#"{"reason":"budget_blocked","source":"known_consumption_exhausted"}"#).await?;}let value=visible(db,&d,input.retries).await?;if matches!(value.state.as_str(),"offered"|"start_committed"|"retry_offered"){found=Some(value);break}}
+ if !intake::steps_validate(&id.id,&w,&self.server)?{continue;}let Some(h)=head(db,&id.id).await? else{continue};if runtime_version(&h)?==3 || has_applied_budget(db,&w.request_id).await? || awaits_first_start(db,&q,&h).await? || (policy.shared_demand_reoffers() && input.reoffers && holds_unbegun_reoffer(db,&q,&h).await?) {continue;}let d=ensure(db,&q,&h).await?;refresh(db,&d,&q,&h,now).await?;if status(db,&d).await?.state!="offered" && started(db,&d.id).await?.is_none(){continue}let c:ManagedAgentReserveCommand=decode(&w.payload)?;if known(db,&id.id).await?>=c.requested_tokens && started(db,&d.id).await?.is_none(){block(db,&d,&q,"budget_blocked",r#"{"reason":"budget_blocked","source":"known_consumption_exhausted"}"#).await?;}let value=visible(db,&d,input.retries,input.reoffers).await?;if matches!(value.state.as_str(),"offered"|"start_committed"|"retry_offered"){found=Some(value);break}}
  record_discovery(db,p,false).await?;
  Ok(SharedDemandPoll{demand:found,next_after:after})
  }).await
@@ -568,7 +791,7 @@ impl DomainStore {
                     return Err(Error::Conflict("shared_demand_changed"));
                 }
                 intake::expire(db, &q.assignment_id, now).await?;
-                visible(db, &d, input.retries).await
+                visible(db, &d, input.retries, input.reoffers).await
             })
             .await
     }
@@ -695,6 +918,38 @@ pub(super) async fn promote(
     Ok(())
 }
 
+/// Why a start of `d`'s event would be refused now, if it would be: a budget
+/// was applied to the Agent (its messages then run under the budget
+/// protocol), or the event is no longer the next waiting one of the current
+/// period, or it was given back, or has a retry offered, and was sent again
+/// (`sent_again`; its next read ends it). A retry is opened only where its
+/// start would be accepted.
+async fn start_refusal(
+    db: &mut AsyncPgConnection,
+    d: &Demand,
+    q: &Queued,
+    w: &Work,
+    now: i64,
+) -> Result<Option<&'static str>> {
+    if has_applied_budget(db, &w.request_id).await? {
+        return Ok(Some("shared_budget_execution_required"));
+    }
+    // A message whose wait for its executor is over gets no new attempt
+    // (`timeouts::STOPPED_WAIT_MS`): it ends at the next read or sweep.
+    if q.state != "pending"
+        || q.expires_at_ms <= now
+        || oldest(db, &q.assignment_id, q.control_revision)
+            .await?
+            .is_none_or(|v| v.id != q.id)
+        || binding(db, &d.id).await?.is_some()
+        || timeouts::wait_over(db, &d.id, now).await?
+        || (released(db, &d.id).await? || retries::offered(db, &d.id).await?.is_some())
+            && sent_again(db, &d.intake_id).await?
+    {
+        return Ok(Some("shared_demand_not_current"));
+    }
+    Ok(None)
+}
 /// Whether a budget change was applied to the Agent of request `id`. Applied
 /// results are permanent (migration 2026-11-19-000122).
 pub(super) async fn has_applied_budget(db: &mut AsyncPgConnection, id: &str) -> Result<bool> {
