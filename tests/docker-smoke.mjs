@@ -8,7 +8,7 @@ import {tmpdir} from 'node:os';
 import {join,resolve} from 'node:path';
 import {createServer} from 'node:http';
 import {once} from 'node:events';
-import {randomBytes} from 'node:crypto';
+import {randomBytes,createHash} from 'node:crypto';
 import {oauth} from './fixtures/pasion-auth.mjs';
 const image=process.env.HAGENCY_TEST_IMAGE??'hagency-server:owner-appservice-v1';
 const imageInfo=JSON.parse(execFileSync('docker',['image','inspect',image],{encoding:'utf8'}))[0];
