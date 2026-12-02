@@ -8,7 +8,7 @@ import {tmpdir} from 'node:os';
 import {join,resolve} from 'node:path';
 import {createServer} from 'node:http';
 import {once} from 'node:events';
-import {randomBytes,createHash} from 'node:crypto';
+import {randomBytes} from 'node:crypto';
 import {oauth} from './fixtures/pasion-auth.mjs';
 const image=process.env.HAGENCY_TEST_IMAGE??'hagency-server:owner-appservice-v1';
 const imageInfo=JSON.parse(execFileSync('docker',['image','inspect',image],{encoding:'utf8'}))[0];
@@ -157,34 +157,30 @@ async function exerciseOwner(member,create){
  await deviceCall('leases/release',{lease:reference});
  return device;
 }
-// Hold an actual upload receipt inside the disposable Hagency database, signal
+// Hold an actual reply receipt inside the disposable Hagency database, signal
 // the real container PID 1, then prove its Matrix listener and receipt survive
 // until the bounded drain completes. No mock HTTP server or model is involved.
-async function stopDuringFileReceipt(member,device){
+async function stopDuringReplyReceipt(member,device){
  const native=(path,body)=>api('/hagency/api/v1/execution/'+path,{method:'POST',token:device.token,body});
  await api('/hagency/api/v1/sessions/current/renew',{method:'POST',token:member.session.token,body:{accessToken:member.upstream}});
  const history=(await native('history',{agentId:context.agent.id})).value.history;
  const lease=(await native('leases/acquire',{agentId:context.agent.id,ttlMs:60000,takeover:false,historySnapshot:history.snapshot})).value.lease;
  const reference={agentId:context.agent.id,epoch:lease.epoch};
  const event=(await api('/_matrix/client/v3/rooms/'+encodeURIComponent(context.room)+'/send/m.room.message/docker_shutdown_request',{method:'PUT',token:member.upstream,body:{msgtype:'m.text',body:'Shutdown protocol fixture; no model invocation','m.mentions':{user_ids:[context.agent.puppetMxid]}}})).value.event_id;
- let dispatch;await until(async()=>{const events=(await native('events/poll',{lease:reference,bindingId:context.binding.id,limit:10})).value.events;dispatch=events.find(e=>e.eventId===event);return !!dispatch;},'Shutdown file request AS routing',20);
+ let dispatch;await until(async()=>{const events=(await native('events/poll',{lease:reference,bindingId:context.binding.id,limit:10})).value.events;dispatch=events.find(e=>e.eventId===event);return !!dispatch;},'Shutdown reply request AS routing',20);
  await native('events/ack',{lease:reference,dispatchId:dispatch.id});
  const executionId='docker_exec_shutdown';await native('events/start',{lease:reference,dispatchId:dispatch.id,executionId});
  const witnessed=(await native('history',{agentId:context.agent.id})).value.history.executions.find(e=>e.dispatchId===dispatch.id);assert.ok(witnessed);
  context.executionProofs.push({dispatchId:dispatch.id,executionId,immutableDigest:witnessed.immutableDigest});
- const content=Buffer.from('hello');
- const prepared=(await native('files/prepare',{lease:reference,dispatchId:dispatch.id,executionId,requestId:'shutdown-file',file:{filename:'shutdown.txt',caption:null,bytes:content.length,sha256:createHash('sha256').update(content).digest('hex')}})).value.delivery;
- const target={dispatchId:dispatch.id,executionId,fileId:prepared.id};
- await native('files/chunk',{lease:reference,target,offset:0,data:content.toString('base64').replace(/=+$/,'')});
- sql('hagency',`CREATE FUNCTION hagency_agent_v1.smoke_hold_receipt() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN PERFORM pg_advisory_xact_lock(7729); RETURN NEW; END $$; CREATE TRIGGER smoke_hold_receipt BEFORE UPDATE OF state ON hagency_agent_v1.file_outbox FOR EACH ROW WHEN (OLD.state='uploading' AND NEW.state='uploaded') EXECUTE FUNCTION hagency_agent_v1.smoke_hold_receipt();`);
+ sql('hagency',`CREATE FUNCTION hagency_agent_v1.smoke_hold_receipt() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN PERFORM pg_advisory_xact_lock(7729); RETURN NEW; END $$; CREATE TRIGGER smoke_hold_receipt BEFORE UPDATE OF state ON hagency_agent_v1.reply_outbox FOR EACH ROW WHEN (OLD.state='sending' AND NEW.state='sent') EXECUTE FUNCTION hagency_agent_v1.smoke_hold_receipt();`);
  const holder=spawn('docker',[...composeArgs,'exec','-T','-e','PGAPPNAME=hagency-smoke-receipt-gate','postgres','psql','-U','hagency','-d','hagency','-Atc','SELECT pg_advisory_lock(7729); SELECT pg_sleep(120)'],{stdio:'ignore'});
  const holding=new Promise(resolve=>{holder.once('error',()=>resolve());holder.once('exit',()=>resolve());});
  let released=false;
  const release=async()=>{if(released)return;released=true;sql('hagency',"SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE application_name='hagency-smoke-receipt-gate' AND datname=current_database()");await holding;};
  try{
   await until(()=>sql('hagency',"SELECT count(*) FROM pg_locks l JOIN pg_stat_activity a ON a.pid=l.pid WHERE a.application_name='hagency-smoke-receipt-gate' AND l.locktype='advisory' AND l.granted")==='1','Isolated receipt gate acquired',10);
-  await native('files/queue',{lease:reference,target});
-  await until(()=>sql('hagency',"SELECT count(*) FROM pg_stat_activity WHERE datname=current_database() AND wait_event='advisory' AND application_name!='hagency-smoke-receipt-gate' AND query LIKE 'UPDATE hagency_agent_v1.file_outbox SET state=%' AND position('mxc_url' in query)>0")!=='0'&&sql('hagency',`SELECT state FROM hagency_agent_v1.file_outbox WHERE id=${scalar(prepared.id)}`)==='uploading','Actual upload receipt waiting after Matrix acceptance',15);
+  const reply=(await native('replies',{lease:reference,reply:{dispatchId:dispatch.id,executionId,body:'Docker shutdown reply; no model was invoked'}})).value.reply;
+  await until(()=>sql('hagency',"SELECT count(*) FROM pg_stat_activity WHERE datname=current_database() AND wait_event='advisory' AND application_name!='hagency-smoke-receipt-gate' AND position('reply_outbox' in query)>0 AND position('matrix_event_id' in query)>0")!=='0'&&sql('hagency',`SELECT state FROM hagency_agent_v1.reply_outbox WHERE id=${scalar(reply.id)}`)==='sending','Actual reply receipt waiting after Matrix acceptance',15);
   const container=run('ps','-q','server').trim();
   const stop=runAsync('stop','--timeout','75','server');stop.catch(()=>{});
   await until(async()=>{try{const r=await fetch(base+'/workers-healthz',{signal:AbortSignal.timeout(2000)});return r.status===503&&(await r.json()).workers.stopping===true;}catch{return false;}},'SIGTERM closes new worker admission',10);
@@ -193,9 +189,9 @@ async function stopDuringFileReceipt(member,device){
   await release();await stop;
   const state=JSON.parse(execFileSync('docker',['inspect','--format','{{json .State}}',container],{encoding:'utf8'}));
   assert.equal(state.ExitCode,0,'Graceful SIGTERM must finish without SIGKILL');assert.equal(state.OOMKilled,false);
-  assert.equal(sql('hagency',`SELECT state FROM hagency_agent_v1.file_outbox WHERE id=${scalar(prepared.id)}`),'uploaded','Actual upload receipt must persist before PID 1 exits');
-  sql('hagency','DROP TRIGGER smoke_hold_receipt ON hagency_agent_v1.file_outbox; DROP FUNCTION hagency_agent_v1.smoke_hold_receipt();');
-  console.log('PASS real PID 1 SIGTERM: health becomes stopping, Matrix listener stays available, accepted upload receipt drains, exit 0');
+  assert.equal(sql('hagency',`SELECT state FROM hagency_agent_v1.reply_outbox WHERE id=${scalar(reply.id)}`),'sent','Actual reply receipt must persist before PID 1 exits');
+  sql('hagency','DROP TRIGGER smoke_hold_receipt ON hagency_agent_v1.reply_outbox; DROP FUNCTION hagency_agent_v1.smoke_hold_receipt();');
+  console.log('PASS real PID 1 SIGTERM: health becomes stopping, Matrix listener stays available, accepted reply receipt drains, exit 0');
  }finally{await release();}
 }
 function persistedIdentity(){return run('exec','-T','server','sha256sum','/app/data/agent-appservice.json','/app/data/matrix-signing-key.json','/app/data/pasion-secrets.json').trim();}
@@ -236,7 +232,7 @@ try{
  console.log('PASS three databases, administrator auth, frontend, removed Fleet APIs and private non-root runtime');
  const member=await memberLogin(true);console.log('PASS ordinary member registration resumes native DCR/PKCE without a second login and keeps non-admin privileges');
  const firstDevice=await exerciseOwner(member,true),identity=persistedIdentity();console.log('PASS ordinary owner Space/Room/Agent and actual puppet Matrix reply');
- await stopDuringFileReceipt(member,firstDevice);await writeFile(compose,definition(false));run('up','-d','server');await ready();assert.equal((await fetch(base+'/hagency/api/session',{headers:{Cookie:admin.cookie,Origin:base}})).status,401,'In-memory browser session is not revived after restart');await adminLogin();
+ await stopDuringReplyReceipt(member,firstDevice);await writeFile(compose,definition(false));run('up','-d','server');await ready();assert.equal((await fetch(base+'/hagency/api/session',{headers:{Cookie:admin.cookie,Origin:base}})).status,401,'In-memory browser session is not revived after restart');await adminLogin();
  console.log('PASS restarted mandatory appservice ready and stale browser session rejection');
  assert.equal(persistedIdentity(),identity);assert.deepEqual(await(await fetch(base+'/auth/oauth2/keys.json')).json(),keys);assert.equal(sql('palpo',"SELECT count(*) FROM appservice_registrations WHERE id='hagency_agents_v1'"),'1');
  const secondMember=await memberLogin(false);assert.equal(secondMember.session.userId,member.session.userId);const secondDevice=await exerciseOwner(secondMember,false);assert.equal(secondDevice.deviceId,firstDevice.deviceId);assert.ok(secondDevice.generation>firstDevice.generation);
