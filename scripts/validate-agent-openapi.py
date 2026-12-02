@@ -220,6 +220,11 @@ def validate(doc):
         if 'x-rust-dto' in schema:
             check_rust_schema(schema, schema['x-rust-dto'], name in inputs)
     if 'userBearer' in doc['components']['securitySchemes']:
+        board_types = (ROOT / 'crates/agent-service/src/project_board/types.rs').read_text()
+        capability = re.search(r'pub const CAPABILITY: &str = "([^"]+)";', board_types)
+        snapshot = doc['components']['schemas']['BoardSnapshot']
+        require(capability and snapshot['properties']['capability'].get('const') == capability[1],
+                'board snapshot capability differs from Rust')
         api = (ROOT / 'crates/agent-service/src/api.rs').read_text()
         transport = (ROOT / 'crates/agent-service/src/api_transport.rs').read_text()
         api += (ROOT / 'crates/agent-service/src/api_configuration.rs').read_text()
@@ -339,6 +344,8 @@ class GuardTests(unittest.TestCase):
         self.rejection(lambda d: d['paths']['/hagency/api/v1/execution/files/queue']['post']['requestBody']['content']['application/json'].update(schema={'$ref': '#/components/schemas/Target'}))
     def test_file_response_private_field(self):
         self.rejection(lambda d: d['components']['schemas']['Delivery']['properties'].update(workerToken={'type': 'string'}))
+    def test_board_snapshot_tracks_server_capability(self):
+        self.rejection(lambda d: d['components']['schemas']['BoardSnapshot']['properties']['capability'].update(const='obsolete'))
     def test_missing_board_route(self):
         self.rejection(lambda d: d['paths'].pop('/hagency/api/v1/projects/{projectId}/board'))
     def test_wrong_board_bearer(self):
@@ -385,6 +392,11 @@ class GuardTests(unittest.TestCase):
 
 if __name__ == '__main__':
     try:
+        if len(sys.argv) == 3 and sys.argv[1] == '--check-get-response':
+            doc = json.loads(FILES[0].read_text())
+            schema = doc['paths'][sys.argv[2]]['get']['responses']['200']['content']['application/json']['schema']
+            check_example(doc, schema, json.load(sys.stdin))
+            sys.exit(0)
         for path in FILES:
             count = validate(json.loads(path.read_text()))
             print(f'{path.relative_to(ROOT)}: {count} operations validated')

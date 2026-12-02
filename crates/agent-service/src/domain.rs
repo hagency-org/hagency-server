@@ -1878,8 +1878,8 @@ impl DomainStore {
     /// before exposing project metadata or policy exception lists.
     pub async fn project(&self, p: &Principal, id: &str, now: i64) -> Result<Project> {
         self.db
-            .write_transaction(async move |db: &mut AsyncPgConnection| {
-                Self::authorize(db, p, now).await?;
+            .transaction(async move |db: &mut AsyncPgConnection| {
+                Self::authorize_identity(db, p, now).await?;
 
                 Self::project_db(db, id).await
             })

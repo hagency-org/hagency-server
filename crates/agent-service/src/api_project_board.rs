@@ -11,9 +11,11 @@ use serde::de::DeserializeOwned;
 use serde_json::Value;
 use std::collections::BTreeSet;
 
+pub(crate) const UPLOAD_BODY_LIMIT: usize = 3 * 1024 * 1024;
+
 async fn body<T: DeserializeOwned>(req: &mut Request) -> Result<T> {
     let limit = if req.uri().path().ends_with("/attachments") {
-        3 * 1024 * 1024
+        UPLOAD_BODY_LIMIT
     } else {
         131072
     };

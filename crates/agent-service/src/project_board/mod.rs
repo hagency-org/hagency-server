@@ -443,41 +443,73 @@ impl BoardStore {
         id: &str,
         movement: Option<&Move>,
     ) -> Result<i64> {
+        use diesel::OptionalExtension;
+        #[derive(diesel::QueryableByName)]
+        struct Neighbour {
+            #[diesel(sql_type = Text)]
+            id: String,
+            #[diesel(sql_type = BigInt)]
+            rank: i64,
+        }
+
+        // The caller holds the board row lock. Create and restore also check
+        // the board-wide active-task limit before entering this function.
+        const LANE: &str = "SELECT id, rank FROM hagency_project_v1.tasks
+            WHERE project_id=$1 AND state_key=$2 AND archived_at IS NULL AND id<>$3";
+        let position = movement.map(|m| m.position).unwrap_or_default();
         for attempt in 0..2 {
-            let rows=sql_query("SELECT jsonb_build_object('id',id,'rank',rank) AS value FROM hagency_project_v1.tasks WHERE project_id=$1 AND state_key=$2 AND archived_at IS NULL AND id<>$3 ORDER BY rank,id LIMIT 10001")
-                .bind::<Text,_>(project).bind::<Text,_>(state).bind::<Text,_>(id).load::<Row>(db).await?;
-            if rows.len() > 10000 {
-                return Err(Error::Conflict("board_capacity_exceeded"));
-            }
-            let index = match movement.map(|m| m.position).unwrap_or_default() {
-                Position::Append => rows.len(),
-                Position::Prepend => 0,
-                Position::Between => {
-                    let m = movement.unwrap();
-                    let index = if let Some(before) = &m.before {
-                        rows.iter()
-                            .position(|r| r.value["id"] == *before)
-                            .ok_or(Error::Conflict("board_neighbours_changed"))?
-                    } else {
-                        rows.len()
-                    };
-                    let prev = index
-                        .checked_sub(1)
-                        .map(|i| rows[i].value["id"].as_str().unwrap());
-                    if prev != m.after.as_deref() {
-                        return Err(Error::Conflict("board_neighbours_changed"));
-                    }
-                    index
+            let upper = match (position, movement.and_then(|m| m.before.as_deref())) {
+                (Position::Prepend, _) => sql_query(format!("{LANE} ORDER BY rank,id LIMIT 1"))
+                    .bind::<Text, _>(project)
+                    .bind::<Text, _>(state)
+                    .bind::<Text, _>(id)
+                    .get_result::<Neighbour>(db)
+                    .await
+                    .optional()?,
+                (Position::Between, Some(before)) => {
+                    let anchor = sql_query(format!("{LANE} AND id=$4"))
+                        .bind::<Text, _>(project)
+                        .bind::<Text, _>(state)
+                        .bind::<Text, _>(id)
+                        .bind::<Text, _>(before)
+                        .get_result::<Neighbour>(db)
+                        .await
+                        .optional()?;
+                    Some(anchor.ok_or(Error::Conflict("board_neighbours_changed"))?)
                 }
+                _ => None,
             };
-            let low = index
-                .checked_sub(1)
-                .map(|i| rows[i].value["rank"].as_i64().unwrap())
-                .unwrap_or(0);
-            let high = rows
-                .get(index)
-                .and_then(|r| r.value["rank"].as_i64())
-                .or_else(|| low.checked_add(2048));
+            let lower = if position == Position::Prepend {
+                None
+            } else if let Some(anchor) = &upper {
+                sql_query(format!(
+                    "{LANE} AND (rank,id)<($4,$5) ORDER BY rank DESC,id DESC LIMIT 1"
+                ))
+                .bind::<Text, _>(project)
+                .bind::<Text, _>(state)
+                .bind::<Text, _>(id)
+                .bind::<BigInt, _>(anchor.rank)
+                .bind::<Text, _>(&anchor.id)
+                .get_result::<Neighbour>(db)
+                .await
+                .optional()?
+            } else {
+                sql_query(format!("{LANE} ORDER BY rank DESC,id DESC LIMIT 1"))
+                    .bind::<Text, _>(project)
+                    .bind::<Text, _>(state)
+                    .bind::<Text, _>(id)
+                    .get_result::<Neighbour>(db)
+                    .await
+                    .optional()?
+            };
+            if position == Position::Between
+                && lower.as_ref().map(|n| n.id.as_str())
+                    != movement.and_then(|m| m.after.as_deref())
+            {
+                return Err(Error::Conflict("board_neighbours_changed"));
+            }
+            let low = lower.map_or(0, |n| n.rank);
+            let high = upper.map(|n| n.rank).or_else(|| low.checked_add(2048));
             if let Some(high) = high
                 && high - low > 1
             {
