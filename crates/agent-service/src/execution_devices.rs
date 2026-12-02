@@ -76,7 +76,7 @@ impl DomainStore {
             .device_id
             .as_deref()
             .ok_or(Error::Unauthorized("device_authorization_required"))?;
-        crate::database::retry_crypto_write(|| self.db.write_transaction(async |db:&mut AsyncPgConnection| {
+        self.db.write_transaction(async |db:&mut AsyncPgConnection| {
  Self::authorize(db,p,now).await?;let current=Self::agent_db(db,p,agent).await?;
  if !matches!(current.state.as_str(),"creating"|"active"|"suspended") {return Err(Error::Conflict("agent_retired"));}
  if current.generation!=input.expected_generation {return Err(Error::Conflict("execution_device_changed"));}
@@ -115,6 +115,6 @@ impl DomainStore {
  }?;
  Self::audit(db,p,"agent.execution_device",agent,now).await?;
  Self::agent_db(db,p,agent).await
- })).await
+ }).await
     }
 }

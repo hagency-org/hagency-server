@@ -6,8 +6,6 @@ mod approvals;
 pub(super) mod context;
 #[path = "management_shared_budget_refusals.rs"]
 mod refusals;
-#[path = "management_shared_revisions.rs"]
-pub(crate) mod revisions;
 use diesel::sql_types::Array;
 
 use crate::management_shared_work_types::*;

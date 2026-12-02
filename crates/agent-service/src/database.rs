@@ -29,23 +29,6 @@ pub(crate) async fn require_domain_writer(db: &mut AsyncPgConnection) -> Result<
         Err(Error::Unavailable("domain_writer_busy"))
     }
 }
-/// Authorization writes may race a remote key operation. The trigger has already
-/// aborted the entire DB transaction before we retry. Sleep outside the pool.
-pub(crate) async fn retry_crypto_write<T, F: Future<Output = Result<T>> + Send>(
-    mut operation: impl FnMut() -> F + Send,
-) -> Result<T> {
-    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(16);
-    loop {
-        match operation().await {
-            Err(Error::Unavailable("agent_crypto_in_progress"))
-                if tokio::time::Instant::now() < deadline =>
-            {
-                tokio::time::sleep(std::time::Duration::from_millis(75)).await;
-            }
-            outcome => return outcome,
-        }
-    }
-}
 /// Pool handles never retain a checked-out connection.
 #[derive(Clone)]
 pub(crate) struct Database {

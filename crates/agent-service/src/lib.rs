@@ -6,7 +6,6 @@ mod api_discovery_tests;
 mod api_management;
 mod api_transport;
 pub mod appservice;
-pub mod attachments;
 #[cfg(test)]
 mod configuration_tests;
 pub mod configuration_types;
@@ -15,7 +14,6 @@ mod database;
 mod device_resume_tests;
 pub mod domain;
 mod executor_matrix_device;
-pub mod file_delivery;
 mod migrations;
 mod schema;
 pub use domain::project_board;
@@ -76,11 +74,6 @@ pub enum Error {
 }
 impl From<diesel::result::Error> for Error {
     fn from(error: diesel::result::Error) -> Self {
-        if let diesel::result::Error::DatabaseError(_, info) = &error
-            && info.message() == "agent_crypto_in_progress"
-        {
-            return Self::Unavailable("agent_crypto_in_progress");
-        }
         Self::Database(error)
     }
 }

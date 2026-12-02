@@ -136,25 +136,35 @@ pub(crate) async fn domain(
 
 pub(crate) async fn transport(db: AsyncPgConnection) -> Result<AsyncPgConnection> {
     run(db, SCHEMA_LOCK, |db| {
-        if !matches_schema(db, "SELECT to_regclass('hagency_agent_v1.domain_deployment') IS NOT NULL AS matched")? {
+        if !matches_schema(
+            db,
+            "SELECT to_regclass('hagency_agent_v1.domain_deployment') IS NOT NULL AS matched",
+        )? {
             return Err(Error::Conflict("agent_domain_not_initialized"));
         }
-        if !matches_schema(db, "SELECT version=4 AS matched FROM hagency_agent_v1.domain_deployment WHERE singleton")? {
+        if !matches_schema(
+            db,
+            "SELECT version=4 AS matched FROM hagency_agent_v1.domain_deployment WHERE singleton",
+        )? {
             return Err(Error::Conflict("domain_schema_incompatible"));
         }
         apply(db, TRANSPORT)?;
         for (query, error) in [
-            ("SELECT id,source_digest,event,agent_generation,binding_generation,state FROM hagency_agent_v1.ciphertext_inbox LIMIT 0", "ciphertext_schema_incompatible"),
-            ("SELECT dispatch_id,inbox_id,source_digest,projection,seal_digest FROM hagency_agent_v1.encrypted_dispatches LIMIT 0", "encrypted_admission_schema_incompatible"),
-            ("SELECT id FROM hagency_agent_v1.file_sendable LIMIT 0", "file_delivery_schema_incompatible"),
-            ("SELECT dispatch_id,descriptor,descriptor_digest FROM hagency_agent_v1.event_attachments LIMIT 0", "attachment_schema_incompatible"),
-            ("SELECT id FROM hagency_agent_v1.processing_sendable LIMIT 0", "processing_schema_incompatible"),
-            ("SELECT delivery_epoch FROM hagency_agent_v1.reply_outbox LIMIT 0", "transport_schema_incompatible"),
+            (
+                "SELECT id FROM hagency_agent_v1.processing_sendable LIMIT 0",
+                "processing_schema_incompatible",
+            ),
+            (
+                "SELECT delivery_epoch FROM hagency_agent_v1.reply_outbox LIMIT 0",
+                "transport_schema_incompatible",
+            ),
         ] {
-            db.batch_execute(query).map_err(|_| Error::Conflict(error))?;
+            db.batch_execute(query)
+                .map_err(|_| Error::Conflict(error))?;
         }
         Ok(())
-    }).await
+    })
+    .await
 }
 
 pub(crate) async fn board(db: AsyncPgConnection) -> Result<AsyncPgConnection> {

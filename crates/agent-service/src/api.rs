@@ -136,11 +136,6 @@ impl App {
                 .goal(self.clone())
         };
         Router::new()
-            .push(
-                Router::with_path("hagency/agent-crypto/{**path}")
-                    .hoop(salvo::size_limiter::max_size(131072))
-                    .goal(self.clone()),
-            )
             .push(upload(
                 "hagency/api/v1/projects/{project}/tasks/{task}/attachments",
             ))
@@ -277,94 +272,6 @@ impl App {
             _ => Err(Error::Invalid("unsupported_operation")),
         }
     }
-    async fn crypto_call(&self, req: &mut Request) -> Result<(u16, Value)> {
-        use crate::domain::agent_crypto::{MAX_BYTES, Operation, PREFIX};
-        validate_native_request(req, &self.public)?;
-        let query = req.uri().query().map(str::to_owned);
-        let path = req
-            .uri()
-            .path()
-            .strip_prefix(PREFIX)
-            .ok_or(Error::Invalid("invalid_agent_crypto_request"))?
-            .to_owned();
-        let (agent, remaining) = path
-            .split_once('/')
-            .ok_or(Error::Invalid("invalid_agent_crypto_request"))?;
-        let (generation, tail) = remaining
-            .split_once('/')
-            .ok_or(Error::Invalid("invalid_agent_crypto_request"))?;
-        let parsed = generation
-            .parse::<i64>()
-            .map_err(|_| Error::Invalid("invalid_agent_crypto_request"))?;
-        if parsed < 1 || generation != parsed.to_string() {
-            return Err(Error::Invalid("invalid_agent_crypto_request"));
-        }
-        crate::key(agent)?;
-        let receive = tail == "receive" || tail.starts_with("receive/");
-        let provision =
-            (tail == "provision" || tail == "receive") && req.method() == salvo::http::Method::POST;
-        let operation = if provision {
-            Operation::Provision
-        } else if receive {
-            crate::domain::agent_crypto::receive::route(
-                req.method().as_str(),
-                &format!("/{}", tail.strip_prefix("receive/").unwrap_or_default()),
-            )?
-        } else {
-            Operation::route(req.method().as_str(), &format!("/{tail}"))?
-        };
-        if query.is_some() && !matches!(operation, Operation::ReceiveSync) {
-            return Err(Error::Invalid("invalid_agent_crypto_request"));
-        }
-        let credential = req
-            .headers()
-            .get("authorization")
-            .and_then(|v| v.to_str().ok())
-            .and_then(|v| v.strip_prefix("Bearer "))
-            .ok_or(Error::Unauthorized("authentication_required"))?
-            .to_owned();
-        let p = self.store.authenticate(&credential, now_ms(), true).await?;
-        let payload = req
-            .payload()
-            .await
-            .map_err(|_| Error::Invalid("invalid_agent_crypto_request"))?;
-        if payload.len() > MAX_BYTES {
-            return Err(Error::Invalid("invalid_agent_crypto_request"));
-        }
-        let body = if matches!(operation, Operation::ReceiveSync) {
-            if !payload.is_empty() {
-                return Err(Error::Invalid("invalid_agent_crypto_request"));
-            }
-            crate::domain::agent_crypto::receive::sync_query(query.as_deref())?
-        } else if payload.is_empty() {
-            Value::Null
-        } else {
-            serde_json::from_slice(payload)
-                .map_err(|_| Error::Invalid("invalid_agent_crypto_request"))?
-        };
-        let (domain, _) = self
-            .domain
-            .as_ref()
-            .ok_or(Error::Unavailable("domain_unavailable"))?;
-        let matrix = self
-            .matrix_client
-            .as_ref()
-            .ok_or(Error::Unavailable("matrix_unavailable"))?;
-        let (status, value, device) = domain
-            .crypto_request(matrix, &p, agent, parsed, operation, body)
-            .await?;
-        if provision && (200..300).contains(&status) {
-            let a = domain.agent(&p, agent, now_ms()).await?;
-            if a.generation != parsed || a.execution_device_id != p.device_id {
-                return Err(Error::Conflict("stale_agent_generation"));
-            }
-            return Ok((
-                200,
-                json!({"agentId":agent,"agentGeneration":parsed,"executionDeviceId":p.device_id,"deviceGeneration":p.device_generation,"matrixUserId":a.puppet_mxid,"matrixDeviceId":device,"serverVersions":value["versions"],"homeserver":self.public.join(&format!("{PREFIX}{agent}/{parsed}{}",if receive {"/receive"}else{""})).map_err(|_|Error::Unavailable("invalid_matrix_origin"))?}),
-            ));
-        }
-        Ok((status, value))
-    }
     async fn call(&self, req: &mut Request) -> Result<Value> {
         validate_native_request(req, &self.public)?;
         // Proxies may add X-Forwarded-Host. Ignore it: only the actual Host
@@ -415,37 +322,10 @@ impl App {
             {
                 capabilities.insert(14, "shared-demand-retry-v2");
             }
-            let transport = self.transport.is_some();
-            let transport_matrix = transport && self.matrix_client.is_some();
-            let domain_matrix = self.domain.is_some() && self.matrix_client.is_some();
-            // Only the design that receives encrypted events for personal
-            // Agents is advertised; the other one would never see an event.
-            let inbox = self.transport.as_ref().is_some_and(|t| {
-                t.encrypted_delivery() == crate::transport::EncryptedDelivery::CiphertextInbox
-            });
-            if inbox {
-                capabilities.retain(|c| *c != "agent-e2ee-device-v1");
-            }
             capabilities.extend(
-                transport
-                    .then_some(crate::attachments::CAPABILITY)
+                (self.board_enabled && self.domain.is_some())
+                    .then_some(crate::project_board::CAPABILITY)
                     .into_iter()
-                    .chain(inbox.then_some(crate::transport::ciphertexts::CAPABILITY))
-                    .chain(inbox.then_some(crate::transport::encrypted::CAPABILITY))
-                    .chain(
-                        (inbox && transport_matrix)
-                            .then_some(crate::transport::encrypted_execution::CAPABILITY),
-                    )
-                    .chain(transport_matrix.then_some(crate::file_delivery::CAPABILITY))
-                    .chain(transport.then_some(crate::file_delivery::HISTORY_CAPABILITY))
-                    .chain(domain_matrix.then_some(crate::domain::agent_crypto::CAPABILITY))
-                    .chain(
-                        domain_matrix.then_some(crate::domain::agent_crypto::receive::CAPABILITY),
-                    )
-                    .chain(
-                        (self.board_enabled && self.domain.is_some())
-                            .then_some(crate::project_board::CAPABILITY),
-                    )
                     .chain(
                         self.domain
                             .is_some()
@@ -604,14 +484,7 @@ impl App {
             if path.starts_with("/hagency/api/v1/execution/e2ee-device") {
                 return self.e2ee_device(transport, &principal, &path, req).await;
             }
-            return crate::api_transport::call(
-                transport,
-                gateway,
-                &principal,
-                self.matrix_client.as_ref(),
-                req,
-            )
-            .await;
+            return crate::api_transport::call(transport, gateway, &principal, req).await;
         }
         if let Some((domain, gateway)) = &self.domain
             && let Some(value) = Box::pin(crate::api_management::call(
@@ -1325,25 +1198,6 @@ pub fn now_ms() -> i64 {
 impl App {
     async fn handle(&self, req: &mut Request, res: &mut Response) {
         res.add_header("cache-control", "no-store", true).unwrap();
-        if req
-            .uri()
-            .path()
-            .starts_with(crate::domain::agent_crypto::PREFIX)
-        {
-            match self.crypto_call(req).await {
-                Ok((status, value)) => {
-                    res.status_code(
-                        StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_GATEWAY),
-                    );
-                    res.render(Json(value));
-                }
-                Err(error) => {
-                    res.status_code(StatusCode::from_u16(error.status()).unwrap());
-                    res.render(Json(json!({"errcode":if error.status()==401{"M_UNKNOWN_TOKEN"}else{"M_FORBIDDEN"},"error":error.to_string()})));
-                }
-            }
-            return;
-        }
         match self.call(req).await {
             Ok(value) => {
                 if value["commandState"] == "pending" {
