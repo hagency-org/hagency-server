@@ -726,3 +726,72 @@ async fn exercise(url: &str) {
     server.abort();
     let _ = server.await;
 }
+
+#[tokio::test]
+#[ignore = "requires dedicated PostgreSQL database via HAGENCY_AGENT_TEST_DATABASE_URL"]
+async fn membership_health_recovers_after_failed_shared_room_scans() {
+    let isolated = tokio::task::spawn_blocking(crate::upgrade_tests::IsolatedDatabase::create)
+        .await
+        .unwrap();
+    let url = &isolated.url;
+    let _auth = Store::open(url, "example.test", "https://example.test/auth/")
+        .await
+        .unwrap();
+    let domain = DomainStore::open(url, "example.test", "_hagency_test_")
+        .await
+        .unwrap();
+    let mut db = AsyncPgConnection::establish(url).await.unwrap();
+    db.batch_execute(
+        "ALTER TABLE hagency_agent_v1.shared_agent_rooms RENAME TO unavailable_shared_agent_rooms",
+    )
+    .await
+    .unwrap();
+
+    let gateway = Gateway::new(
+        std::sync::Arc::new(|_| Box::pin(async { Ok(vec![]) })),
+        "@service:example.test".into(),
+    );
+    let matrix = MatrixClient::new(
+        "https://example.test/".parse().unwrap(),
+        "fixture-token".into(),
+        "example.test".into(),
+    )
+    .unwrap();
+    let runtime = WorkerRuntime::default();
+    let worker = start_cleanup_controlled(domain, gateway, matrix, None, runtime.clone());
+    let wait_for = |recovered| {
+        let runtime = runtime.clone();
+        async move {
+            tokio::time::timeout(std::time::Duration::from_secs(15), async {
+                loop {
+                    let health = serde_json::to_value(runtime.health()).unwrap();
+                    let queue = &health["queues"][0];
+                    if queue["name"] == "membership"
+                        && if recovered {
+                            health["healthy"] == true
+                                && queue["consecutiveFailures"] == 0
+                                && queue["error"].is_null()
+                        } else {
+                            health["healthy"] == false
+                                && queue["error"] == "shared_room_candidates_unavailable"
+                        }
+                    {
+                        break;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                }
+            })
+            .await
+            .unwrap();
+        }
+    };
+    wait_for(false).await;
+    db.batch_execute(
+        "ALTER TABLE hagency_agent_v1.unavailable_shared_agent_rooms RENAME TO shared_agent_rooms",
+    )
+    .await
+    .unwrap();
+    wait_for(true).await;
+    runtime.begin_shutdown();
+    worker.await.unwrap();
+}
