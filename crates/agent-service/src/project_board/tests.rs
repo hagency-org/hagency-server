@@ -468,29 +468,55 @@ async fn postgres_board_http_authentication_live_membership_and_typed_payloads()
     assert_eq!(response.status_code, Some(StatusCode::OK));
     let created = response.take_json::<Value>().await.unwrap();
     let id = created["task"]["id"].as_str().unwrap();
-    let mut response = TestClient::get(format!("{root}/board?query=real&label=ui"))
-        .add_header("host", "example.test", true)
-        .bearer_auth(&bob_token)
-        .send(&service)
-        .await;
-    assert_eq!(response.status_code, Some(StatusCode::OK));
-    assert_eq!(
-        response.take_json::<Value>().await.unwrap()["lanes"][0]["total"],
-        1
-    );
+    let selected = format!("{root}/boards/{}", access.project);
+    for (endpoint, schema_path) in [
+        (&root, "/hagency/api/v1/projects/{projectId}/board"),
+        (
+            &selected,
+            "/hagency/api/v1/projects/{projectId}/boards/{boardId}/board",
+        ),
+    ] {
+        let mut response = TestClient::get(format!("{endpoint}/board?query=real&label=ui"))
+            .add_header("host", "example.test", true)
+            .bearer_auth(&bob_token)
+            .send(&service)
+            .await;
+        assert_eq!(response.status_code, Some(StatusCode::OK));
+        let snapshot = response.take_json::<Value>().await.unwrap();
+        assert_eq!(snapshot["lanes"][0]["total"], 1);
+        let mut validator = std::process::Command::new("python3")
+            .arg(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../../scripts/validate-agent-openapi.py"
+            ))
+            .args(["--check-get-response", schema_path])
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        serde_json::to_writer(validator.stdin.take().unwrap(), &snapshot).unwrap();
+        assert!(validator.wait().unwrap().success(), "{schema_path}");
+    }
     let response=TestClient::post(format!("{root}/tasks")).add_header("host","example.test",true).bearer_auth(&alice_token).json(&json!({"idempotencyKey":"forged","state":"todo","fields":{"title":"forged"},"mxid":alice.mxid})).send(&service).await;
     assert_eq!(response.status_code, Some(StatusCode::BAD_REQUEST));
     // Larger than the ordinary API body cap, but within the attachment-only cap.
     use base64::{Engine, engine::general_purpose::STANDARD};
-    let data = STANDARD.encode(vec![42u8; 150_000]);
-    let payload = json!({"idempotencyKey":"http-upload","filename":"fixture.bin","contentType":"application/octet-stream","data":data});
-    let response = TestClient::post(format!("{root}/tasks/{id}/attachments"))
-        .add_header("host", "example.test", true)
-        .bearer_auth(&alice_token)
-        .json(&payload)
-        .send(&service)
-        .await;
-    assert_eq!(response.status_code, Some(StatusCode::OK));
+    for (index, endpoint) in [&root, &selected].into_iter().enumerate() {
+        for (size, expected) in [
+            (256 * 1024, StatusCode::OK),
+            (2 * 1024 * 1024, StatusCode::OK),
+            (2 * 1024 * 1024 + 1, StatusCode::BAD_REQUEST),
+        ] {
+            let data = STANDARD.encode(vec![42u8; size]);
+            let payload = json!({"idempotencyKey":format!("upload-{index}-{size}"),"filename":"fixture.bin","contentType":"application/octet-stream","data":data});
+            let response = TestClient::post(format!("{endpoint}/tasks/{id}/attachments"))
+                .add_header("host", "example.test", true)
+                .bearer_auth(&alice_token)
+                .json(&payload)
+                .send(&service)
+                .await;
+            assert_eq!(response.status_code, Some(expected), "{endpoint} / {size}");
+        }
+    }
     let response = TestClient::post(format!("{root}/tasks/{id}/comments"))
         .add_header("host", "example.test", true)
         .bearer_auth(&alice_token)
@@ -1833,3 +1859,36 @@ async fn postgres_room_default_repair_handles_zero_unlinked_and_new_children_wit
 
 #[path = "quality_tests.rs"]
 mod quality_tests;
+
+#[tokio::test]
+#[ignore = "requires dedicated PostgreSQL database via HAGENCY_AGENT_TEST_DATABASE_URL"]
+async fn project_lookup_is_independent_of_unrelated_writes_and_rechecks_revocation() {
+    let (_auth, domain, alice, _, access) = fixture().await;
+    let (_, _, _, _, other) = fixture().await;
+    let url = std::env::var("HAGENCY_AGENT_TEST_DATABASE_URL").unwrap();
+    let mut writer = AsyncPgConnection::establish(&url).await.unwrap();
+    writer.batch_execute("BEGIN").await.unwrap();
+    assert!(
+        crate::database::try_domain_writer(&mut writer)
+            .await
+            .unwrap()
+    );
+    sql_query("SELECT id FROM hagency_agent_v1.projects WHERE id=$1 FOR UPDATE")
+        .bind::<Text, _>(&other.project)
+        .execute(&mut writer)
+        .await
+        .unwrap();
+    let lookup = || domain.project(&alice, &access.project, crate::api::now_ms());
+    let project = tokio::time::timeout(std::time::Duration::from_secs(2), lookup())
+        .await
+        .expect("unrelated writer must not block project metadata")
+        .unwrap();
+    assert_eq!(project.id, access.project);
+    writer.batch_execute("ROLLBACK").await.unwrap();
+    sql_query("UPDATE hagency_agent_v1.sessions SET revoked=true WHERE id=$1")
+        .bind::<Text, _>(&alice.session_id)
+        .execute(&mut writer)
+        .await
+        .unwrap();
+    assert!(matches!(lookup().await, Err(Error::Unauthorized(_))));
+}

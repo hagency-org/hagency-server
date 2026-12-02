@@ -1053,17 +1053,28 @@ pub(crate) fn start_cleanup_controlled(
                     continue;
                 }
             }
-            if let Ok(ids) = domain.shared_room_candidates(&shared_room_cursor).await {
+            if let Ok(ids) = domain
+                .shared_room_candidates(&shared_room_cursor)
+                .await
+                .inspect_err(|_| ctx.failure("shared_room_candidates_unavailable"))
+            {
                 if ids.is_empty() {
                     shared_room_cursor.clear();
                 }
                 for id in ids {
                     shared_room_cursor = id.clone();
-                    let _ = domain.reconcile_shared_room(&id, &g, &m).await;
+                    let _ = domain
+                        .reconcile_shared_room(&id, &g, &m)
+                        .await
+                        .inspect_err(|error| ctx.observe_error(error));
                 }
             }
-            let _ = domain.revoke_shared_crypto_devices(&m).await;
-            let _ = domain.sweep_managed_runtime().await;
+            if domain.revoke_shared_crypto_devices(&m).await.is_err() {
+                ctx.failure("shared_crypto_revocation_failed");
+            }
+            if domain.sweep_managed_runtime().await.is_err() {
+                ctx.failure("managed_runtime_sweep_failed");
+            }
             // Uncertain shared attempts are time-bounded even with no executor.
             // The sweep logs each attempt it could not stop; the pass fails.
             if domain.sweep_shared_attempt_timeouts().await.is_err() {
@@ -1072,6 +1083,7 @@ pub(crate) fn start_cleanup_controlled(
             if let Ok(ids) = domain
                 .managed_matrix_candidates(&managed_matrix_cursor, 20)
                 .await
+                .inspect_err(|_| ctx.failure("managed_matrix_candidates_unavailable"))
             {
                 if ids.is_empty() {
                     managed_matrix_cursor.clear();
@@ -1080,7 +1092,8 @@ pub(crate) fn start_cleanup_controlled(
                     managed_matrix_cursor = id.clone();
                     let _ = domain
                         .reconcile_managed_agent_matrix(&id, &g, &m, management.as_ref())
-                        .await;
+                        .await
+                        .inspect_err(|error| ctx.observe_error(error));
                 }
             }
             let agents = domain
