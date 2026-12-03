@@ -363,7 +363,7 @@ impl Store {
             stage = "session_renew_lock",
             "Waiting for owner renewal connection"
         );
-        crate::database::retry_crypto_write(|| self.db.write_transaction(async |db| {
+        self.db.write_transaction(async |db| {
 
         tracing::debug!(
             stage = "session_renew_lock",
@@ -426,7 +426,7 @@ impl Store {
                     );
                 }
                 Ok(kept.valid_until_ms)
-        })).await
+        }).await
     }
     pub async fn register_device(
         &self,
@@ -441,7 +441,7 @@ impl Store {
         {
             return Err(Error::Invalid("invalid_device_name"));
         }
-        crate::database::retry_crypto_write(|| self.db.write_transaction(async |db: &mut AsyncPgConnection| {
+        self.db.write_transaction(async |db: &mut AsyncPgConnection| {
 
             let p=Self::principal(db,credential,now,false,true).await?;
             let device_token=secret_token();
@@ -449,46 +449,40 @@ impl Store {
             let device=sql_query("INSERT INTO hagency_agent_v1.devices(id,user_id,installation_id,name,session_id,token_hash,generation) VALUES($1,$2,$3,$4,$5,$6,1) ON CONFLICT(user_id,installation_id) DO UPDATE SET name=EXCLUDED.name,session_id=EXCLUDED.session_id,token_hash=EXCLUDED.token_hash,generation=hagency_agent_v1.devices.generation+1,revoked=false RETURNING id,generation")
                 .bind::<Text,_>(format!("dev_{}",entity_id()?)).bind::<Text,_>(&p.user_id).bind::<Text,_>(&request.installation_id).bind::<Text,_>(request.name.trim()).bind::<Text,_>(&p.session_id).bind::<Text,_>(hash(&device_token)).get_result::<Device>(db).await?;
             Ok(DeviceGrant {device_id:device.id,token:device_token,generation:device.generation,valid_until_ms:p.valid_until_ms})
-        })).await
+        }).await
     }
     pub async fn revoke_device(&self, credential: &str, id: &str, now: i64) -> Result<()> {
         key(id)?;
-        crate::database::retry_crypto_write(|| {
-            self.db
-                .write_transaction(async |db: &mut AsyncPgConnection| {
-                    let p = Self::principal(db, credential, now, false, true).await?;
-                    let changed = {
-                        use crate::schema::agent_tables::devices as q;
-                        let params = (id, &p.user_id);
-                        diesel::update(q::table)
-                            .filter(((q::id).eq(&params.0)).and((q::user_id).eq(&params.1)))
-                            .set((q::revoked.eq(true), q::generation.eq(q::generation + 1)))
-                            .execute(db)
-                            .await
-                    }?;
-                    if changed != 1 {
-                        return Err(Error::Unauthorized("device_not_owned"));
-                    }
-                    Ok(())
-                })
-        })
-        .await
+        self.db
+            .write_transaction(async |db: &mut AsyncPgConnection| {
+                let p = Self::principal(db, credential, now, false, true).await?;
+                let changed = {
+                    use crate::schema::agent_tables::devices as q;
+                    let params = (id, &p.user_id);
+                    diesel::update(q::table)
+                        .filter(((q::id).eq(&params.0)).and((q::user_id).eq(&params.1)))
+                        .set((q::revoked.eq(true), q::generation.eq(q::generation + 1)))
+                        .execute(db)
+                        .await
+                }?;
+                if changed != 1 {
+                    return Err(Error::Unauthorized("device_not_owned"));
+                }
+                Ok(())
+            })
+            .await
     }
     pub async fn sign_out(&self, credential: &str) -> Result<()> {
         // Idempotent even after expiry; revocation closes every device attached to this session.
-        crate::database::retry_crypto_write(|| {
-            self.db
-                .write_transaction(async |db: &mut AsyncPgConnection| {
-                    sql_query(
-                        "UPDATE hagency_agent_v1.sessions SET revoked=true WHERE token_hash=$1",
-                    )
+        self.db
+            .write_transaction(async |db: &mut AsyncPgConnection| {
+                sql_query("UPDATE hagency_agent_v1.sessions SET revoked=true WHERE token_hash=$1")
                     .bind::<Text, _>(hash(credential))
                     .execute(db)
                     .await?;
-                    Ok(())
-                })
-        })
-        .await
+                Ok(())
+            })
+            .await
     }
 }
 

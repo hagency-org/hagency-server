@@ -5,7 +5,6 @@ use serde_json::{Value, json};
 use crate::api::now_ms;
 use crate::appservice::Inbox;
 use crate::gateway::Gateway;
-use crate::management_shared_context_types::{RevisionKind, RoutedRevision};
 use crate::matrix_client::MatrixClient;
 use crate::transport::{RoutedEvent, TransportStore};
 use crate::worker_runtime::{QueueContext, WorkerRuntime};
@@ -56,7 +55,7 @@ pub(crate) fn request_notice_content(
     content
 }
 
-/// Only canonical plaintext text/media events enter the model queue. In particular,
+/// Only canonical plaintext text events enter the model queue. In particular,
 /// HTML-looking mentions and edits do not create prompts. Encrypted events carry
 /// only routing metadata; the executor holding the Agent's room keys reads them.
 pub(crate) fn parse_event(raw: &Value) -> Option<RoutedEvent> {
@@ -65,17 +64,11 @@ pub(crate) fn parse_event(raw: &Value) -> Option<RoutedEvent> {
     }
     if raw["type"] != "m.room.message"
         || raw.get("state_key").is_some()
-        || !matches!(
-            raw["content"]["msgtype"].as_str(),
-            Some("m.text" | "m.file" | "m.image" | "m.audio" | "m.video")
-        )
+        || raw["content"]["msgtype"].as_str() != Some("m.text")
     {
         return None;
     }
     let c = &raw["content"];
-    if c["msgtype"] != "m.text" && crate::attachments::Attachment::from_content(c).is_err() {
-        return None;
-    }
     if c["m.relates_to"]["rel_type"] == "m.replace" {
         return None;
     }
@@ -118,44 +111,6 @@ pub(crate) fn parse_event(raw: &Value) -> Option<RoutedEvent> {
         encrypted: false,
         is_edit: false,
     })
-}
-/// Edits and redactions of earlier plaintext events. They never become prompts
-/// (`parse_event` rejects them); the shared journal retains them so a later
-/// context quotes the latest edit and drops redacted exchanges. Encrypted
-/// edits carry no readable body and are not revisions here.
-pub(crate) fn parse_revision(raw: &Value) -> Option<RoutedRevision> {
-    if raw.get("state_key").is_some() {
-        return None;
-    }
-    let c = &raw["content"];
-    let (target, kind) = if raw["type"] == "m.room.redaction" {
-        // Room versions before 11 carry `redacts` at the top level.
-        let target = c["redacts"].as_str().or_else(|| raw["redacts"].as_str())?;
-        (target, RevisionKind::Redaction)
-    } else if raw["type"] == "m.room.message" && c["m.relates_to"]["rel_type"] == "m.replace" {
-        let new = &c["m.new_content"];
-        if new["msgtype"] != "m.text" {
-            return None;
-        }
-        let body = new["body"].as_str()?;
-        (
-            c["m.relates_to"]["event_id"].as_str()?,
-            RevisionKind::Edit {
-                body: body.to_owned(),
-            },
-        )
-    } else {
-        return None;
-    };
-    let revision = RoutedRevision {
-        revision_event_id: raw["event_id"].as_str()?.to_owned(),
-        room_id: raw["room_id"].as_str()?.to_owned(),
-        target_event_id: target.to_owned(),
-        sender_mxid: raw["sender"].as_str()?.to_owned(),
-        kind,
-    };
-    revision.validate().ok()?;
-    Some(revision)
 }
 /// Matrix keeps `m.relates_to` outside the ciphertext, so the sender, Room and
 /// thread are known here; the body and mentions are not. Edits and annotations
@@ -225,60 +180,20 @@ pub(crate) async fn route_controlled(
             if ctx.stopping() {
                 return Ok(());
             }
-            match t.observe_file_event(raw).await {
-                Ok(true) | Err(Error::Conflict("file_message_changed")) => continue,
-                Ok(false) => {}
-                Err(error) => return Err(error),
-            }
-            if let Some((domain, _)) = shared
-                && let Some(revision) = parse_revision(raw)
-            {
-                match tokio::time::timeout(
-                    std::time::Duration::from_secs(8),
-                    domain.retain_shared_revision(&revision, transaction.received_at_ms),
-                )
-                .await
-                {
-                    Ok(
-                        Ok(())
-                        | Err(Error::Unauthorized(_) | Error::Invalid(_) | Error::Conflict(_)),
-                    ) => (),
-                    _ => retry = true,
-                }
-            }
             // An encrypted event is routed as metadata for the executor that
-            // holds the Agent's Matrix device. Pooled Agents always use that
-            // design; for personal Agents the transport says which design
-            // takes the event, and the ciphertext inbox is the other one.
-            let event = parse_event(raw);
-            let cipher = if raw["type"] == "m.room.encrypted"
-                && t.encrypted_delivery() == crate::transport::EncryptedDelivery::CiphertextInbox
-            {
-                crate::transport::ciphertexts::parse(raw).ok()
-            } else {
-                None
-            };
-            let (event_id, room_id, sender) = if let Some(event) = &event {
-                (
-                    event.event_id.as_str(),
-                    event.room_id.as_str(),
-                    event.sender_mxid.as_str(),
-                )
-            } else if let Some((event, _)) = &cipher {
-                (
-                    event["event_id"].as_str().unwrap(),
-                    event["room_id"].as_str().unwrap(),
-                    event["sender"].as_str().unwrap(),
-                )
-            } else {
+            // holds the Agent's Matrix device.
+            let Some(event) = parse_event(raw) else {
                 continue;
             };
-            if let Some((domain, policy)) = shared
-                && let Some(event) = &event
-            {
+            let (event_id, room_id, sender) = (
+                event.event_id.as_str(),
+                event.room_id.as_str(),
+                event.sender_mxid.as_str(),
+            );
+            if let Some((domain, policy)) = shared {
                 match tokio::time::timeout(
                     std::time::Duration::from_secs(8),
-                    domain.route_shared_event(policy, event, transaction.received_at_ms, g),
+                    domain.route_shared_event(policy, &event, transaction.received_at_ms, g),
                 )
                 .await
                 {
@@ -331,29 +246,16 @@ pub(crate) async fn route_controlled(
                 if ctx.stopping() {
                     return Ok(());
                 }
-                let routed = if cipher.is_some() {
-                    t.ingest_ciphertext(&transaction.id, &scope.binding_id, raw, &f, now_ms())
-                        .await
-                } else if let Some(event) = &event {
-                    t.ingest_routed_attachment_received(
+                let routed = t
+                    .ingest_routed_received(
                         &scope.binding_id,
                         event.clone(),
-                        if event.encrypted || raw["content"]["msgtype"] == "m.text" {
-                            None
-                        } else {
-                            Some(crate::attachments::Attachment::from_content(
-                                &raw["content"],
-                            )?)
-                        },
                         &f,
                         transaction.received_at_ms,
                         now_ms(),
                     )
                     .await
-                    .map(|_| ())
-                } else {
-                    continue;
-                };
+                    .map(|_| ());
                 match routed {
                     // A permanently rejected message cannot block subsequent
                     // transactions. Storage/overload failures retain the intent.
@@ -724,94 +626,6 @@ async fn send_processing_controlled(
     }
     Ok(())
 }
-pub(crate) async fn send_files_controlled(
-    t: &TransportStore,
-    g: &Gateway,
-    m: &MatrixClient,
-    cursor: &mut String,
-    ctx: &QueueContext,
-) -> Result<()> {
-    let mut unavailable_rooms = BTreeSet::new();
-    for candidate in t.file_candidates(cursor).await? {
-        if ctx.stopping() {
-            break;
-        }
-        *cursor = candidate.id.clone();
-        if unavailable_rooms.contains(&candidate.room_id) {
-            continue;
-        }
-        let scope = match t.binding_scope(&candidate.binding_id).await {
-            Ok(s) => s,
-            Err(Error::Unauthorized(_)) => continue,
-            Err(e) => return Err(e),
-        };
-        let facts = match tokio::time::timeout(
-            std::time::Duration::from_secs(8),
-            g.delivery(
-                &candidate.room_id,
-                &scope.space_id,
-                &scope.owner_mxid,
-                &candidate.requester_mxid,
-                &candidate.puppet_mxid,
-            ),
-        )
-        .await
-        {
-            Ok(Ok(f)) => f,
-            _ => {
-                ctx.failure("matrix_state_unavailable");
-                unavailable_rooms.insert(candidate.room_id.clone());
-                continue;
-            }
-        };
-        if ctx.stopping() {
-            break;
-        }
-        let claim = match t
-            .claim_file_guarded(&candidate.id, &facts, now_ms(), Some(ctx.claim_gate()))
-            .await
-        {
-            Ok(c) => c,
-            Err(Error::Unavailable("worker_stopping")) => return Ok(()),
-            Err(Error::Unauthorized(_) | Error::Conflict(_)) => continue,
-            Err(e) => return Err(e),
-        };
-        if let Some(bytes) = claim.bytes {
-            let name = claim.row.upload_filename()?;
-            let uploaded = m.upload_file(&claim.row.puppet_mxid, &name, bytes).await;
-            if uploaded.is_err() {
-                ctx.failure("matrix_upload_unavailable");
-            }
-            t.confirm_file_upload(
-                &claim.row.id,
-                &claim.token,
-                uploaded.as_ref().ok().map(String::as_str),
-                now_ms(),
-            )
-            .await?;
-        } else {
-            let content = claim.row.content()?;
-            let sent = m
-                .send(
-                    &claim.row.puppet_mxid,
-                    &claim.row.room_id,
-                    &format!("hagency-file-{}", claim.row.id),
-                    content,
-                )
-                .await;
-            if sent.is_err() {
-                ctx.failure("matrix_send_unavailable");
-            }
-            t.confirm_file_sent(
-                &claim.row.id,
-                &claim.token,
-                sent.as_ref().ok().map(String::as_str),
-            )
-            .await?;
-        }
-    }
-    Ok(())
-}
 #[cfg(test)]
 pub(crate) async fn route(
     inbox: &Inbox,
@@ -878,19 +692,6 @@ pub(crate) async fn send_processing(
     result
 }
 #[cfg(test)]
-pub(crate) async fn send_files(
-    t: &TransportStore,
-    g: &Gateway,
-    m: &MatrixClient,
-    cursor: &mut String,
-) -> Result<()> {
-    let runtime = WorkerRuntime::default();
-    let ctx = runtime.queue("test");
-    let result = send_files_controlled(t, g, m, cursor, &ctx).await;
-    runtime.begin_shutdown();
-    result
-}
-#[cfg(test)]
 pub(crate) fn start(
     inbox: Inbox,
     t: TransportStore,
@@ -902,17 +703,6 @@ pub(crate) fn start(
     )>,
 ) -> tokio::task::JoinHandle<()> {
     start_shared_controlled(inbox, t, g, m, shared, WorkerRuntime::default())
-}
-/// The personal workers alone, as the file delivery tests start them.
-#[cfg(test)]
-pub(crate) fn start_controlled(
-    inbox: Inbox,
-    t: TransportStore,
-    g: Gateway,
-    m: MatrixClient,
-    control: WorkerRuntime,
-) -> tokio::task::JoinHandle<()> {
-    start_shared_controlled(inbox, t, g, m, None, control)
 }
 /// `shared`: the Domain and management policy when pooled Agents execute here.
 pub(crate) fn start_shared_controlled(
@@ -933,7 +723,6 @@ pub(crate) fn start_shared_controlled(
         let mut pause_cursor = String::new();
         let mut request_cursor = String::new();
         let mut shared_reply_cursor = String::new();
-        let mut file_cursor = String::new();
         // Each durable queue advances on its own clock. A slow Matrix lookup
         // or retry in one queue must not stall intake or another queue's replies.
         // These futures are owned by the parent task, so aborting it drops all
@@ -963,12 +752,6 @@ pub(crate) fn start_shared_controlled(
                 "matrix_device_expiry",
                 ctx,
                 t.revoke_stale_matrix_devices(&m)
-            ),
-            worker_loop!("file_expiry", ctx, t.expire_files(now_ms())),
-            worker_loop!(
-                "files",
-                ctx,
-                send_files_controlled(&t, &g, &m, &mut file_cursor, &ctx)
             ),
             worker_loop!(
                 "routing",
@@ -1072,7 +855,11 @@ pub(crate) fn start_cleanup_controlled(
             if domain.revoke_shared_crypto_devices(&m).await.is_err() {
                 ctx.failure("shared_crypto_revocation_failed");
             }
-            if domain.sweep_managed_runtime().await.is_err() {
+            if management
+                .as_ref()
+                .is_some_and(|p| p.agent_runtime_provisioning())
+                && domain.sweep_managed_runtime().await.is_err()
+            {
                 ctx.failure("managed_runtime_sweep_failed");
             }
             // Uncertain shared attempts are time-bounded even with no executor.
@@ -1395,21 +1182,6 @@ mod tests {
         }
     }
     #[test]
-    fn canonical_media_retains_caption_mentions_and_original_thread() {
-        let mut event = json!({"type":"m.room.message","event_id":"$media","room_id":"!room:x","sender":"@u:x","content":{"msgtype":"m.file","body":"Analyze this\nwith care","url":"mxc://media.test/file","m.mentions":{"user_ids":["@bot:x"]},"m.relates_to":{"rel_type":"m.thread","event_id":"$root"}}});
-        let parsed = parse_event(&event).unwrap();
-        assert_eq!(parsed.body, "Analyze this\nwith care");
-        assert!(parsed.mentioned_mxids.contains("@bot:x"));
-        assert_eq!(parsed.thread_root.as_deref(), Some("$root"));
-        event["content"]["url"] = json!("https://arbitrary.test/file");
-        assert!(parse_event(&event).is_none());
-        event["content"]["url"] = json!("mxc://media.test/file");
-        event["content"]["m.relates_to"]["rel_type"] = json!("m.replace");
-        assert!(parse_event(&event).is_none());
-        event["type"] = json!("m.room.encrypted");
-        assert!(parse_event(&event).is_none());
-    }
-    #[test]
     fn canonical_mentions_and_threads_only() {
         let raw = json!({"type":"m.room.message","event_id":"$e","room_id":"!r:x","sender":"@u:x",
             "content":{"msgtype":"m.text","body":"hello","formatted_body":"<a href=\"https://matrix.to/#/@bot:x\">bot</a>"}});
@@ -1425,44 +1197,6 @@ mod tests {
         let mut encrypted = raw;
         encrypted["type"] = json!("m.room.encrypted");
         assert!(parse_event(&encrypted).is_none());
-    }
-    #[test]
-    fn edits_and_redactions_are_revisions_of_known_events_never_prompts() {
-        let edit = json!({"type":"m.room.message","event_id":"$edit","room_id":"!r:x","sender":"@u:x",
-            "content":{"msgtype":"m.text","body":"* fixed","m.new_content":{"msgtype":"m.text","body":"fixed"},
-            "m.relates_to":{"rel_type":"m.replace","event_id":"$orig"}}});
-        assert!(parse_event(&edit).is_none());
-        let parsed = parse_revision(&edit).unwrap();
-        assert_eq!(parsed.target_event_id, "$orig");
-        assert_eq!(
-            parsed.kind,
-            RevisionKind::Edit {
-                body: "fixed".into()
-            }
-        );
-        let mut notice = edit.clone();
-        notice["content"]["m.new_content"]["msgtype"] = json!("m.notice");
-        assert!(parse_revision(&notice).is_none());
-        let mut encrypted = edit.clone();
-        encrypted["type"] = json!("m.room.encrypted");
-        assert!(parse_revision(&encrypted).is_none() && parse_event(&encrypted).is_none());
-        for redaction in [
-            json!({"type":"m.room.redaction","event_id":"$red","room_id":"!r:x","sender":"@mod:x","content":{"redacts":"$orig","reason":"spam"}}),
-            json!({"type":"m.room.redaction","event_id":"$red","room_id":"!r:x","sender":"@mod:x","redacts":"$orig","content":{}}),
-        ] {
-            assert!(parse_event(&redaction).is_none());
-            let parsed = parse_revision(&redaction).unwrap();
-            assert_eq!(
-                (parsed.target_event_id.as_str(), parsed.kind.clone()),
-                ("$orig", RevisionKind::Redaction)
-            );
-        }
-        let plain = json!({"type":"m.room.message","event_id":"$e","room_id":"!r:x","sender":"@u:x","content":{"msgtype":"m.text","body":"hello"}});
-        assert!(parse_revision(&plain).is_none() && parse_event(&plain).is_some());
-        let mut self_target = edit;
-        self_target["m.relates_to"] = json!({});
-        self_target["content"]["m.relates_to"]["event_id"] = json!("$edit");
-        assert!(parse_revision(&self_target).is_none());
     }
     #[test]
     fn encrypted_events_carry_only_cleartext_routing_metadata() {

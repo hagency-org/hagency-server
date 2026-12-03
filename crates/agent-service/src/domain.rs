@@ -20,8 +20,6 @@ mod discovery;
 #[path = "management.rs"]
 mod management;
 pub use discovery::RoomAgent;
-#[path = "agent_crypto.rs"]
-pub(crate) mod agent_crypto;
 #[path = "execution_configuration.rs"]
 mod execution_configuration;
 #[path = "execution_devices.rs"]
@@ -2423,48 +2421,45 @@ impl DomainStore {
     }
 
     pub async fn retire_agent(&self, p: &Principal, id: &str, now: i64) -> Result<Agent> {
-        crate::database::retry_crypto_write(|| {
-            self.db
-                .write_transaction(async |db: &mut AsyncPgConnection| {
-                    Self::authorize(db, p, now).await?;
-                    let a = Self::agent_db(db, p, id).await?;
-                    if matches!(a.state.as_str(), "retiring" | "retired") {
-                        return Ok(a);
-                    }
+        self.db
+            .write_transaction(async |db: &mut AsyncPgConnection| {
+                Self::authorize(db, p, now).await?;
+                let a = Self::agent_db(db, p, id).await?;
+                if matches!(a.state.as_str(), "retiring" | "retired") {
+                    return Ok(a);
+                }
 
-                    let a = {
-                        use crate::schema::agent_tables::agents as q;
-                        let params = (id,);
-                        diesel::update(q::table)
-                            .filter((q::id).eq(&params.0))
-                            .set((q::state.eq("retiring"), q::generation.eq(q::generation + 1)))
-                            .returning(crate::domain::Agent::as_select())
-                            .get_result(db)
-                            .await
-                    }?;
+                let a = {
+                    use crate::schema::agent_tables::agents as q;
+                    let params = (id,);
+                    diesel::update(q::table)
+                        .filter((q::id).eq(&params.0))
+                        .set((q::state.eq("retiring"), q::generation.eq(q::generation + 1)))
+                        .returning(crate::domain::Agent::as_select())
+                        .get_result(db)
+                        .await
+                }?;
 
-                    {
-                        use crate::schema::agent_tables::bindings as q;
-                        let params = (id,);
-                        diesel::update(q::table)
-                            .filter(
-                                ((q::agent_id).eq(&params.0)).and(diesel::dsl::not(
-                                    q::state.eq_any(vec!["left", "revoked"]),
-                                )),
-                            )
-                            .set((
-                                q::state.eq("revoked"),
-                                q::owner_service_paused.eq(false),
-                                q::generation.eq(q::generation + 1),
-                            ))
-                            .execute(db)
-                            .await
-                    }?;
-                    Self::audit(db, p, "agent.retire", id, now).await?;
-                    Ok(a)
-                })
-        })
-        .await
+                {
+                    use crate::schema::agent_tables::bindings as q;
+                    let params = (id,);
+                    diesel::update(q::table)
+                        .filter(
+                            ((q::agent_id).eq(&params.0))
+                                .and(diesel::dsl::not(q::state.eq_any(vec!["left", "revoked"]))),
+                        )
+                        .set((
+                            q::state.eq("revoked"),
+                            q::owner_service_paused.eq(false),
+                            q::generation.eq(q::generation + 1),
+                        ))
+                        .execute(db)
+                        .await
+                }?;
+                Self::audit(db, p, "agent.retire", id, now).await?;
+                Ok(a)
+            })
+            .await
     }
 
     /// Trusted lifecycle worker uses observed departure of the exact puppet; no

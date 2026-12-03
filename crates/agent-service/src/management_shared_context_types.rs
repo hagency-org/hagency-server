@@ -3,7 +3,7 @@ use crate::management_allocation_types::{
     MAX_EXACT, allocation_digest, allocation_encoding, valid_digest,
 };
 use crate::management_shared_execution_types::{
-    MAX_SHARED_REPLY, MAX_SHARED_TEXT, SharedActivityRef, SharedWorkItem, SharedWorkStart,
+    MAX_SHARED_REPLY, SharedActivityRef, SharedWorkItem, SharedWorkStart,
 };
 use crate::{Error, Result, hash, key};
 use serde::{Deserialize, Serialize};
@@ -205,38 +205,4 @@ pub struct SharedWorkInputMode {
     pub mode: String,
     pub context_digest: Option<String>,
     pub input_digest: Option<String>,
-}
-
-/// An edit or redaction of an earlier plaintext event, parsed from a verified
-/// AS transaction. Retained only when it targets a quoted request or sent reply.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum RevisionKind {
-    Edit { body: String },
-    Redaction,
-}
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct RoutedRevision {
-    pub revision_event_id: String,
-    pub room_id: String,
-    pub target_event_id: String,
-    pub sender_mxid: String,
-    pub kind: RevisionKind,
-}
-impl RoutedRevision {
-    pub fn validate(&self) -> Result<()> {
-        if !matrix(&self.revision_event_id, '$')
-            || !matrix(&self.target_event_id, '$')
-            || !matrix(&self.room_id, '!')
-            || !matrix(&self.sender_mxid, '@')
-            || self.revision_event_id == self.target_event_id
-        {
-            return Err(Error::Invalid("invalid_shared_revision"));
-        }
-        if let RevisionKind::Edit { body } = &self.kind
-            && (body.is_empty() || body.len() > MAX_SHARED_TEXT)
-        {
-            return Err(Error::Invalid("invalid_shared_revision"));
-        }
-        Ok(())
-    }
 }

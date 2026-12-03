@@ -16,18 +16,8 @@ use serde::{Deserialize, Serialize};
 use crate::store::Principal;
 use crate::{Error, Result, entity_id, hash, key, secret_token};
 
-#[path = "transport_attachments.rs"]
-mod attachments;
-#[path = "transport_ciphertexts.rs"]
-pub(crate) mod ciphertexts;
 #[path = "transport_e2ee.rs"]
 mod e2ee;
-#[path = "encrypted_dispatches.rs"]
-pub(crate) mod encrypted;
-#[path = "encrypted_execution.rs"]
-pub(crate) mod encrypted_execution;
-#[path = "transport_files.rs"]
-pub(crate) mod files;
 #[path = "transport_history.rs"]
 mod history;
 #[path = "pause_notices.rs"]
@@ -337,23 +327,19 @@ struct Existing {
     #[diesel(sql_type=Text)]
     digest: String,
 }
-/// Which design receives `m.room.encrypted` events for personal Agents. The
-/// two cannot both take the same event: ciphertext kept for the server-brokered
-/// design counts against the owner's queue and nothing else would consume it.
+/// Personal Agent encrypted-event routing: the executor holds the Agent's
+/// Matrix device and decrypts locally.
 #[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum EncryptedDelivery {
     /// The executor holds the Agent's Matrix device and decrypts locally.
     #[default]
     ExecutorDevice,
-    /// The server keeps the ciphertext and brokers the Agent's crypto.
-    CiphertextInbox,
 }
 #[derive(Clone)]
 pub struct TransportStore {
     db: Arc<crate::database::Database>,
     limits: Limits,
-    encrypted_delivery: EncryptedDelivery,
 }
 impl TransportStore {
     /// Initialize only new transport tables in the fixed new-domain database.
@@ -366,15 +352,7 @@ impl TransportStore {
         Ok(Self {
             db: Arc::new(crate::database::Database::business(url)?),
             limits,
-            encrypted_delivery: EncryptedDelivery::default(),
         })
-    }
-    pub fn with_encrypted_delivery(mut self, design: EncryptedDelivery) -> Self {
-        self.encrypted_delivery = design;
-        self
-    }
-    pub fn encrypted_delivery(&self) -> EncryptedDelivery {
-        self.encrypted_delivery
     }
     async fn clock(db: &mut AsyncPgConnection, now: i64) -> Result<i64> {
         Ok(sql_query(
@@ -736,7 +714,6 @@ impl TransportStore {
                 if scope.owner_user_id != p.user_id { return Err(Error::Unauthorized("transport_scope_not_authorized")); }
             }
             observation(&scope, requester, facts, now)?;
-            Self::block_files_observed(db,&scope,requester,facts).await?;
             let room = crate::domain::RoomFacts {
                 owner_direct_valid:facts.owner_direct_valid,
                 owner_mxid: facts.owner_mxid.clone(), room_id: facts.room_id.clone(),
@@ -832,19 +809,7 @@ impl TransportStore {
         received_at_ms: i64,
         now: i64,
     ) -> Result<RouteResult> {
-        self.ingest_routed_attachment_received(binding, event, None, f, received_at_ms, now)
-            .await
-    }
-    pub async fn ingest_routed_attachment_received(
-        &self,
-        binding: &str,
-        event: RoutedEvent,
-        attachment: Option<crate::attachments::Attachment>,
-        f: &DeliveryFacts,
-        received_at_ms: i64,
-        now: i64,
-    ) -> Result<RouteResult> {
-        self.ingest_routed_inner(binding, event, attachment, f, received_at_ms, now, false)
+        self.ingest_routed_inner(binding, event, f, received_at_ms, now, false)
             .await
     }
     /// `confirmed`: the executor holding the Agent's Matrix device has decrypted
@@ -858,23 +823,18 @@ impl TransportStore {
         now: i64,
         confirmed: bool,
     ) -> Result<RouteResult> {
-        self.ingest_routed_inner(binding, event, None, f, received_at_ms, now, confirmed)
+        self.ingest_routed_inner(binding, event, f, received_at_ms, now, confirmed)
             .await
     }
-    #[allow(clippy::too_many_arguments)]
     async fn ingest_routed_inner(
         &self,
         binding: &str,
         event: RoutedEvent,
-        attachment: Option<crate::attachments::Attachment>,
         f: &DeliveryFacts,
         received_at_ms: i64,
         now: i64,
         confirmed: bool,
     ) -> Result<RouteResult> {
-        if let Some(a) = &attachment {
-            a.validate()?;
-        }
         self.observe_delivery_authority(None, binding, &event.sender_mxid, None, f, now)
             .await?;
         key(binding)?;
@@ -895,14 +855,8 @@ impl TransportStore {
         if event.is_edit {
             return Ok(RouteResult::Ignored);
         }
-        let digest = if let Some(a) = &attachment {
-            hash(
-                &serde_json::to_string(&(&event, a))
-                    .map_err(|_| Error::Invalid("invalid_event"))?,
-            )
-        } else {
-            hash(&serde_json::to_string(&event).map_err(|_| Error::Invalid("invalid_event"))?)
-        };
+        let digest =
+            hash(&serde_json::to_string(&event).map_err(|_| Error::Invalid("invalid_event"))?);
         self.db.write_transaction(async |db:&mut AsyncPgConnection| {
             let now=Self::clock(db,now).await?;let scope=Self::scope(db,binding).await?;
             if received_at_ms < 0 { return Err(Error::Invalid("invalid_event_received_time")); }
@@ -937,7 +891,7 @@ impl TransportStore {
             if scope.service_paused {
                 return self.queue_pause_notice(db,&scope,&event,&digest,received_at_ms,now).await;
             }
-            let count=sql_query("SELECT (SELECT count(*) FROM hagency_agent_v1.owner_events WHERE owner_user_id=$1 AND state IN ('pending','offered','acknowledged','running','unknown','encrypted_pending','encrypted_offered','encrypted_acknowledged','encrypted_running','encrypted_unknown'))+(SELECT count(*) FROM hagency_agent_v1.ciphertext_inbox c WHERE c.owner_user_id=$1 AND c.state='pending' AND NOT EXISTS(SELECT 1 FROM hagency_agent_v1.encrypted_dispatches d WHERE d.inbox_id=c.id)) AS total").bind::<Text,_>(&scope.owner_user_id).get_result::<Count>(db).await?;
+            let count=sql_query("SELECT count(*) AS total FROM hagency_agent_v1.owner_events WHERE owner_user_id=$1 AND state IN ('pending','offered','acknowledged','running','unknown','encrypted_pending','encrypted_offered','encrypted_acknowledged','encrypted_running','encrypted_unknown')").bind::<Text,_>(&scope.owner_user_id).get_result::<Count>(db).await?;
             if count.total>=self.limits.max_owner_events {return Err(Error::Unavailable("owner_queue_full"));}
             // A top-level owner DM uses its immutable Room ID as the context key.
             // Explicit Matrix threads and Project messages retain event roots.
@@ -983,24 +937,6 @@ impl TransportStore {
                     .execute(db)
                     .await
             }?;
-            if let Some(a)=&attachment {
-                {
-                    use crate::schema::agent_tables::event_attachments as q;
-                    let params = (
-                        &id,
-                        serde_json::to_value(a).map_err(|_| Error::Invalid("invalid_agent_attachment"))?,
-                        &a.descriptor_digest,
-                    );
-                    diesel::insert_into(q::table)
-                        .values((
-                            q::dispatch_id.eq(&params.0),
-                            q::descriptor.eq(&params.1),
-                            q::descriptor_digest.eq(&params.2),
-                        ))
-                        .execute(db)
-                        .await
-                }?;
-            }
             {
                 use crate::schema::agent_tables::agent_threads as q;
                 let params = (binding, root);
@@ -1022,7 +958,7 @@ impl TransportStore {
         limit: usize,
         now: i64,
     ) -> Result<Vec<EventHeader>> {
-        self.event_candidates_scoped(p, reference, None, false, limit, now)
+        self.event_candidates_scoped(p, reference, None, limit, now)
             .await
     }
     pub async fn event_candidates_for_binding(
@@ -1034,19 +970,7 @@ impl TransportStore {
         now: i64,
     ) -> Result<Vec<EventHeader>> {
         key(binding)?;
-        self.event_candidates_scoped(p, reference, Some(binding), false, limit, now)
-            .await
-    }
-    pub async fn event_candidates_with_attachments(
-        &self,
-        p: &Principal,
-        reference: &LeaseRef,
-        binding: &str,
-        limit: usize,
-        now: i64,
-    ) -> Result<Vec<EventHeader>> {
-        key(binding)?;
-        self.event_candidates_scoped(p, reference, Some(binding), true, limit, now)
+        self.event_candidates_scoped(p, reference, Some(binding), limit, now)
             .await
     }
     async fn event_candidates_scoped(
@@ -1054,7 +978,6 @@ impl TransportStore {
         p: &Principal,
         reference: &LeaseRef,
         binding: Option<&str>,
-        accept_files: bool,
         limit: usize,
         now: i64,
     ) -> Result<Vec<EventHeader>> {
@@ -1070,7 +993,7 @@ impl TransportStore {
                 }
             }
             Self::expire_pending(db,&p.user_id,self.limits.event_ttl_ms,now).await?;
-            Ok(sql_query("SELECT e.id,e.binding_id,e.event_id,e.room_id,e.requester_mxid,e.thread_root FROM hagency_agent_v1.owner_events e JOIN hagency_agent_v1.bindings b ON b.id=e.binding_id WHERE e.owner_user_id=$1 AND e.agent_id=$2 AND e.state IN ('pending','offered','acknowledged') AND e.binding_generation=b.generation AND b.state='active' AND e.created_at_ms>$4 AND ($5::text IS NULL OR e.binding_id=$5) AND ($6 OR NOT EXISTS(SELECT 1 FROM hagency_agent_v1.event_attachments a WHERE a.dispatch_id=e.id)) ORDER BY e.created_at_ms,e.id LIMIT $3").bind::<Text,_>(&p.user_id).bind::<Text,_>(&reference.agent_id).bind::<BigInt,_>(limit as i64).bind::<BigInt,_>(now.saturating_sub(self.limits.event_ttl_ms)).bind::<Nullable<Text>,_>(binding).bind::<Bool,_>(accept_files).load(db).await?)
+            Ok(sql_query("SELECT e.id,e.binding_id,e.event_id,e.room_id,e.requester_mxid,e.thread_root FROM hagency_agent_v1.owner_events e JOIN hagency_agent_v1.bindings b ON b.id=e.binding_id WHERE e.owner_user_id=$1 AND e.agent_id=$2 AND e.state IN ('pending','offered','acknowledged') AND e.binding_generation=b.generation AND b.state='active' AND e.created_at_ms>$4 AND ($5::text IS NULL OR e.binding_id=$5) ORDER BY e.created_at_ms,e.id LIMIT $3").bind::<Text,_>(&p.user_id).bind::<Text,_>(&reference.agent_id).bind::<BigInt,_>(limit as i64).bind::<BigInt,_>(now.saturating_sub(self.limits.event_ttl_ms)).bind::<Nullable<Text>,_>(binding).load(db).await?)
         }).await
     }
     async fn dispatch(db: &mut AsyncPgConnection, p: &Principal, id: &str) -> Result<Dispatch> {
@@ -2035,18 +1958,7 @@ fn observation(scope: &RoutingScope, requester: &str, f: &DeliveryFacts, now: i6
     Ok(())
 }
 fn facts(scope: &RoutingScope, requester: &str, f: &DeliveryFacts, now: i64) -> Result<()> {
-    facts_mode(scope, requester, f, now, false)
-}
-/// `encrypted = true` is the server-brokered ciphertext pipeline. It serves the
-/// owner's own conversation only, so there the requester must be the owner.
-fn facts_mode(
-    scope: &RoutingScope,
-    requester: &str,
-    f: &DeliveryFacts,
-    now: i64,
-    encrypted: bool,
-) -> Result<()> {
-    delivery_facts(scope, requester, f, now, encrypted, encrypted)
+    delivery_facts(scope, requester, f, now, false, false)
 }
 /// The executor holds the Agent's Matrix device, so the Room's own encryption
 /// state is accepted; whoever addressed the Agent there may be the requester.

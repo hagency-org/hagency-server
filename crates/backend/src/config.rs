@@ -488,7 +488,7 @@ mod encrypted_delivery_tests {
     }
 
     #[test]
-    fn personal_encrypted_delivery_defaults_to_executor_and_accepts_brokered_mode() {
+    fn personal_encrypted_delivery_defaults_to_executor_and_rejects_retired_modes() {
         let config = r#"
 listen = "127.0.0.1:8088"
 public_origin = "http://127.0.0.1:8088"
@@ -500,19 +500,21 @@ palpo_config = "palpo.toml"
             default.personal_encrypted_delivery,
             EncryptedDelivery::ExecutorDevice
         );
-        let brokered: HostConfig = toml::from_str(&format!(
-            "{config}personal_encrypted_delivery = \"ciphertext_inbox\"\n"
+        let explicit: HostConfig = toml::from_str(&format!(
+            "{config}personal_encrypted_delivery = \"executor_device\"\n"
         ))
         .unwrap();
         assert_eq!(
-            brokered.personal_encrypted_delivery,
-            EncryptedDelivery::CiphertextInbox
+            explicit.personal_encrypted_delivery,
+            EncryptedDelivery::ExecutorDevice
         );
-        assert!(
-            toml::from_str::<HostConfig>(&format!(
-                "{config}personal_encrypted_delivery = \"invalid\"\n"
-            ))
-            .is_err()
-        );
+        for rejected in ["ciphertext_inbox", "invalid"] {
+            assert!(
+                toml::from_str::<HostConfig>(&format!(
+                    "{config}personal_encrypted_delivery = \"{rejected}\"\n"
+                ))
+                .is_err()
+            );
+        }
     }
 }

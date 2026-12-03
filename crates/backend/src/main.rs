@@ -232,8 +232,7 @@ async fn run() -> anyhow::Result<()> {
                 ..Default::default()
             },
         )
-        .await?
-        .with_encrypted_delivery(conf.personal_encrypted_delivery);
+        .await?;
         let mut app = app
             .with_domain(domain, gateway)
             .with_transport(transport)
