@@ -1006,6 +1006,7 @@ async fn postgres_public_discovery_identifies_hagency_without_granting_authority
             "shared-budget-execution-v1",
             "shared-claude-execution-v1",
             "shared-octos-execution-v1",
+            "shared-antigravity-execution-v1",
             "agent-settlement-v1",
             "contribution-account-v1"
         ])

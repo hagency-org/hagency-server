@@ -18858,7 +18858,8 @@
         "enum": [
           "codex",
           "claude",
-          "octos"
+          "octos",
+          "antigravity"
         ]
       },
       "ConfigurationOperation": {
@@ -22653,7 +22654,7 @@
     }
   },
   "x-source-sha256": {
-    "crates/agent-service/src/api.rs": "ff3730b085dd995e57b8254703893ef864e8fe77f5147a1b3b492fd88b85892a",
+    "crates/agent-service/src/api.rs": "b85c627b8a4346ab48f55b9bd082af651aff9d295c32bc455907b806f4464d91",
     "crates/agent-service/src/api_transport.rs": "6ae8f015419f7d02db2e1dc252e27c24659beab94658264195cff8046c84ddf7",
     "crates/agent-service/src/transport_history.rs": "1d61b13ea345751e23d7d9078acb5c389d1fc8e71a827a25db9ebfb3c389266e",
     "crates/agent-service/src/api_configuration.rs": "300a8bc39ea2de23d653b7492787d7392323cc37c2fb979d6a60c83d6fa6c81f",

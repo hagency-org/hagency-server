@@ -56,7 +56,7 @@ async fn original_runtime(
     assignment: &str,
     server: &str,
 ) -> Result<SharedRuntimeCommand> {
-    let id=sql_query("SELECT id FROM hagency_agent_v1.management_shared_runtimes WHERE assignment_id=$1 AND payload::jsonb->>'version' IN ('1','4','5') AND NOT issuance_void").bind::<Text,_>(assignment).get_result::<Id>(db).await.map_err(hidden)?;
+    let id=sql_query("SELECT id FROM hagency_agent_v1.management_shared_runtimes WHERE assignment_id=$1 AND payload::jsonb->>'version' IN ('1','4','5','6') AND NOT issuance_void").bind::<Text,_>(assignment).get_result::<Id>(db).await.map_err(hidden)?;
     original_command(&runtime(db, &id.id).await?, server)
 }
 async fn recorded(
@@ -363,7 +363,7 @@ impl DomainStore {
         policy: &ManagementPolicy,
         input: ExecutorPollInput,
     ) -> Result<Option<SharedBudgetAttemptDelivery>> {
-        self.poll_shared_budget_attempt_inner(p, policy, input, false, false)
+        self.poll_shared_budget_attempt_inner(p, policy, input, false, false, false)
             .await
     }
     pub async fn poll_shared_budget_attempt_v4(
@@ -372,7 +372,7 @@ impl DomainStore {
         policy: &ManagementPolicy,
         input: ExecutorPollInput,
     ) -> Result<Option<SharedBudgetAttemptDelivery>> {
-        self.poll_shared_budget_attempt_inner(p, policy, input, true, false)
+        self.poll_shared_budget_attempt_inner(p, policy, input, true, false, false)
             .await
     }
     pub async fn poll_shared_budget_attempt_v5(
@@ -381,7 +381,16 @@ impl DomainStore {
         policy: &ManagementPolicy,
         input: ExecutorPollInput,
     ) -> Result<Option<SharedBudgetAttemptDelivery>> {
-        self.poll_shared_budget_attempt_inner(p, policy, input, true, true)
+        self.poll_shared_budget_attempt_inner(p, policy, input, true, true, false)
+            .await
+    }
+    pub async fn poll_shared_budget_attempt_v6(
+        &self,
+        p: &Principal,
+        policy: &ManagementPolicy,
+        input: ExecutorPollInput,
+    ) -> Result<Option<SharedBudgetAttemptDelivery>> {
+        self.poll_shared_budget_attempt_inner(p, policy, input, true, true, true)
             .await
     }
     async fn poll_shared_budget_attempt_inner(
@@ -391,6 +400,7 @@ impl DomainStore {
         input: ExecutorPollInput,
         allow_claude: bool,
         allow_octos: bool,
+        allow_antigravity: bool,
     ) -> Result<Option<SharedBudgetAttemptDelivery>> {
         enabled(policy)?;
         if let Some(id) = &input.after {
@@ -402,7 +412,7 @@ impl DomainStore {
             // A process stop does not acknowledge its work receipt. Recover
             // missing accounting with a history ticket, never execution authority.
             // A time-bound stop stays discoverable until its explicit evidence.
-            let id=sql_query("SELECT r.id FROM hagency_agent_v1.management_shared_runtimes r JOIN hagency_agent_v1.management_shared_assignments a ON a.id=r.assignment_id WHERE r.payload::jsonb->>'version'='3' AND a.executor_owner_user_id=$1 AND a.executor_device_id=$2 AND NOT hagency_agent_v1.executor_ledger_replaced_request(a.request_id) AND (r.payload::jsonb->'originalRuntimeCommand'->>'version'='1' OR ($5 AND r.payload::jsonb->'originalRuntimeCommand'->>'version'='4') OR ($6 AND r.payload::jsonb->'originalRuntimeCommand'->>'version'='5')) AND ((r.state<>'stopped' AND (r.state<>'qualified' OR r.permanent_fence OR r.activity_until_ms<=$4)) OR (r.state='stopped' AND EXISTS(SELECT 1 FROM hagency_agent_v1.management_shared_work w WHERE w.runtime_id=r.id AND w.started_at_ms IS NOT NULL AND w.latest_receipt IS NULL)) OR (r.state='stopped' AND NOT EXISTS(SELECT 1 FROM hagency_agent_v1.management_shared_process_receipts o WHERE o.runtime_id=r.id AND o.payload::jsonb->>'state' IN ('stopped','not_started')))) ORDER BY (r.id<=$3),r.id LIMIT 1").bind::<Text,_>(&p.user_id).bind::<Text,_>(device).bind::<Text,_>(input.after.as_deref().unwrap_or("")).bind::<BigInt,_>(now).bind::<Bool,_>(allow_claude).bind::<Bool,_>(allow_octos).get_result::<Id>(db).await.optional()?;
+            let id=sql_query("SELECT r.id FROM hagency_agent_v1.management_shared_runtimes r JOIN hagency_agent_v1.management_shared_assignments a ON a.id=r.assignment_id WHERE r.payload::jsonb->>'version'='3' AND a.executor_owner_user_id=$1 AND a.executor_device_id=$2 AND NOT hagency_agent_v1.executor_ledger_replaced_request(a.request_id) AND (r.payload::jsonb->'originalRuntimeCommand'->>'version'='1' OR ($5 AND r.payload::jsonb->'originalRuntimeCommand'->>'version'='4') OR ($6 AND r.payload::jsonb->'originalRuntimeCommand'->>'version'='5') OR ($7 AND r.payload::jsonb->'originalRuntimeCommand'->>'version'='6')) AND ((r.state<>'stopped' AND (r.state<>'qualified' OR r.permanent_fence OR r.activity_until_ms<=$4)) OR (r.state='stopped' AND EXISTS(SELECT 1 FROM hagency_agent_v1.management_shared_work w WHERE w.runtime_id=r.id AND w.started_at_ms IS NOT NULL AND w.latest_receipt IS NULL)) OR (r.state='stopped' AND NOT EXISTS(SELECT 1 FROM hagency_agent_v1.management_shared_process_receipts o WHERE o.runtime_id=r.id AND o.payload::jsonb->>'state' IN ('stopped','not_started')))) ORDER BY (r.id<=$3),r.id LIMIT 1").bind::<Text,_>(&p.user_id).bind::<Text,_>(device).bind::<Text,_>(input.after.as_deref().unwrap_or("")).bind::<BigInt,_>(now).bind::<Bool,_>(allow_claude).bind::<Bool,_>(allow_octos).bind::<Bool,_>(allow_antigravity).get_result::<Id>(db).await.optional()?;
             let Some(id)=id else{return Ok(None)};let r=runtime(db,&id.id).await?;Ok(Some(attempt_delivery(db,p,policy,&r,&self.server,false,None).await?))
         }).await
     }

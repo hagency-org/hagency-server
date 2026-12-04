@@ -13,6 +13,10 @@ pub const SHARED_CLAUDE_POLICY: &str = "claude_text_v1";
 /// a Codex or Claude command. Issuance remains separately capability-gated.
 pub const SHARED_OCTOS_CAPABILITY: &str = "hagency.managed_agents.execution.v5";
 pub const SHARED_OCTOS_POLICY: &str = "octos_text_v1";
+/// Antigravity has its own root so an older executor can never interpret it as
+/// a Codex, Claude, or Octos command. Issuance remains separately capability-gated.
+pub const SHARED_ANTIGRAVITY_CAPABILITY: &str = "hagency.managed_agents.execution.v6";
+pub const SHARED_ANTIGRAVITY_POLICY: &str = "antigravity_text_v1";
 pub const MAX_SHARED_TEXT: usize = 4096;
 pub const MAX_SHARED_REPLY: usize = 32 * 1024;
 fn exact(n: i64) -> bool {
@@ -47,6 +51,7 @@ impl SharedRuntimeCommand {
             (1, SHARED_EXECUTION_CAPABILITY, SHARED_TEXT_POLICY) => Ok("codex"),
             (4, SHARED_CLAUDE_CAPABILITY, SHARED_CLAUDE_POLICY) => Ok("claude"),
             (5, SHARED_OCTOS_CAPABILITY, SHARED_OCTOS_POLICY) => Ok("octos"),
+            (6, SHARED_ANTIGRAVITY_CAPABILITY, SHARED_ANTIGRAVITY_POLICY) => Ok("antigravity"),
             _ => Err(invalid()),
         }
     }
@@ -70,6 +75,12 @@ impl SharedRuntimeCommand {
             ("octos", Some("standard"), true) => Ok("octos_tools_standard_web_v1"),
             ("octos", Some("yolo"), false) => Ok("octos_tools_yolo_v1"),
             ("octos", Some("yolo"), true) => Ok("octos_tools_yolo_web_v1"),
+            ("antigravity", None, false) => Ok(SHARED_ANTIGRAVITY_POLICY),
+            ("antigravity", None, true) => Ok("antigravity_text_live_web_v1"),
+            ("antigravity", Some("standard"), false) => Ok("antigravity_tools_standard_v1"),
+            ("antigravity", Some("standard"), true) => Ok("antigravity_tools_standard_web_v1"),
+            ("antigravity", Some("yolo"), false) => Ok("antigravity_tools_yolo_v1"),
+            ("antigravity", Some("yolo"), true) => Ok("antigravity_tools_yolo_web_v1"),
             _ => Err(invalid()),
         }
     }
