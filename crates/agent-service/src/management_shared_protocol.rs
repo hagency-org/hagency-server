@@ -18,7 +18,7 @@ pub(crate) fn worker_route(parts: &[&str]) -> Option<bool> {
         [
             "shared-execution",
             "runtime" | "attempts" | "demands" | "budget-attempts" | "budget-demands",
-            "poll" | "poll-v4" | "poll-v5",
+            "poll" | "poll-v4" | "poll-v5" | "poll-v6",
         ]
         | ["shared-execution", "attempts" | "budget-attempts", "start"]
         | ["shared-execution", "demands" | "budget-demands", _, "start"]
@@ -133,10 +133,12 @@ mod tests {
             "runtime/poll",
             "runtime/poll-v4",
             "runtime/poll-v5",
+            "runtime/poll-v6",
             "attempts/start",
             "demands/d/start",
             "budget-demands/poll-v4",
             "budget-demands/poll-v5",
+            "budget-demands/poll-v6",
             "work/ack",
             "budget-work/ack",
             "work/w/context/start",

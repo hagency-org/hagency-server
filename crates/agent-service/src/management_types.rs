@@ -292,6 +292,7 @@ pub enum Runtime {
     Codex,
     Claude,
     Octos,
+    Antigravity,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
