@@ -52,7 +52,49 @@
 
                  if let Some(ref err) = *error.read() {
                      div { class: "alert alert-critical",
-@@ -211,10 +227,12 @@
+@@ -82,13 +97,17 @@
+                             e.prevent_default();
+                             e.stop_propagation();
+                             let user = username.to_string();
+-                            let em = email.to_string();
++                            let em = email().trim().to_owned();
+                             let ph = phone.to_string();
+                             let pw = new_password.to_string();
+                             let pw2 = new_password_again.to_string();
+
+                             if user.is_empty() {
+                                 error.set(Some("Username is required.".to_owned()));
++                                return;
++                            }
++                            if em.is_empty() {
++                                error.set(Some("Email is required.".to_owned()));
+                                 return;
+                             }
+                             if pw.is_empty() {
+@@ -110,7 +129,7 @@
+                                     "/auth/register",
+                                     serde_json::json!({
+                                         "username": user,
+-                                        "email": if em.is_empty() { serde_json::Value::Null } else { serde_json::Value::String(em) },
++                                        "email": em,
+                                         "phone": if ph.is_empty() { serde_json::Value::Null } else { serde_json::Value::String(ph) },
+                                         "password": pw,
+                                         "password_confirm": pw2,
+@@ -160,10 +179,12 @@
+                         }
+
+                         div { class: "form-field",
+-                            label { class: "form-label", "Email (optional)" }
++                            label { class: "form-label", r#for: "registration-email", "Email (required)" }
+                             input {
+                                 class: "form-input",
++                                id: "registration-email",
+                                 r#type: "email",
++                                required: true,
+                                 autocomplete: "email",
+                                 placeholder: "your@email.com",
+                                 value: "{email}",
+@@ -211,10 +233,12 @@
                      }
                  }
 
