@@ -136,10 +136,16 @@ async fn run() -> anyhow::Result<()> {
         }
     }
     // The new user/device domain uses its own schema and never imports Fleet state.
-    let mut agent_service = if conf.pasion.as_ref().is_some_and(|p| p.delegate_matrix_auth) {
+    let database = conf
+        .pasion
+        .as_ref()
+        .filter(|p| p.delegate_matrix_auth)
+        .map(|_| hagency_agent_service::AgentDatabase::connect(&conf.database_url))
+        .transpose()?;
+    let mut agent_service = if let Some(database) = &database {
         let issuer = conf.public_origin.join("auth/")?;
-        let agent_store = hagency_agent_service::store::Store::open(
-            &conf.database_url,
+        let agent_store = hagency_agent_service::store::Store::open_shared(
+            database,
             conf.matrix.server_name.as_str(),
             issuer.as_str(),
         )
@@ -166,7 +172,7 @@ async fn run() -> anyhow::Result<()> {
     } else {
         None
     };
-    let mut agent_inbox = if agent_service.is_some() {
+    let mut agent_inbox = if let Some(database) = &database {
         let registration = hagency_server::agent_appservice::prepare(&conf).await?;
         if let Some(app) = agent_service.take() {
             agent_service = Some(app.with_matrix_client(
@@ -178,8 +184,8 @@ async fn run() -> anyhow::Result<()> {
             ));
         }
         Some(
-            hagency_agent_service::appservice::Inbox::open(
-                &conf.database_url,
+            hagency_agent_service::appservice::Inbox::open_shared(
+                database,
                 registration.hs_token.clone(),
             )
             .await?
@@ -193,9 +199,9 @@ async fn run() -> anyhow::Result<()> {
         None
     };
     let mut space_kind = None;
-    if let Some(app) = agent_service.take() {
-        let domain = hagency_agent_service::domain::DomainStore::open(
-            &conf.database_url,
+    if let (Some(app), Some(database)) = (agent_service.take(), &database) {
+        let domain = hagency_agent_service::domain::DomainStore::open_shared(
+            database,
             conf.matrix.server_name.as_str(),
             "_hagency_",
         )
@@ -224,8 +230,8 @@ async fn run() -> anyhow::Result<()> {
                 })
             })));
         }
-        let transport = hagency_agent_service::transport::TransportStore::open(
-            &conf.database_url,
+        let transport = hagency_agent_service::transport::TransportStore::open_shared(
+            database,
             hagency_agent_service::transport::Limits {
                 event_ttl_ms: conf.queue.event_ttl_ms,
                 worker_lease_ms: conf.queue.lease_ms,

@@ -493,6 +493,14 @@ impl DomainStore {
     }
     /// Authentication schema must be initialized first. Fixed server identity is never rewritten.
     pub async fn open(url: &str, server: &str, namespace: &str) -> Result<Self> {
+        Self::open_shared(&crate::AgentDatabase::connect(url)?, server, namespace).await
+    }
+    pub async fn open_shared(
+        database: &crate::AgentDatabase,
+        server: &str,
+        namespace: &str,
+    ) -> Result<Self> {
+        let url = database.url.as_str();
         matrix_id(&format!("@service:{server}"), '@')?;
 
         if !namespace.starts_with("_hagency_")
@@ -512,8 +520,8 @@ impl DomainStore {
 
         Ok(Self {
             controller_db: Arc::new(crate::database::DedicatedDatabase::new(db, url)),
-            board: project_board::BoardStore::open(url).await?,
-            db: Arc::new(crate::database::Database::business(url)?),
+            board: project_board::BoardStore::open_with_pool(url, database.store_pool()).await?,
+            db: Arc::new(database.store_pool()),
             server: server.into(),
             namespace: namespace.into(),
         })

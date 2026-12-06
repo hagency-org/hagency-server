@@ -10,6 +10,7 @@ pub mod appservice;
 mod configuration_tests;
 pub mod configuration_types;
 mod database;
+pub use database::AgentDatabase;
 #[cfg(test)]
 mod device_resume_tests;
 pub mod domain;

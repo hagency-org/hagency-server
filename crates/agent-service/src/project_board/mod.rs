@@ -207,9 +207,10 @@ const FILTER: &str = "t.project_id=$1 AND ($2::text IS NULL OR t.state_key=$2) A
 
 impl BoardStore {
     pub async fn open(url: &str) -> Result<Self> {
-        let this = Self {
-            pool: crate::database::Database::connect(url, 4)?,
-        };
+        Self::open_with_pool(url, crate::database::Database::connect(url, 4)?).await
+    }
+    pub(crate) async fn open_with_pool(url: &str, pool: crate::database::Database) -> Result<Self> {
+        let this = Self { pool };
         // Startup upgrades own their session; large legacy upgrades must not
         // occupy a business slot or inherit the 30s request deadline.
         let db = tokio::time::timeout(

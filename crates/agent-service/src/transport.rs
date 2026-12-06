@@ -344,13 +344,17 @@ pub struct TransportStore {
 impl TransportStore {
     /// Initialize only new transport tables in the fixed new-domain database.
     pub async fn open(url: &str, limits: Limits) -> Result<Self> {
+        Self::open_shared(&crate::AgentDatabase::connect(url)?, limits).await
+    }
+    pub async fn open_shared(database: &crate::AgentDatabase, limits: Limits) -> Result<Self> {
+        let url = database.url.as_str();
         limits.validate()?;
         let db = AsyncPgConnection::establish(url)
             .await
             .map_err(|_| Error::Unavailable("database_unavailable"))?;
         crate::migrations::transport(db).await?;
         Ok(Self {
-            db: Arc::new(crate::database::Database::business(url)?),
+            db: Arc::new(database.store_pool()),
             limits,
         })
     }
