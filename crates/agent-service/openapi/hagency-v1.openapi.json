@@ -1468,7 +1468,7 @@
       "get": {
         "operationId": "getOwnedBinding",
         "summary": "getOwnedBinding",
-        "description": "Owner-scoped binding. DELETE records durable leaving intent; Matrix leave is performed by worker.",
+        "description": "Owner-scoped binding. DELETE records durable leaving intent; Matrix leave is performed by worker. Additional pool Agent room bindings (srb_) support owner inspection and departure.",
         "security": [
           {
             "userBearer": []
@@ -1570,7 +1570,7 @@
       "delete": {
         "operationId": "leaveOwnedBinding",
         "summary": "leaveOwnedBinding",
-        "description": "Owner-scoped binding. DELETE records durable leaving intent; Matrix leave is performed by worker.",
+        "description": "Owner-scoped binding. DELETE records durable leaving intent; Matrix leave is performed by worker. Additional pool Agent room bindings (srb_) support owner inspection and departure.",
         "security": [
           {
             "userBearer": []
@@ -1674,7 +1674,7 @@
       "post": {
         "operationId": "pauseOwnedBinding",
         "summary": "pauseOwnedBinding",
-        "description": "Owner controls binding lifecycle. Resume revalidates Matrix membership and service pause state.",
+        "description": "Owner controls binding lifecycle. Resume revalidates Matrix membership and service pause state. Additional pool Agent room bindings (srb_) return 409 shared_room_binding_operation_unsupported for this operation.",
         "security": [
           {
             "userBearer": []
@@ -1779,7 +1779,7 @@
       "post": {
         "operationId": "resumeOwnedBinding",
         "summary": "resumeOwnedBinding",
-        "description": "Owner controls binding lifecycle. Resume revalidates Matrix membership and service pause state.",
+        "description": "Owner controls binding lifecycle. Resume revalidates Matrix membership and service pause state. Additional pool Agent room bindings (srb_) return 409 shared_room_binding_operation_unsupported for this operation.",
         "security": [
           {
             "userBearer": []
@@ -5440,7 +5440,7 @@
       "put": {
         "operationId": "setOwnedBindingReplyPolicy",
         "summary": "Set collaboration Room reply behavior",
-        "description": "Agent owner only; active or suspended project bindings only. This persistent option does not change private-chat behavior or cancel previously admitted requests.",
+        "description": "Agent owner only; active or suspended project bindings only. This persistent option does not change private-chat behavior or cancel previously admitted requests. Additional pool Agent room bindings (srb_) return 409 shared_room_binding_operation_unsupported for this operation.",
         "security": [
           {
             "userBearer": []
