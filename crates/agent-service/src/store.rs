@@ -172,6 +172,12 @@ impl Store {
             issuer: issuer.into(),
         })
     }
+    /// One pooled `SELECT 1` for readiness; reads no table.
+    pub async fn ping(&self) -> Result<()> {
+        self.db
+            .with_connection(async |db| Ok(db.batch_execute("SELECT 1").await?))
+            .await
+    }
     pub async fn sign_in(&self, identity: Identity, now: i64) -> Result<SessionGrant> {
         self.sign_in_with_window(identity, None, now).await
     }

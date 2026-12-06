@@ -156,13 +156,20 @@ async fn run() -> anyhow::Result<()> {
             conf.matrix.server_name.to_string(),
         )?
         .with_authorization_window(conf.identity_window_ms()?)?;
-        Some(hagency_agent_service::api::App::new(
+        let app = hagency_agent_service::api::App::new(
             agent_store,
             verifier,
             conf.public_origin.clone(),
             issuer,
             conf.matrix.server_name.to_string(),
-        ))
+        );
+        // Session creation and renewal introspect through the embedded Pasion.
+        Some(match &pasion {
+            Some(pasion) => {
+                app.with_readiness_check("pasion", hagency_server::pasion::readiness_check(pasion))
+            }
+            None => app,
+        })
     } else {
         None
     };
