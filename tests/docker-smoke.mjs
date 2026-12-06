@@ -199,7 +199,7 @@ let success=false;
 try{
  await writeFile(compose,definition(true));run('up','-d');await ready();
  const serverContainer=run('ps','-q','server').trim();
- await until(()=>execFileSync('docker',['inspect','--format','{{.State.Health.Status}}',serverContainer],{encoding:'utf8'}).trim()==='healthy','Container liveness healthcheck');
+ await until(()=>execFileSync('docker',['inspect','--format','{{.State.Health.Status}}',serverContainer],{encoding:'utf8'}).trim()==='healthy','Container listener healthcheck');
  console.log('PASS fresh mandatory appservice roundtrip and Docker healthy');
  const admin=await adminLogin();
  const tableNames=(db,schema)=>sql(db,`SELECT tablename FROM pg_catalog.pg_tables WHERE schemaname=${scalar(schema)} ORDER BY tablename`).split('\n');

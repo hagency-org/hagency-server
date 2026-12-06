@@ -1150,7 +1150,7 @@
       "get": {
         "operationId": "listVisibleProjects",
         "summary": "listVisibleProjects",
-        "description": "Registered Projects filtered by current Matrix Space visibility. Does not enumerate unadopted Spaces. Names/topics are read from the current Matrix state after live membership checks; a missing name is null.",
+        "description": "Registered Projects filtered by current Matrix Space visibility. Does not enumerate unadopted Spaces. Names/topics are read from the current Matrix state after live membership checks; a missing name is null. Unreadable Spaces are omitted when another candidate can be checked. If every candidate read fails, the endpoint returns 503.",
         "security": [
           {
             "userBearer": []
@@ -17647,7 +17647,7 @@
     }
   },
   "x-source-sha256": {
-    "crates/agent-service/src/api.rs": "d714a3f88ed7661d3ef448d19296ce6f7c4499332de2af2583dec20054f57756",
+    "crates/agent-service/src/api.rs": "734eb298cf7c9943be1d6d93fe63a3cc14795baec9fc8139ed5535c9f018fc82",
     "crates/agent-service/src/api_transport.rs": "d9d48cd8867592033987b40e297e5880f52d174917c2bcb7f07fffbb3a57d093",
     "crates/agent-service/src/transport_history.rs": "1d61b13ea345751e23d7d9078acb5c389d1fc8e71a827a25db9ebfb3c389266e",
     "crates/agent-service/src/api_configuration.rs": "300a8bc39ea2de23d653b7492787d7392323cc37c2fb979d6a60c83d6fa6c81f",
