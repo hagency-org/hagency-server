@@ -23,7 +23,7 @@ pub fn Projects() -> Element {
         div {class:"hg-heading", h1 {"Projects"}
             button {class:"hg-button hg-secondary", onclick:move |_| projects.restart(), "Refresh"}
         }
-        p {class:"hg-note", "Manage registered Spaces, Room access and service restrictions. Create Projects and chat in Hagency Desktop."}
+        p {class:"hg-note", "Manage registered Spaces, Room access and service restrictions. A Project is a registered Matrix Space; Agent resources are allocated from resource pools, not per Project."}
         Notice {message}
         if projects().is_none() {p {role:"status", "Loading Projects…"}}
         if let Some(Err(error))=projects() {p {role:"alert", "{error}"}}
@@ -69,7 +69,7 @@ pub fn Projects() -> Element {
                     Ok(_)=>{message.set("Project registered. Members may connect Agents by default.".into());space.set(String::new());projects.restart();},Err(e)=>message.set(e)
                 }busy.set(false);});
             },
-                p {class:"hg-note", "Requires administration rights in the Space. To create a new Project, use Hagency Desktop."}
+                p {class:"hg-note", "Requires administration rights in the Space. Create the Space in your Matrix client first, then register it here to make it a Project."}
                 label {class:"hg-field", "Space ID" input {class:"hg-input",required:true,value:space(),placeholder:"!space:server",oninput:move |e| space.set(e.value())}}
                 div {class:"hg-actions",button {class:"hg-button",disabled:busy(),r#type:"submit","Register Project"}}
             }

@@ -136,7 +136,8 @@ handover 的安全处理，不初始化旧业务 store。
 
 网页 `/hagency/api/browser/v1` 是封闭 BFF，只允许 Project、Agent、binding 的管理
 操作。服务器从已保存的个人 OAuth grant 获取新服务授权，操作后注销，凭据不返回
-网页；不开放设备执行或通用 HTTP 转发。原生 `/hagency/api/v1` 拒绝 browser
+网页；不开放设备执行或通用 HTTP 转发。创建 Agent 和更换执行设备需要设备凭据，
+只能在 Hagency Desktop 中完成。原生 `/hagency/api/v1` 拒绝 browser
 Cookie/Origin，负责 Pasion proof、设备和执行协议。AS 使用原有 Matrix AS 路由。
 
 网页入口为 `/hagency/projects` 和 `/hagency/agents`。本地 token 配额、模型与工具
