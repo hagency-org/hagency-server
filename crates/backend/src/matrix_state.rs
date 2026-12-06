@@ -159,6 +159,11 @@ impl StateCache {
     }
 }
 
+// Memory stays bounded by the byte budget; the entry limit only has to be large
+// enough that listing a few hundred Spaces does not evict the working set.
+const STATE_CACHE_MAX_ENTRIES: usize = 1024;
+const STATE_CACHE_MAX_BYTES: usize = 32 * 1024 * 1024;
+
 pub fn shared_reader() -> SharedReadState {
     let current: ReadFrame = Arc::new(|room| {
         Box::pin(async move {
@@ -189,7 +194,12 @@ pub fn shared_reader() -> SharedReadState {
             Ok((expected, events))
         })
     });
-    let cache = Arc::new(StateCache::new(current, load, 128, 32 * 1024 * 1024));
+    let cache = Arc::new(StateCache::new(
+        current,
+        load,
+        STATE_CACHE_MAX_ENTRIES,
+        STATE_CACHE_MAX_BYTES,
+    ));
     Arc::new(move |room| {
         let cache = cache.clone();
         Box::pin(async move { cache.read(room).await })

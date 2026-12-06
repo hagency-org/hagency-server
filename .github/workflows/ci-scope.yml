@@ -36,5 +36,8 @@ jobs:
       - name: Test deployment routing
         if: inputs.check_spelling
         run: python3 -m unittest discover -s .github/scripts -p test_ci_scope.py
+      - name: Reject local paths and host names
+        if: inputs.check_spelling
+        run: sh scripts/check-private-paths.sh --all
       - uses: crate-ci/typos@v1.52.2
         if: inputs.check_spelling
