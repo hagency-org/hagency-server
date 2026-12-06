@@ -121,7 +121,7 @@ pub fn Agents() -> Element {
             if let Some(Err(error))=public_agents() {p {role:"alert","{error}"}}
             if let Some(Ok(catalog))=public_agents() {
                 if rows(&catalog,"agents").is_empty() {p {class:"hg-note","No public Agent services are available."}}
-                for (agent_id, agent) in rows(&catalog,"agents").into_iter().map(|agent| (text(&agent, "id"), agent)) {div {class:"hg-stack",key:"{agent_id}",
+                for (agent_id, agent) in keyed_rows(&catalog,"agents","id") {div {class:"hg-stack",key:"{agent_id}",
                     div {class:"hg-heading",strong {{text(&agent,"displayName")}}span {class:"hg-badge","Public service"}if agent["isMine"]==true {span {class:"hg-badge","Mine"}}}
                     p {class:"hg-note",{format!("Creator: {}",text(&agent,"ownerMxid"))}}
                     details {summary {"Matrix identity"}code {{text(&agent,"puppetMxid")}}}
@@ -186,12 +186,12 @@ pub fn Agents() -> Element {
                         if let Some(Err(error))=projects() {p {role:"alert","{error}"}}
                         label {class:"hg-field","Project" select {class:"hg-input",disabled:busy(),value:project(),onchange:move |e| {project.set(e.value());room.set(String::new());command.set(browser_auth::operation_id());},
                             option {value:"","Select a Project"}
-                            for item in rows(&projects().and_then(Result::ok).unwrap_or(Value::Null),"projects") {option {value:text(&item,"id"),{name(&item,"spaceId")}}}
+                            for (project_key, item) in keyed_rows(&projects().and_then(Result::ok).unwrap_or(Value::Null),"projects","id") {option {key:"{project_key}",value:text(&item,"id"),{name(&item,"spaceId")}}}
                         }}
                         if let Some((id,Err(error)))=rooms() {if id==project(){p {role:"alert","{error}"}}}
                         label {class:"hg-field","Room" select {class:"hg-input",disabled:busy()||project().is_empty(),value:room(),onchange:move |e| {room.set(e.value());command.set(browser_auth::operation_id());},
                             option {value:"","Select a registered Room"}
-                            for item in rows(&room_data,"rooms") {option {value:text(&item,"roomId"),{name(&item,"roomId")}}}
+                            for (room_key, item) in keyed_rows(&room_data,"rooms","roomId") {option {key:"{room_key}",value:text(&item,"roomId"),{name(&item,"roomId")}}}
                         }}
                         div {class:"hg-actions",button {class:"hg-button",disabled:busy()||room().is_empty(),r#type:"submit","Add Agent"}}
                     }

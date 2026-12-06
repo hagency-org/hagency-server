@@ -4,6 +4,21 @@ use serde_json::Value;
 pub fn rows(value: &Value, key: &str) -> Vec<Value> {
     value[key].as_array().cloned().unwrap_or_default()
 }
+pub fn keyed_rows(value: &Value, list_key: &str, id_key: &str) -> Vec<(String, Value)> {
+    rows(value, list_key)
+        .into_iter()
+        .enumerate()
+        .map(|(index, item)| {
+            let id = text(&item, id_key);
+            let key = if id.is_empty() {
+                format!("row-{index}")
+            } else {
+                id
+            };
+            (key, item)
+        })
+        .collect()
+}
 pub fn text(value: &Value, key: &str) -> String {
     value[key].as_str().unwrap_or("").to_owned()
 }
@@ -90,5 +105,32 @@ mod tests {
         ] {
             assert!(policy(&value).is_err());
         }
+    }
+
+    #[test]
+    fn keyed_rows_preserves_stable_identifier_across_mutable_fields() {
+        let initial = json!({
+            "agents": [
+                {"id": "agt_alpha", "displayName": "Alpha", "isMine": false},
+                {"agentId": "agt_room", "displayName": "Room Bot", "bindingState": "active"}
+            ]
+        });
+        let updated = json!({
+            "agents": [
+                {"id": "agt_alpha", "displayName": "Alpha Renamed", "isMine": true},
+                {"agentId": "agt_room", "displayName": "Room Bot", "bindingState": "suspended"}
+            ]
+        });
+        assert_eq!(
+            keyed_rows(&initial, "agents", "id")[0].0,
+            keyed_rows(&updated, "agents", "id")[0].0
+        );
+        assert_eq!(keyed_rows(&initial, "agents", "id")[0].0, "agt_alpha");
+        assert_eq!(
+            keyed_rows(&initial, "agents", "agentId")[1].0,
+            keyed_rows(&updated, "agents", "agentId")[1].0
+        );
+        assert_eq!(keyed_rows(&initial, "agents", "agentId")[1].0, "agt_room");
+        assert_eq!(keyed_rows(&initial, "agents", "id")[1].0, "row-1");
     }
 }
