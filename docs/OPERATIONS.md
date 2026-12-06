@@ -257,8 +257,9 @@ Hagency Desktop before #304 (0.5.0-rc.19 and every earlier version) reads every 
 
 ## Worker health and shutdown
 
-`/readyz` remains the startup AS-roundtrip latch. Containers use
-`/workers-healthz`, which also requires live queues. Three consecutive failed
+`/readyz` remains the startup AS-roundtrip latch. The image healthcheck uses
+`/healthz` to check the HTTP listener. Monitor `/workers-healthz` separately
+for startup and ongoing queue health. Three consecutive failed
 passes, unexpected queue exit or 60 seconds without activity return 503;
 successful idle passes remain healthy. This measures queue operation and observed
 failures, not active probes of every external dependency. Aggregate responses
