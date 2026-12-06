@@ -1185,18 +1185,21 @@ fn room_query(req: &Request) -> Result<String> {
 /// The candidate list spans every active project, so one unreadable Space must
 /// not take the endpoint down for everyone. A failed read is treated like a
 /// non-member snapshot: the project is omitted (never shown), keeping the
-/// listing fail-closed.
+/// listing fail-closed. If every candidate read fails, report the outage.
 async fn joined_project_views(
     gateway: &crate::gateway::Gateway,
     projects: Vec<crate::domain::Project>,
     actor: &str,
 ) -> Result<Vec<Value>> {
+    let mut failed_reads = 0;
+    let candidate_count = projects.len();
     let mut views = Vec::new();
     for project in projects {
         let metadata = match gateway.member_metadata(&project.space_id, actor).await {
             Ok(Some(metadata)) => metadata,
             Ok(None) => continue,
             Err(error) => {
+                failed_reads += 1;
                 tracing::warn!(
                     project_id = %project.id,
                     space_id = %project.space_id,
@@ -1211,6 +1214,9 @@ async fn joined_project_views(
         value["name"] = metadata["name"].clone();
         value["topic"] = metadata["topic"].clone();
         views.push(value);
+    }
+    if candidate_count > 0 && failed_reads == candidate_count {
+        return Err(Error::Unavailable("matrix_state_unavailable"));
     }
     Ok(views)
 }
@@ -1405,8 +1411,8 @@ mod project_list_tests {
     }
 
     #[tokio::test]
-    async fn project_list_with_only_unreadable_spaces_is_empty_not_an_error() {
-        let views = joined_project_views(
+    async fn project_list_with_only_unreadable_spaces_reports_unavailable() {
+        let error = joined_project_views(
             &gateway(),
             vec![
                 project("p1", "!broken:example.test"),
@@ -1415,7 +1421,28 @@ mod project_list_tests {
             ACTOR,
         )
         .await
-        .unwrap();
-        assert!(views.is_empty());
+        .unwrap_err();
+        assert!(matches!(
+            error,
+            Error::Unavailable("matrix_state_unavailable")
+        ));
+    }
+
+    #[tokio::test]
+    async fn project_list_can_be_empty_when_no_visible_project_is_found() {
+        for candidates in [
+            vec![],
+            vec![
+                project("p1", "!other:example.test"),
+                project("p2", "!broken:example.test"),
+            ],
+        ] {
+            assert!(
+                joined_project_views(&gateway(), candidates, ACTOR)
+                    .await
+                    .unwrap()
+                    .is_empty()
+            );
+        }
     }
 }
