@@ -876,9 +876,10 @@ fn allowed_operation(method: &str, path: &str) -> bool {
         ["devices"] => method == "GET",
         ["agents", "discover"] => method == "GET",
         ["agents", _, "visibility"] => method == "PUT",
-        ["agents", _, "execution-device"] => method == "PUT",
         ["agents", _, "owner-direct"] => method == "GET" || method == "POST",
-        ["agents"] => method == "GET" || method == "POST",
+        // Creating an Agent and moving it to another execution device need the
+        // device credential of Hagency Desktop; a browser session has none.
+        ["agents"] => method == "GET",
         ["agents", _] => method == "GET" || method == "DELETE",
         ["agents", _, "bindings"] => method == "GET" || method == "POST",
         ["agents", _, "pause" | "resume"] => method == "POST",
@@ -929,13 +930,11 @@ mod tests {
                 "projects/p_1/rooms/%21r%3Aserver/clear-service-pause",
             ),
             ("GET", "devices"),
-            ("PUT", "agents/a_1/execution-device"),
             ("PUT", "agents/a_1/visibility"),
             ("GET", "agents/discover"),
             ("GET", "agents/a_1/owner-direct"),
             ("POST", "agents/a_1/owner-direct"),
             ("GET", "agents"),
-            ("POST", "agents"),
             ("PUT", "projects/p_1/creation-policy"),
             ("DELETE", "bindings/b_1"),
             ("POST", "projects/p_1/rooms/adopt"),
@@ -962,6 +961,9 @@ mod tests {
         assert!(!allowed_operation("POST", "agents/a_1/visibility"));
         assert!(!allowed_operation("DELETE", "agents/discover"));
         assert!(!allowed_operation("POST", "agents/a_1/execution-device"));
+        // Device management needs a device credential the browser session lacks.
+        assert!(!allowed_operation("POST", "agents"));
+        assert!(!allowed_operation("PUT", "agents/a_1/execution-device"));
         assert!(!allowed_operation("PUT", "agents/a_1/owner-direct"));
         assert!(!allowed_operation("GET", "devices/d_1/token"));
         assert!(!allowed_operation(
@@ -1718,7 +1720,7 @@ mod tests {
             .await;
         let listing_body = listing.take_json::<Value>().await.unwrap();
         assert_eq!(listing.status_code, Some(StatusCode::OK), "{listing_body}");
-        let csrf = TestClient::post("http://example.test/hagency/api/browser/v1/agents")
+        let csrf = TestClient::post("http://example.test/hagency/api/browser/v1/agents/a_1/pause")
             .add_header("host", "example.test", true)
             .add_header("cookie", &cookie, true)
             .json(&json!({}))

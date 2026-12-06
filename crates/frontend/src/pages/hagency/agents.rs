@@ -5,35 +5,14 @@ use serde_json::{Value, json};
 
 #[component]
 pub fn Agents() -> Element {
-    let mut public_agents = use_resource(|| async {
-        let mut agents = Vec::new();
-        let mut after = None::<String>;
-        let mut seen = std::collections::BTreeSet::new();
-        for _ in 0..4096 {
-            let path = after
-                .as_deref()
-                .map(|cursor| format!("/agents/discover?after={}", urlencoding::encode(cursor)))
-                .unwrap_or_else(|| "/agents/discover".into());
-            let page = browser_auth::call(&path, "GET", None)
-                .await
-                .map_err(|e| e.message)?;
-            agents.extend(rows(&page, "agents"));
-            match page["nextAfter"].as_str() {
-                None => return Ok::<Value, String>(json!({"agents":agents})),
-                Some(cursor) if seen.insert(cursor.to_owned()) => after = Some(cursor.into()),
-                Some(_) => {
-                    return Err(
-                        "Agent discovery returned a repeated cursor. Refresh before retrying."
-                            .into(),
-                    );
-                }
-            }
-        }
-        Err(
-            "Agent discovery exceeded the page limit. Narrow the catalog query before retrying."
-                .into(),
-        )
-    });
+    let mut catalog = Catalog {
+        first: use_resource(|| discover(None)),
+        more: use_signal(Vec::new),
+        next: use_signal(|| None),
+        generation: use_signal(|| 0),
+        loading: use_signal(|| false),
+        error: use_signal(String::new),
+    };
     let mut agents = use_resource(|| async {
         browser_auth::call("/agents", "GET", None)
             .await
@@ -96,7 +75,7 @@ pub fn Agents() -> Element {
         .find(|a| text(a, "id") == selected());
     rsx! {div {class:"hg-page hg-stack",
         div {class:"hg-heading", h1 {"My Agents"}
-            button {class:"hg-button hg-secondary", disabled:busy(), onclick:move |_| {agents.restart();public_agents.restart();devices.restart();bindings.restart();},"Refresh"}
+            button {class:"hg-button hg-secondary", disabled:busy(), onclick:move |_| {agents.restart();catalog.reset();devices.restart();bindings.restart();},"Refresh"}
         }
         p {class:"hg-note", "Agents belong to your account across the server. Use Hagency Desktop to create an Agent, assign its execution device, configure its model and resources, and start responding."}
         Notice {message}
@@ -117,15 +96,21 @@ pub fn Agents() -> Element {
         }
         section {class:"hg-card hg-stack", h2 {"Public Agent services"}
             p {class:"hg-note", "Discover services shared by other users. Private Agents are visible only to their owner."}
-            if public_agents().is_none() {p {role:"status","Loading public services…"}}
-            if let Some(Err(error))=public_agents() {p {role:"alert","{error}"}}
-            if let Some(Ok(catalog))=public_agents() {
-                if rows(&catalog,"agents").is_empty() {p {class:"hg-note","No public Agent services are available."}}
-                for (agent_id, agent) in keyed_rows(&catalog,"agents","id") {div {class:"hg-stack",key:"{agent_id}",
+            if (catalog.first)().is_none() {p {role:"status","Loading public services…"}}
+            if let Some(Err(error))=(catalog.first)() {p {role:"alert","{error}"}}
+            if let Some(Ok((first,_)))=(catalog.first)() {
+                if first.is_empty() {p {class:"hg-note","No public Agent services are available."}}
+                for (id, agent) in keyed_items(first.into_iter().chain((catalog.more)()), "id") {div {class:"hg-stack",key:"{id}",
                     div {class:"hg-heading",strong {{text(&agent,"displayName")}}span {class:"hg-badge","Public service"}if agent["isMine"]==true {span {class:"hg-badge","Mine"}}}
                     p {class:"hg-note",{format!("Creator: {}",text(&agent,"ownerMxid"))}}
                     details {summary {"Matrix identity"}code {{text(&agent,"puppetMxid")}}}
                 }}
+                if !(catalog.error)().is_empty() {p {role:"alert",{(catalog.error)()}}}
+                if catalog.cursor().is_some() {
+                    div {class:"hg-actions",button {class:"hg-button hg-secondary",disabled:(catalog.loading)(),onclick:move |_| catalog.load_more(),
+                        if (catalog.loading)() {"Loading…"} else {"Load more"}
+                    }}
+                }
             }
         }
         if let Some(agent)=active_agent {
@@ -136,7 +121,7 @@ pub fn Agents() -> Element {
                     for visibility in ["private","public"] {
                         button {class:"hg-button hg-secondary",disabled:busy()||!audience_editable(&agent)||agent["visibility"]==visibility,onclick:move |_| {
                             let id=selected();busy.set(true);spawn(async move {match mutate(&format!("/agents/{id}/visibility"),"PUT",json!({"visibility":visibility})).await {
-                                Ok(_)=>{message.set("Service audience saved.".into());agents.restart();public_agents.restart();bindings.restart();},Err(e)=>message.set(audience_error(&e).into())
+                                Ok(_)=>{message.set("Service audience saved.".into());agents.restart();catalog.reset();bindings.restart();},Err(e)=>message.set(audience_error(&e).into())
                             }busy.set(false);});
                         },if visibility=="public" {"Publish service"} else {"Make private"}}
                     }
@@ -182,7 +167,7 @@ pub fn Agents() -> Element {
                             Ok(result)=>{message.set(result);command.set(browser_auth::operation_id());bindings.restart();},Err(e)=>message.set(e)
                         }busy.set(false);});
                     },
-                        p {class:"hg-note", "You must belong to both the Space and Room, and their Agent access policies must allow you. The Hagency service account needs permission to invite the Agent. Encrypted Rooms are not yet supported for Agents."}
+                        p {class:"hg-note", "You must belong to both the Space and Room, and their Agent access policies must allow you. The Hagency service account needs permission to invite the Agent."}
                         if let Some(Err(error))=projects() {p {role:"alert","{error}"}}
                         label {class:"hg-field","Project" select {class:"hg-input",disabled:busy(),value:project(),onchange:move |e| {project.set(e.value());room.set(String::new());command.set(browser_auth::operation_id());},
                             option {value:"","Select a Project"}
@@ -201,6 +186,85 @@ pub fn Agents() -> Element {
             }
         }
     }}
+}
+/// One page of public Agent services and the cursor of the next page, if any.
+type DiscoveryPage = (Vec<Value>, Option<String>);
+fn discovery_path(after: Option<&str>) -> String {
+    after
+        .map(|cursor| format!("/agents/discover?after={}", urlencoding::encode(cursor)))
+        .unwrap_or_else(|| "/agents/discover".into())
+}
+fn discovery_page(page: &Value) -> DiscoveryPage {
+    (
+        rows(page, "agents"),
+        page["nextAfter"].as_str().map(str::to_owned),
+    )
+}
+async fn discover(after: Option<String>) -> Result<DiscoveryPage, String> {
+    browser_auth::call(&discovery_path(after.as_deref()), "GET", None)
+        .await
+        .map(|page| discovery_page(&page))
+        .map_err(|e| e.message)
+}
+/// The public catalog loads one page at a time; later pages only on request.
+#[derive(Clone, Copy)]
+struct Catalog {
+    first: Resource<Result<DiscoveryPage, String>>,
+    more: Signal<Vec<Value>>,
+    /// The cursor after the last page loaded on request; `None` until then.
+    next: Signal<Option<Option<String>>>,
+    /// Bumped on reset so a page requested earlier cannot join a newer catalog.
+    generation: Signal<u64>,
+    loading: Signal<bool>,
+    error: Signal<String>,
+}
+impl Catalog {
+    fn cursor(&self) -> Option<String> {
+        match (self.next)() {
+            Some(next) => next,
+            None => match (self.first)() {
+                Some(Ok((_, next))) => next,
+                _ => None,
+            },
+        }
+    }
+    fn reset(&mut self) {
+        *self.generation.write() += 1;
+        self.more.set(Vec::new());
+        self.next.set(None);
+        self.loading.set(false);
+        self.error.set(String::new());
+        self.first.restart();
+    }
+    fn load_more(&mut self) {
+        let Some(after) = self.cursor() else {
+            return;
+        };
+        if *self.loading.peek() {
+            return;
+        }
+        let generation = *self.generation.peek();
+        self.loading.set(true);
+        self.error.set(String::new());
+        let mut this = *self;
+        spawn(async move {
+            let result = discover(Some(after.clone())).await;
+            if *this.generation.peek() != generation {
+                return;
+            }
+            match result {
+                Ok((_, Some(next))) if next == after => this.error.set(
+                    "Agent discovery returned a repeated cursor. Refresh before retrying.".into(),
+                ),
+                Ok((agents, next)) => {
+                    this.more.write().extend(agents);
+                    this.next.set(Some(next));
+                }
+                Err(error) => this.error.set(error),
+            }
+            this.loading.set(false);
+        });
+    }
 }
 fn audience(agent: &Value) -> &'static str {
     match agent["visibility"].as_str() {
@@ -273,5 +337,17 @@ mod tests {
         for state in ["creating", "retired", "joining", "left", ""] {
             assert_eq!(availability_action(state), None);
         }
+    }
+    #[test]
+    fn discovery_requests_one_page_per_cursor() {
+        assert_eq!(discovery_path(None), "/agents/discover");
+        assert_eq!(discovery_path(Some("a_1")), "/agents/discover?after=a_1");
+        let (agents, next) =
+            discovery_page(&json!({"agents":[{"id":"a_1"},{"id":"a_2"}],"nextAfter":"a_2"}));
+        assert_eq!(agents.len(), 2);
+        assert_eq!(next.as_deref(), Some("a_2"));
+        let (agents, next) = discovery_page(&json!({"agents":[],"nextAfter":null}));
+        assert!(agents.is_empty());
+        assert_eq!(next, None);
     }
 }
