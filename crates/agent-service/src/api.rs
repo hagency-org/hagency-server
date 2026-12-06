@@ -804,6 +804,22 @@ impl App {
                 if parts.len() == 6 && method == salvo::http::Method::GET {
                     return Ok(json!({"binding":binding}));
                 }
+                // Additional pool Agent rooms have no owner pause or reply policy:
+                // the owner can only leave them, which the reconciler completes.
+                if crate::domain::is_shared_room_binding(&binding.id) {
+                    if parts.len() == 6 && method == salvo::http::Method::DELETE {
+                        return Ok(
+                            json!({"binding":domain.leave_shared_room(&principal,&binding.id,now_ms()).await?}),
+                        );
+                    }
+                    if parts.len() == 7
+                        && ((parts[6] == "reply-policy" && method == salvo::http::Method::PUT)
+                            || (matches!(parts[6], "pause" | "resume")
+                                && method == salvo::http::Method::POST))
+                    {
+                        return Err(Error::Conflict("shared_room_binding_operation_unsupported"));
+                    }
+                }
                 if parts.len() == 7
                     && parts[6] == "reply-policy"
                     && method == salvo::http::Method::PUT
