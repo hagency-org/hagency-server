@@ -38,6 +38,7 @@ pub struct App {
     transport: Option<crate::transport::TransportStore>,
     management: Option<crate::management_types::ManagementPolicy>,
     board_enabled: bool,
+    readiness_checks: Vec<(&'static str, crate::readiness::DependencyCheck)>,
 }
 impl App {
     pub fn new(
@@ -47,6 +48,7 @@ impl App {
         issuer: Url,
         server_name: String,
     ) -> Self {
+        let database = store.clone();
         Self {
             store,
             verifier,
@@ -60,6 +62,13 @@ impl App {
             transport: None,
             management: None,
             board_enabled: true,
+            readiness_checks: vec![(
+                "database",
+                Arc::new(move || {
+                    let database = database.clone();
+                    Box::pin(async move { database.ping().await })
+                }),
+            )],
         }
     }
     pub fn with_management(mut self, policy: crate::management_types::ManagementPolicy) -> Self {
@@ -86,6 +95,15 @@ impl App {
     /// Existing configurations can use the feature without new Cloud inputs.
     pub fn with_project_board_enabled(mut self, enabled: bool) -> Self {
         self.board_enabled = enabled;
+        self
+    }
+    /// Another dependency `/readyz` requires once startup is confirmed.
+    pub fn with_readiness_check(
+        mut self,
+        name: &'static str,
+        check: crate::readiness::DependencyCheck,
+    ) -> Self {
+        self.readiness_checks.push((name, check));
         self
     }
     pub fn with_transport(mut self, transport: crate::transport::TransportStore) -> Self {
@@ -149,7 +167,12 @@ impl App {
             )
     }
     pub fn readiness_router(&self) -> Router {
-        Router::with_path("readyz").get(StartupReadiness(self.startup_ready.clone()))
+        Router::with_path("readyz").get(crate::readiness::Readiness::new(
+            self.startup_ready.clone(),
+            self.readiness_checks.clone(),
+            crate::readiness::CACHE_TTL,
+            crate::readiness::CHECK_TIMEOUT,
+        ))
     }
     pub fn startup_ready(&self) -> bool {
         self.startup_ready.load(Ordering::Acquire)
@@ -1210,21 +1233,6 @@ impl App {
                 res.render(Json(json!({"code":error.to_string()})));
             }
         }
-    }
-}
-
-#[derive(Clone)]
-struct StartupReadiness(Arc<AtomicBool>);
-#[handler]
-impl StartupReadiness {
-    async fn handle(&self, res: &mut Response) {
-        let ready = self.0.load(Ordering::Acquire);
-        res.status_code(if ready {
-            StatusCode::OK
-        } else {
-            StatusCode::SERVICE_UNAVAILABLE
-        });
-        res.render(Json(json!({"startupRoundtripConfirmed":ready})));
     }
 }
 

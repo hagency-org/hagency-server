@@ -29,7 +29,7 @@ await writeFile(join(dir,'init.sql'),await readFile(resolve('deploy/databases.sq
 await writeFile(join(dir,'admin-password'),password,{mode:0o600});
 function definition(bootstrap){return `services:\n  postgres:\n    image: postgres:18.6-alpine\n    environment:\n      POSTGRES_USER: hagency\n      POSTGRES_PASSWORD: compose_test_only\n      POSTGRES_DB: hagency\n    volumes: ["database:/var/lib/postgresql", "${dir}/init.sql:/docker-entrypoint-initdb.d/20-components.sql:ro"]\n    healthcheck:\n      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U hagency -d hagency"]\n      interval: 1s\n      timeout: 3s\n      retries: 30\n  server:\n    image: ${image}\n    depends_on:\n      postgres: {condition: service_healthy}\n    ports: ["127.0.0.1:${port}:8088"]\n    volumes:\n      - "${configDir}:/app/config:ro"\n${bootstrap?`      - "${dir}/admin-password:/app/bootstrap-password:ro"\n`:''}      - "server-data:/app/data"\n    command: ${JSON.stringify(['--config','/app/config/hagency.toml',...(bootstrap?['--bootstrap-admin','admin','--bootstrap-password-file','/run/hagency/bootstrap-password']:[])])}\n    stop_grace_period: 75s\nvolumes:\n  database: {}\n  server-data: {}\n`;}
 async function until(check,label,seconds=90){const deadline=Date.now()+seconds*1000;while(Date.now()<deadline){if(await check())return;await new Promise(r=>setTimeout(r,200));}throw new Error(label+' timed out');}
-async function ready(){await until(async()=>{try{const r=await fetch(base+'/workers-healthz',{signal:AbortSignal.timeout(3000)});if(r.status!==200)return false;const health=await r.json();return health.startupRoundtripConfirmed===true&&health.workers.healthy===true;}catch{return false;}},'Startup AS roundtrip and continuous worker health',180);assert.equal((await fetch(base+'/readyz')).status,200);}
+async function ready(){await until(async()=>{try{const r=await fetch(base+'/workers-healthz',{signal:AbortSignal.timeout(3000)});if(r.status!==200)return false;const health=await r.json();return health.startupRoundtripConfirmed===true&&health.workers.healthy===true;}catch{return false;}},'Startup AS roundtrip and continuous worker health',180);const readiness=await fetch(base+'/readyz');assert.equal(readiness.status,200);assert.deepEqual((await readiness.json()).dependencies,{database:'ok',pasion:'ok'},'Readiness reports current dependency health');}
 async function api(path,{method='GET',token,body,cookie,origin,csrf,status=[200]}={}){
  const headers={};if(token)headers.Authorization='Bearer '+token;if(cookie)headers.Cookie=cookie;if(origin)headers.Origin=origin;if(csrf)headers['x-csrf-token']=csrf;if(body!==undefined)headers['content-type']='application/json';
  const r=await fetch(base+path,{method,headers,body:body===undefined?undefined:JSON.stringify(body),signal:AbortSignal.timeout(15_000)});const v=await r.json();
@@ -185,7 +185,7 @@ async function stopDuringReplyReceipt(member,device){
   const stop=runAsync('stop','--timeout','75','server');stop.catch(()=>{});
   await until(async()=>{try{const r=await fetch(base+'/workers-healthz',{signal:AbortSignal.timeout(2000)});return r.status===503&&(await r.json()).workers.stopping===true;}catch{return false;}},'SIGTERM closes new worker admission',10);
   assert.equal((await fetch(base+'/healthz')).status,200,'Internal Matrix listener must remain available during drain');
-  assert.equal((await fetch(base+'/readyz')).status,200,'Startup evidence is preserved while runtime health is stopping');
+  assert.equal((await fetch(base+'/readyz')).status,200,'Startup evidence and dependency readiness are preserved while runtime health is stopping');
   await release();await stop;
   const state=JSON.parse(execFileSync('docker',['inspect','--format','{{json .State}}',container],{encoding:'utf8'}));
   assert.equal(state.ExitCode,0,'Graceful SIGTERM must finish without SIGKILL');assert.equal(state.OOMKilled,false);
@@ -199,7 +199,7 @@ let success=false;
 try{
  await writeFile(compose,definition(true));run('up','-d');await ready();
  const serverContainer=run('ps','-q','server').trim();
- await until(()=>execFileSync('docker',['inspect','--format','{{.State.Health.Status}}',serverContainer],{encoding:'utf8'}).trim()==='healthy','Container readiness healthcheck');
+ await until(()=>execFileSync('docker',['inspect','--format','{{.State.Health.Status}}',serverContainer],{encoding:'utf8'}).trim()==='healthy','Container liveness healthcheck');
  console.log('PASS fresh mandatory appservice roundtrip and Docker healthy');
  const admin=await adminLogin();
  const tableNames=(db,schema)=>sql(db,`SELECT tablename FROM pg_catalog.pg_tables WHERE schemaname=${scalar(schema)} ORDER BY tablename`).split('\n');
