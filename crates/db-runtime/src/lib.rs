@@ -75,6 +75,9 @@ fn cancel_and_discard(
             // Keep admission until cleanup completes, even though the pool slot is removed.
             let _admission = admission;
             let _ = tokio::time::timeout(cleanup_timeout, async {
+                // Pool sessions are opened by Diesel's default `AsyncPgConnection::establish`,
+                // which always connects with `NoTls`, so the cancel request matches them.
+                // Pass the same connector here if pool connections ever use TLS.
                 let _ = tokio::time::timeout(
                     Duration::from_secs(2),
                     cancellation.cancel_query(tokio_postgres::NoTls),
@@ -182,15 +185,18 @@ impl Database {
                 .into());
             }
             active.push(identity);
-            let admission = self
-                .0
-                .admission
-                .clone()
-                .try_acquire_owned()
-                .map_err(|_| failure("database admission capacity exceeded"))?;
+            // Admission and checkout share one deadline, so a request queues for at
+            // most the checkout timeout in total. Dropping this future while it waits
+            // leaves the semaphore queue without consuming a permit.
+            let deadline = tokio::time::Instant::now() + self.0.checkout_timeout;
+            let admission =
+                tokio::time::timeout_at(deadline, self.0.admission.clone().acquire_owned())
+                    .await
+                    .map_err(|_| failure("database admission capacity exceeded"))?
+                    .map_err(|_| failure("database admission capacity exceeded"))?;
             // Acquire through Horme only while the callback runs.
             let mut provider = self.0.pool.clone();
-            let connection = tokio::time::timeout(self.0.checkout_timeout, provider.get_mut_conn())
+            let connection = tokio::time::timeout_at(deadline, provider.get_mut_conn())
                 .await
                 .map_err(|_| failure("database connection checkout timed out"))?
                 .map_err(|error| match error {
@@ -243,5 +249,100 @@ pub fn query_error(error: horme::Error) -> Error {
     match error {
         horme::Error::Query(error) => error,
         horme::Error::Acquire(error) => Error::QueryBuilderError(error),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Nothing listens on port 1, so a checkout that gets past admission fails fast.
+    const UNREACHABLE: &str = "postgres://hagency@127.0.0.1:1/unused";
+
+    fn database(checkout_timeout: Duration) -> Database {
+        Database::with_timeouts(UNREACHABLE, 1, checkout_timeout, Duration::from_secs(1)).unwrap()
+    }
+
+    fn exhaust_admission(db: &Database) -> Vec<tokio::sync::OwnedSemaphorePermit> {
+        let permits = db.0.admission.available_permits();
+        assert_eq!(permits, 2, "admission is twice the pool size");
+        (0..permits)
+            .map(|_| db.0.admission.clone().try_acquire_owned().unwrap())
+            .collect()
+    }
+
+    async fn select_one(db: &Database) -> QueryResult<()> {
+        db.with_connection(async |connection| connection.batch_execute("SELECT 1").await)
+            .await
+    }
+
+    #[tokio::test]
+    async fn exhausted_admission_waits_for_a_released_permit() {
+        let db = database(Duration::from_secs(5));
+        let mut held = exhaust_admission(&db);
+        let waiter = tokio::spawn({
+            let db = db.clone();
+            async move { select_one(&db).await }
+        });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(!waiter.is_finished(), "a full admission queue must wait");
+        held.pop();
+        let error = tokio::time::timeout(Duration::from_secs(4), waiter)
+            .await
+            .expect("the waiter must proceed once a permit is released")
+            .unwrap()
+            .unwrap_err();
+        // Admission succeeded; the unreachable server fails the checkout itself.
+        assert!(!error.to_string().contains("admission"), "{error}");
+        assert_eq!(db.checkout_count(), 0);
+        assert_eq!(db.0.admission.available_permits(), 1);
+    }
+
+    #[tokio::test]
+    async fn admission_wait_is_bounded_by_the_checkout_timeout() {
+        let db = database(Duration::from_millis(150));
+        let _held = exhaust_admission(&db);
+        let started = std::time::Instant::now();
+        let error = tokio::time::timeout(Duration::from_secs(2), select_one(&db))
+            .await
+            .expect("admission must give up at the checkout timeout")
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("admission capacity exceeded"),
+            "{error}"
+        );
+        assert!(started.elapsed() >= Duration::from_millis(150));
+        assert_eq!(db.0.admission.available_permits(), 0);
+    }
+
+    #[tokio::test]
+    async fn cancelled_admission_wait_does_not_consume_a_permit() {
+        let db = database(Duration::from_secs(5));
+        let held = exhaust_admission(&db);
+        let waiting = tokio::time::timeout(Duration::from_millis(100), select_one(&db)).await;
+        assert!(
+            waiting.is_err(),
+            "the caller's own deadline cancels the wait"
+        );
+        drop(held);
+        assert_eq!(db.0.admission.available_permits(), 2);
+        // A later waiter is not starved by the cancelled one.
+        let _held = exhaust_admission(&db);
+    }
+
+    #[tokio::test]
+    async fn nested_acquisition_fails_before_waiting_for_admission() {
+        let db = database(Duration::from_secs(5));
+        let _held = exhaust_admission(&db);
+        let identity = Arc::as_ptr(&db.0) as usize;
+        let error = ACTIVE_DATABASES
+            .scope(vec![identity], async {
+                tokio::time::timeout(Duration::from_millis(200), select_one(&db))
+                    .await
+                    .expect("nested acquisition must not queue for admission")
+            })
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("nested acquisition"), "{error}");
     }
 }
