@@ -70,6 +70,28 @@ fn history_query(req: &Request) -> Result<(i64, i64)> {
     }
     Ok((after, limit))
 }
+/// Notification pages walk backwards: `before` is the exclusive older-than
+/// cursor (`next` from the previous page). `after` is the original, misnamed
+/// spelling of the same cursor and stays accepted for existing clients.
+fn notification_query(req: &Request) -> Result<(i64, i64)> {
+    let mut before = None;
+    let mut limit = 50;
+    let mut seen = BTreeSet::new();
+    for (key, value) in url::form_urlencoded::parse(req.uri().query().unwrap_or("").as_bytes()) {
+        if !seen.insert(key.to_string()) {
+            return Err(Error::Invalid("invalid_board_query"));
+        }
+        let value = value
+            .parse::<i64>()
+            .map_err(|_| Error::Invalid("invalid_board_query"))?;
+        match key.as_ref() {
+            "before" | "after" if before.replace(value).is_none() => {}
+            "limit" => limit = value,
+            _ => return Err(Error::Invalid("invalid_board_query")),
+        }
+    }
+    Ok((before.unwrap_or(0), limit))
+}
 pub(crate) async fn call(
     req: &mut Request,
     store: &Store,
@@ -195,8 +217,10 @@ pub(crate) async fn call(
                 .await?
         }
         (salvo::http::Method::GET, ["board", "notifications"]) => {
-            let (before, _) = history_query(req)?;
-            board.notifications(&principal, &access, before).await?
+            let (before, limit) = notification_query(req)?;
+            board
+                .notifications(&principal, &access, before, limit)
+                .await?
         }
         (salvo::http::Method::POST, ["board", "notifications", "read"]) => {
             if req.uri().query().is_some() {
