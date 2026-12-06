@@ -41,6 +41,7 @@ regex.workspace = true
 subtle.workspace = true
 aes-gcm.workspace = true
 hex.workspace = true
+ipnet.workspace = true
 libc.workspace = true
 tempfile.workspace = true
 unicode-normalization.workspace = true
