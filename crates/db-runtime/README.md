@@ -10,8 +10,9 @@ the callback.
 The runtime rejects same-task nested checkout of the same pool, including cloned
 handles and join/select branches. A separately spawned task has its own task-local
 scope; admission and deadlines bound that case rather than proving it impossible.
-At most twice the pool size can be admitted, including waiters and cleanup. Checkout
-is bounded to 5 seconds; the callback plus session reset to 30 seconds. PostgreSQL
+At most twice the pool size can be admitted, including waiters and cleanup; further
+requests queue for admission. Admission plus checkout is bounded to 5 seconds; the
+callback plus session reset to 30 seconds. PostgreSQL
 statement, lock and idle-transaction timeouts also apply. Successful callbacks roll
 back leftover transactions, release session advisory locks and reset session state.
 Errors, cancellation, deadline expiry and panic detach the session, issue

@@ -66,6 +66,90 @@ async fn postgres_pending_routing_cursor_wraps_with_permanent_history_and_partia
 
 #[tokio::test]
 #[ignore = "requires dedicated PostgreSQL database via HAGENCY_AGENT_TEST_DATABASE_URL"]
+async fn postgres_shared_reply_queue_index_is_idempotent_and_used_by_delivery_query() {
+    let (name, url, mut admin) = database().await;
+    {
+        let _f = fixture_at(&url).await;
+        let mut db = AsyncPgConnection::establish(&url).await.unwrap();
+        // Re-applying and reverting the migration must stay idempotent when upgrade
+        // suites rewind __diesel_schema_migrations on a populated schema.
+        let up =
+            include_str!("../migrations/domain/2026-12-06-000171_shared_reply_queue_index/up.sql");
+        let down = include_str!(
+            "../migrations/domain/2026-12-06-000171_shared_reply_queue_index/down.sql"
+        );
+        db.batch_execute(up).await.unwrap();
+        db.batch_execute(down).await.unwrap();
+        db.batch_execute(down).await.unwrap();
+        db.batch_execute(up).await.unwrap();
+
+        db.batch_execute(
+            "BEGIN;
+             SET LOCAL session_replication_role = replica;
+             INSERT INTO hagency_agent_v1.management_shared_work (id, runtime_id, event_id, payload, digest, created_at_ms, state)
+             SELECT 'swork_hist_' || lpad(i::text, 6, '0'), 'srun_fixture', '$ev_' || i::text, '{}', 'd', 1, 'completed'
+             FROM generate_series(1, 10000) i;
+             INSERT INTO hagency_agent_v1.management_shared_replies (work_id, content, content_digest, matrix_txn_id, created_at_ms, state, lease_until_ms)
+             SELECT 'swork_hist_' || lpad(i::text, 6, '0'), '{}', 'd', 'hagency_shared_swork_hist_' || lpad(i::text, 6, '0'), 1,
+                    CASE WHEN i % 10 = 0 THEN 'blocked' ELSE 'sent' END, 0
+             FROM generate_series(1, 10000) i;
+             INSERT INTO hagency_agent_v1.management_shared_work (id, runtime_id, event_id, payload, digest, created_at_ms, state)
+             VALUES
+               ('swork_open_a', 'srun_fixture', '$open_a', '{}', 'd', 1, 'completed'),
+               ('swork_open_b', 'srun_fixture', '$open_b', '{}', 'd', 1, 'completed'),
+               ('swork_open_c', 'srun_fixture', '$open_c', '{}', 'd', 1, 'completed'),
+               ('swork_leased', 'srun_fixture', '$leased', '{}', 'd', 1, 'completed');
+             INSERT INTO hagency_agent_v1.management_shared_replies (work_id, content, content_digest, matrix_txn_id, created_at_ms, state, lease_until_ms)
+             VALUES
+               ('swork_open_a', '{}', 'd', 'hagency_shared_swork_open_a', 1, 'pending', 0),
+               ('swork_open_b', '{}', 'd', 'hagency_shared_swork_open_b', 1, 'issued', 0),
+               ('swork_open_c', '{}', 'd', 'hagency_shared_swork_open_c', 1, 'unknown', 0),
+               ('swork_leased', '{}', 'd', 'hagency_shared_swork_leased', 1, 'issued', 4102444800000);
+             COMMIT;
+             ANALYZE hagency_agent_v1.management_shared_replies;",
+        )
+        .await
+        .unwrap();
+
+        #[derive(diesel::QueryableByName)]
+        struct Id {
+            #[diesel(sql_type = Text)]
+            id: String,
+        }
+        let rows = sql_query("SELECT work_id AS id FROM hagency_agent_v1.management_shared_replies WHERE state IN('pending','issued','unknown') AND NOT EXISTS(SELECT 1 FROM hagency_agent_v1.management_shared_work w WHERE w.id=work_id AND coalesce((w.payload::jsonb->>'encrypted')::boolean,false)) AND lease_until_ms<=(extract(epoch from clock_timestamp())*1000)::bigint ORDER BY (work_id<=$1),work_id LIMIT 16")
+            .bind::<Text, _>("swork_open_a")
+            .load::<Id>(&mut db)
+            .await
+            .unwrap();
+        assert_eq!(
+            rows.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(),
+            vec!["swork_open_b", "swork_open_c", "swork_open_a"]
+        );
+
+        #[derive(diesel::QueryableByName)]
+        struct Plan {
+            #[diesel(sql_type = Json, column_name = "QUERY PLAN")]
+            value: serde_json::Value,
+        }
+        let plan = sql_query("EXPLAIN (FORMAT JSON) SELECT work_id AS id FROM hagency_agent_v1.management_shared_replies WHERE state IN('pending','issued','unknown') AND NOT EXISTS(SELECT 1 FROM hagency_agent_v1.management_shared_work w WHERE w.id=work_id AND coalesce((w.payload::jsonb->>'encrypted')::boolean,false)) AND lease_until_ms<=(extract(epoch from clock_timestamp())*1000)::bigint ORDER BY (work_id<=$1),work_id LIMIT 16")
+            .bind::<Text, _>("swork_open_a")
+            .get_result::<Plan>(&mut db)
+            .await
+            .unwrap()
+            .value;
+        assert!(
+            plan.to_string().contains("shared_reply_queue_idx"),
+            "{plan}"
+        );
+    }
+    admin
+        .batch_execute(&format!("DROP DATABASE {name}"))
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires dedicated PostgreSQL database via HAGENCY_AGENT_TEST_DATABASE_URL"]
 async fn postgres_shared_room_lookups_use_indexes() {
     let (name, url, mut admin) = database().await;
     {
