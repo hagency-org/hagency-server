@@ -30,9 +30,10 @@ pub(super) fn attachment_bytes(input: &AttachmentUpload) -> Result<Vec<u8>> {
         "image/png" => png,
         "image/jpeg" => jpeg,
         "application/pdf" => pdf,
+        "image/gif" => bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a"),
         "image/webp" => bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP",
         "application/zip" => bytes.starts_with(b"PK\x03\x04") || bytes.starts_with(b"PK\x05\x06"),
-        "text/plain" | "text/markdown" => plain_text(&bytes),
+        "text/plain" | "text/markdown" | "text/csv" => plain_text(&bytes),
         "application/json" => {
             plain_text(&bytes)
                 && serde_json::from_slice::<serde::de::IgnoredAny>(
@@ -117,7 +118,10 @@ pub(super) fn mentioned_user_ids(text: &str) -> BTreeSet<String> {
                 .iter()
                 .take_while(|b| b.is_ascii_digit())
                 .count();
-            if (1..=5).contains(&digits) {
+            if digits > 0 {
+                if digits > 5 || text[end + 1..end + 1 + digits].parse::<u16>().is_err() {
+                    continue;
+                }
                 end += 1 + digits;
             }
         }

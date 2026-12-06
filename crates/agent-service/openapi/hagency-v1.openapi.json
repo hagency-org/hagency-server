@@ -16984,10 +16984,12 @@
               "image/png",
               "image/jpeg",
               "application/pdf",
+              "image/gif",
               "image/webp",
               "application/zip",
               "text/plain",
               "text/markdown",
+              "text/csv",
               "application/json",
               "application/octet-stream"
             ]

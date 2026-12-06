@@ -199,8 +199,8 @@ Task detail includes attachment metadata and card summaries include comment and
 attachment counts. POST `tasks/{taskId}/attachments` accepts filename, MIME,
 base64 data and idempotency key. Only this upload route permits a 3 MiB JSON body;
 files must be 1 byte–2 MiB, with at most 20 active files and 40 MiB active bytes
-per task. The declared MIME must be one of PNG, JPEG, PDF, WebP or ZIP (each
-checked by signature), `text/plain`/`text/markdown` (UTF-8 without control
+per task. The declared MIME must be one of PNG, JPEG, PDF, GIF, WebP or ZIP (each
+checked by signature), `text/plain`/`text/markdown`/`text/csv` (UTF-8 without control
 characters other than tab, CR, LF and form feed), `application/json` (such text
 that also parses as JSON) or `application/octet-stream` (anything not carrying a
 PNG/JPEG/PDF signature).

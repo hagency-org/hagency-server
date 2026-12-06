@@ -1077,6 +1077,9 @@ fn attachments_accept_common_types_only_when_content_matches() {
         ),
         ("application/json", b"{\"ok\":[1,2,3]}".as_slice()),
         ("application/json", "\u{feff}{\"bom\":true}".as_bytes()),
+        ("image/gif", b"GIF87a".as_slice()),
+        ("image/gif", b"GIF89a".as_slice()),
+        ("text/csv", b"name,count\r\na,2".as_slice()),
         ("image/webp", webp.as_slice()),
         ("application/zip", zip.as_slice()),
         ("application/zip", b"PK\x05\x06\x00\x00\x00\x00".as_slice()),
@@ -1099,6 +1102,8 @@ fn attachments_accept_common_types_only_when_content_matches() {
         ("application/zip", b"plain text".as_slice()),
         ("image/png", webp.as_slice()),
         ("application/octet-stream", b"%PDF-1.7\n".as_slice()),
+        ("image/gif", b"GIF00x".as_slice()),
+        ("text/csv", b"bad\0text".as_slice()),
         ("text/html", b"<script>alert(1)</script>".as_slice()),
         ("image/svg+xml", b"<svg/>".as_slice()),
         ("TEXT/PLAIN", b"case matters".as_slice()),
@@ -1159,6 +1164,10 @@ fn comment_mentions_follow_matrix_user_id_grammar() {
             ids(text)
         );
     }
+    for text in ["@alice:server:123456", "@alice:server:65536"] {
+        assert!(ids(text).is_empty(), "{text}");
+    }
+    assert_eq!(ids("@alice:server:65535"), ["@alice:server:65535"]);
     assert!(ids(&format!("@{}:server", "a".repeat(260))).is_empty());
 }
 #[tokio::test]
