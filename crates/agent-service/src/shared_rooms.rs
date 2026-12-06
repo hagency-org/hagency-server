@@ -46,6 +46,20 @@ async fn row(db: &mut AsyncPgConnection, id: &str) -> Result<SharedRoom> {
         .await
         .map_err(hidden)
 }
+/// Owner-scoped lookup with the same ownership rule as the bind path: the
+/// caller must own the pooled Agent that the room binding belongs to.
+async fn owned_row(db: &mut AsyncPgConnection, p: &Principal, id: &str) -> Result<SharedRoom> {
+    sql_query("SELECT b.* FROM hagency_agent_v1.shared_agent_rooms b JOIN hagency_agent_v1.agents a ON a.id=b.agent_id WHERE b.id=$1 AND a.owner_user_id=$2 AND a.execution_kind='shared_project'")
+        .bind::<Text, _>(id)
+        .bind::<Text, _>(&p.user_id)
+        .get_result(db)
+        .await
+        .map_err(hidden)
+}
+/// Additional pool Agent rooms use their own id space next to personal bindings.
+pub(crate) fn is_shared_room_binding(id: &str) -> bool {
+    id.starts_with("srb_")
+}
 #[derive(QueryableByName)]
 struct RoomMeta {
     #[diesel(sql_type=Text)]
@@ -54,11 +68,15 @@ struct RoomMeta {
     space: String,
     #[diesel(sql_type=Bool)]
     live: bool,
+    // An administrator pause is temporary: it stops serving through
+    // shared_room_memberships but is not a loss of room authority.
+    #[diesel(sql_type=Bool)]
+    paused: bool,
     #[diesel(sql_type=Bool)]
     allocation_ended: bool,
 }
 async fn meta(db: &mut AsyncPgConnection, b: &SharedRoom) -> Result<RoomMeta> {
-    sql_query("SELECT u.mxid AS owner,p.space_id AS space,(u.active AND p.active AND r.active AND a.owner_user_id=s.manager_user_id AND a.execution_kind='shared_project' AND s.state='pending_native' AND mm.state='matrix_verified' AND NOT EXISTS(SELECT 1 FROM hagency_agent_v1.scope_pauses sp WHERE sp.paused AND ((sp.kind='project' AND sp.scope_id=b.project_id) OR (sp.kind='room' AND sp.scope_id=b.room_id)))) AS live,(s.state='fenced') AS allocation_ended FROM hagency_agent_v1.shared_agent_rooms b JOIN hagency_agent_v1.projects p ON p.id=b.project_id JOIN hagency_agent_v1.rooms r ON r.room_id=b.room_id AND r.project_id=b.project_id JOIN hagency_agent_v1.agents a ON a.id=b.agent_id JOIN hagency_agent_v1.management_shared_assignments s ON s.id=b.assignment_id AND s.agent_id=b.agent_id JOIN hagency_agent_v1.management_agent_matrix mm ON mm.assignment_id=s.id JOIN hagency_agent_v1.users u ON u.id=s.manager_user_id WHERE b.id=$1 AND b.assignment_id=$2")
+    sql_query("SELECT u.mxid AS owner,p.space_id AS space,(u.active AND p.active AND r.active AND a.owner_user_id=s.manager_user_id AND a.execution_kind='shared_project' AND s.state='pending_native' AND mm.state='matrix_verified') AS live,EXISTS(SELECT 1 FROM hagency_agent_v1.scope_pauses sp WHERE sp.paused AND ((sp.kind='project' AND sp.scope_id=b.project_id) OR (sp.kind='room' AND sp.scope_id=b.room_id))) AS paused,(s.state='fenced') AS allocation_ended FROM hagency_agent_v1.shared_agent_rooms b JOIN hagency_agent_v1.projects p ON p.id=b.project_id JOIN hagency_agent_v1.rooms r ON r.room_id=b.room_id AND r.project_id=b.project_id JOIN hagency_agent_v1.agents a ON a.id=b.agent_id JOIN hagency_agent_v1.management_shared_assignments s ON s.id=b.assignment_id AND s.agent_id=b.agent_id JOIN hagency_agent_v1.management_agent_matrix mm ON mm.assignment_id=s.id JOIN hagency_agent_v1.users u ON u.id=s.manager_user_id WHERE b.id=$1 AND b.assignment_id=$2")
         .bind::<Text,_>(&b.id).bind::<Text,_>(&b.assignment_id).get_result(db).await.map_err(hidden)
 }
 impl DomainStore {
@@ -87,6 +105,65 @@ impl DomainStore {
             Ok(agents)
         }).await
     }
+    pub(crate) async fn shared_room_binding(
+        &self,
+        p: &Principal,
+        id: &str,
+        now: i64,
+    ) -> Result<Binding> {
+        self.db
+            .write_transaction(async |db| {
+                Self::authorize(db, p, now).await?;
+                Ok(owned_row(db, p, id).await?.binding())
+            })
+            .await
+    }
+
+    /// Room bindings of an owned pool Agent, one per room. A reallocated Agent
+    /// keeps older rows for earlier assignments; the current assignment wins.
+    /// Returns None when the Agent is not an owned pool Agent.
+    pub(crate) async fn shared_room_bindings_db(
+        db: &mut AsyncPgConnection,
+        p: &Principal,
+        agent: &str,
+    ) -> Result<Option<Vec<Binding>>> {
+        let shared=sql_query("SELECT EXISTS(SELECT 1 FROM hagency_agent_v1.agents WHERE id=$1 AND owner_user_id=$2 AND execution_kind='shared_project') AS matched").bind::<Text,_>(agent).bind::<Text,_>(&p.user_id).get_result::<Flag>(db).await?;
+        if !shared.matched {
+            return Ok(None);
+        }
+        let rows=sql_query("SELECT * FROM (SELECT DISTINCT ON (b.room_id) b.* FROM hagency_agent_v1.shared_agent_rooms b JOIN hagency_agent_v1.management_shared_assignments s ON s.id=b.assignment_id WHERE b.agent_id=$1 ORDER BY b.room_id,(s.state='pending_native') DESC,(b.state IN ('joining','active')) DESC,b.id DESC) r ORDER BY r.id").bind::<Text,_>(agent).load::<SharedRoom>(db).await?;
+        Ok(Some(rows.iter().map(SharedRoom::binding).collect()))
+    }
+
+    /// Owner leave records durable intent only; the shared room reconciler
+    /// performs the Matrix departure. The NULL departure reason means a later
+    /// reallocation never restores a room the owner deliberately left.
+    pub(crate) async fn leave_shared_room(
+        &self,
+        p: &Principal,
+        id: &str,
+        now: i64,
+    ) -> Result<Binding> {
+        self.db
+            .write_transaction(async |db| {
+                Self::authorize(db, p, now).await?;
+                owned_row(db, p, id).await?;
+                let b: SharedRoom = sql_query(
+                    "SELECT * FROM hagency_agent_v1.shared_agent_rooms WHERE id=$1 FOR UPDATE",
+                )
+                .bind::<Text, _>(id)
+                .get_result(db)
+                .await?;
+                if !matches!(b.state.as_str(), "joining" | "active") {
+                    return Ok(b.binding());
+                }
+                let b: SharedRoom = sql_query("UPDATE hagency_agent_v1.shared_agent_rooms SET state='leaving',generation=generation+1,departure_reason=NULL WHERE id=$1 RETURNING *").bind::<Text,_>(id).get_result(db).await?;
+                Self::audit(db, p, "agent.leave_shared_room", id, now).await?;
+                Ok(b.binding())
+            })
+            .await
+    }
+
     pub(crate) async fn shared_room_command(
         db: &mut AsyncPgConnection,
         p: &Principal,
@@ -245,6 +322,8 @@ impl DomainStore {
                 if current.generation!=b.generation||current.state!=b.state{return Ok(None);}
                 let fresh=meta(db,&current).await?;
                 super::fresh(f.observed_at_ms, crate::api::now_ms())?;
+                // A paused scope keeps the room and its generation; serving stops
+                // through shared_room_memberships until the pause is cleared.
                 let invalid=!fresh.live||fresh.owner!=scope.owner||fresh.space!=scope.space
                     ||!f.owner_in_room||!f.owner_in_space||!f.room_in_space
                     ||(current.state=="active"&&!f.puppet_in_room)
@@ -263,7 +342,8 @@ impl DomainStore {
                 } else if current.state=="joining" {
                     if f.puppet_in_room {
                         sql_query("UPDATE hagency_agent_v1.shared_agent_rooms SET state='active' WHERE id=$1 AND state='joining'").bind::<Text,_>(id).execute(db).await?;
-                    } else if invited {return Ok(Some((current.generation,"join")));}
+                    } else if fresh.paused {return Ok(None);}
+                    else if invited {return Ok(Some((current.generation,"join")));}
                     else if f.service_can_invite {return Ok(Some((current.generation,"invite")));}
                 }
                 Ok(None)
@@ -279,7 +359,8 @@ impl DomainStore {
                             let replacement=sql_query("SELECT EXISTS(SELECT 1 FROM hagency_agent_v1.shared_agent_rooms b JOIN hagency_agent_v1.management_shared_assignments a ON a.id=b.assignment_id WHERE b.agent_id=$1 AND b.room_id=$2 AND b.assignment_id<>$3 AND b.state IN ('joining','active') AND a.state='pending_native') AS matched").bind::<Text,_>(&current.agent_id).bind::<Text,_>(&current.room_id).bind::<Text,_>(&current.assignment_id).get_result::<Flag>(db).await?.matched;
                             matches!(current.state.as_str(), "leaving" | "left") && !replacement
                         } else {
-                            current.state == "joining" && meta(db, &current).await?.live
+                            let scope = meta(db, &current).await?;
+                            current.state == "joining" && scope.live && !scope.paused
                         };
                     super::fresh(f.observed_at_ms, crate::api::now_ms())?;
                     Ok(valid)

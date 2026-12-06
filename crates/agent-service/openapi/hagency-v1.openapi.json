@@ -1468,7 +1468,7 @@
       "get": {
         "operationId": "getOwnedBinding",
         "summary": "getOwnedBinding",
-        "description": "Owner-scoped binding. DELETE records durable leaving intent; Matrix leave is performed by worker.",
+        "description": "Owner-scoped binding. DELETE records durable leaving intent; Matrix leave is performed by worker. Additional pool Agent room bindings (srb_) support owner inspection and departure.",
         "security": [
           {
             "userBearer": []
@@ -1570,7 +1570,7 @@
       "delete": {
         "operationId": "leaveOwnedBinding",
         "summary": "leaveOwnedBinding",
-        "description": "Owner-scoped binding. DELETE records durable leaving intent; Matrix leave is performed by worker.",
+        "description": "Owner-scoped binding. DELETE records durable leaving intent; Matrix leave is performed by worker. Additional pool Agent room bindings (srb_) support owner inspection and departure.",
         "security": [
           {
             "userBearer": []
@@ -1674,7 +1674,7 @@
       "post": {
         "operationId": "pauseOwnedBinding",
         "summary": "pauseOwnedBinding",
-        "description": "Owner controls binding lifecycle. Resume revalidates Matrix membership and service pause state.",
+        "description": "Owner controls binding lifecycle. Resume revalidates Matrix membership and service pause state. Additional pool Agent room bindings (srb_) return 409 shared_room_binding_operation_unsupported for this operation.",
         "security": [
           {
             "userBearer": []
@@ -1779,7 +1779,7 @@
       "post": {
         "operationId": "resumeOwnedBinding",
         "summary": "resumeOwnedBinding",
-        "description": "Owner controls binding lifecycle. Resume revalidates Matrix membership and service pause state.",
+        "description": "Owner controls binding lifecycle. Resume revalidates Matrix membership and service pause state. Additional pool Agent room bindings (srb_) return 409 shared_room_binding_operation_unsupported for this operation.",
         "security": [
           {
             "userBearer": []
@@ -5440,7 +5440,7 @@
       "put": {
         "operationId": "setOwnedBindingReplyPolicy",
         "summary": "Set collaboration Room reply behavior",
-        "description": "Agent owner only; active or suspended project bindings only. This persistent option does not change private-chat behavior or cancel previously admitted requests.",
+        "description": "Agent owner only; active or suspended project bindings only. This persistent option does not change private-chat behavior or cancel previously admitted requests. Additional pool Agent room bindings (srb_) return 409 shared_room_binding_operation_unsupported for this operation.",
         "security": [
           {
             "userBearer": []
@@ -17612,7 +17612,7 @@
     }
   },
   "x-source-sha256": {
-    "crates/agent-service/src/api.rs": "efe3a8d949570b1bfb7df96960ad8e48938edd698b803e9bcccc3bed7307eb49",
+    "crates/agent-service/src/api.rs": "b1172d869223e9f860e5f5e48c948a4ee21e83328aa852f593f6a9def9bea8ed",
     "crates/agent-service/src/api_transport.rs": "d9d48cd8867592033987b40e297e5880f52d174917c2bcb7f07fffbb3a57d093",
     "crates/agent-service/src/transport_history.rs": "1d61b13ea345751e23d7d9078acb5c389d1fc8e71a827a25db9ebfb3c389266e",
     "crates/agent-service/src/api_configuration.rs": "300a8bc39ea2de23d653b7492787d7392323cc37c2fb979d6a60c83d6fa6c81f",
@@ -17620,7 +17620,7 @@
     "crates/agent-service/src/workers.rs": "1a2d8c6106d5c4058586ce085b2b48e7a93ef315a51f6fe1159672d27582f8e1",
     "crates/agent-service/src/transport.rs": "9259bad4dbfb370314ea695eb404c546dd9e0e12a3180668da9688305df1190a",
     "crates/agent-service/src/owner_direct.rs": "8b00c34274b1cc100c347cb46f96fd88dbee9f1611aa6eedfe3501dc31bf58fa",
-    "crates/agent-service/src/domain.rs": "5694e1c55ea74fd243f142545b83e8cd0c8cd89294b9779e0cc891e1765ff5b1",
+    "crates/agent-service/src/domain.rs": "1eefb8d59b9f07fcf86f92e7c6581ff890ae51ff9d4d1fa5f6f3fbda633bc73b",
     "crates/agent-service/src/matrix_client.rs": "20ddefe8bd2a726b0c06bc5a68ef212f6d88791d2c834459e066f057bba149c5",
     "crates/agent-service/src/worker_runtime.rs": "7e1de44fa9d7635bfb24a68659a687345573698799f85e418c77eb6c9e1abebe",
     "crates/agent-service/src/transport_e2ee.rs": "4a50ca66bf006dc9b2c6a08e671ebc22107aa17a185881f31d41a1cff4e8e13e",
