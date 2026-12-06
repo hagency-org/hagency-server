@@ -21,19 +21,112 @@ pub(super) fn attachment_bytes(input: &AttachmentUpload) -> Result<Vec<u8>> {
     if bytes.is_empty() || bytes.len() > MAX_FILE {
         return Err(Error::Invalid("invalid_board_attachment"));
     }
-    let mime = if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
-        "image/png"
-    } else if bytes.starts_with(b"\xff\xd8\xff") {
-        "image/jpeg"
-    } else if bytes.starts_with(b"%PDF-") {
-        "application/pdf"
-    } else {
-        "application/octet-stream"
+    let png = bytes.starts_with(b"\x89PNG\r\n\x1a\n");
+    let jpeg = bytes.starts_with(b"\xff\xd8\xff");
+    let pdf = bytes.starts_with(b"%PDF-");
+    // Declared types are an allow-list and each one must match its content.
+    // Text types are stored verbatim and only accepted as clean UTF-8.
+    let valid = match input.content_type.as_str() {
+        "image/png" => png,
+        "image/jpeg" => jpeg,
+        "application/pdf" => pdf,
+        "image/webp" => bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP",
+        "application/zip" => bytes.starts_with(b"PK\x03\x04") || bytes.starts_with(b"PK\x05\x06"),
+        "text/plain" | "text/markdown" => plain_text(&bytes),
+        "application/json" => {
+            plain_text(&bytes)
+                && serde_json::from_slice::<serde::de::IgnoredAny>(
+                    bytes.strip_prefix("\u{feff}".as_bytes()).unwrap_or(&bytes),
+                )
+                .is_ok()
+        }
+        // Recognised previewable signatures must keep their precise type.
+        "application/octet-stream" => !(png || jpeg || pdf),
+        _ => false,
     };
-    if input.content_type != mime {
+    if !valid {
         return Err(Error::Invalid("invalid_board_attachment"));
     }
     Ok(bytes)
+}
+fn plain_text(bytes: &[u8]) -> bool {
+    std::str::from_utf8(bytes).is_ok_and(|text| {
+        !text
+            .chars()
+            .any(|c| c.is_control() && !matches!(c, '\t' | '\n' | '\r' | '\x0c'))
+    })
+}
+/// Full Matrix user IDs (`@localpart:server_name`, optional port) written
+/// anywhere in free text, including inside Markdown, brackets or CJK prose
+/// without spaces. Sentence punctuation after the server name is not part of
+/// the ID; IDs glued to surrounding ASCII words are ignored.
+pub(super) fn mentioned_user_ids(text: &str) -> BTreeSet<String> {
+    fn word(b: u8) -> bool {
+        b.is_ascii_alphanumeric() || b == b'_'
+    }
+    let bytes = text.as_bytes();
+    let mut found = BTreeSet::new();
+    let mut next = 0;
+    while let Some(offset) = text[next..].find('@') {
+        let start = next + offset;
+        next = start + 1;
+        if start > 0 && word(bytes[start - 1]) {
+            continue;
+        }
+        let mut end = start + 1;
+        while end < bytes.len()
+            && (bytes[end].is_ascii_alphanumeric()
+                || matches!(bytes[end], b'.' | b'_' | b'=' | b'-' | b'/' | b'+'))
+        {
+            end += 1;
+        }
+        if end == start + 1 || bytes.get(end) != Some(&b':') {
+            continue;
+        }
+        end += 1;
+        let host = end;
+        if bytes.get(end) == Some(&b'[') {
+            let Some(close) = text[end..].find(']') else {
+                continue;
+            };
+            let literal = &bytes[end + 1..end + close];
+            if literal.is_empty()
+                || !literal
+                    .iter()
+                    .all(|b| b.is_ascii_hexdigit() || matches!(b, b':' | b'.'))
+            {
+                continue;
+            }
+            end += close + 1;
+        } else {
+            while end < bytes.len()
+                && (bytes[end].is_ascii_alphanumeric() || matches!(bytes[end], b'.' | b'-'))
+            {
+                end += 1;
+            }
+            // DNS names never end in a dot or hyphen: that is the sentence.
+            while end > host && matches!(bytes[end - 1], b'.' | b'-') {
+                end -= 1;
+            }
+            if end == host {
+                continue;
+            }
+        }
+        if bytes.get(end) == Some(&b':') {
+            let digits = bytes[end + 1..]
+                .iter()
+                .take_while(|b| b.is_ascii_digit())
+                .count();
+            if (1..=5).contains(&digits) {
+                end += 1 + digits;
+            }
+        }
+        if bytes.get(end).is_some_and(|b| word(*b)) || end - start > 255 {
+            continue;
+        }
+        found.insert(text[start..end].to_owned());
+    }
+    found
 }
 fn changes(before: &Value, after: &Value) -> Value {
     let mut fields = Vec::new();
@@ -114,14 +207,10 @@ impl BoardStore {
             }
         }
         if let Mutation::Comment { input, .. } = mutation {
-            for member in &a.members {
-                // Explicit full Matrix IDs only: substring usernames never notify strangers.
-                if input
-                    .body
-                    .split_whitespace()
-                    .any(|word| word.trim_matches(['(', ')', ',', ';', '!', '。', '，']) == member)
-                {
-                    recipients.insert(member.clone());
+            // Explicit full Matrix IDs only: substring usernames never notify strangers.
+            for mentioned in mentioned_user_ids(&input.body) {
+                if a.members.contains(&mentioned) {
+                    recipients.insert(mentioned);
                 }
             }
         }
@@ -166,17 +255,18 @@ impl BoardStore {
         p: &Principal,
         a: &Access,
         before: i64,
+        limit: i64,
     ) -> Result<Value> {
-        if before < 0 {
+        if before < 0 || !(1..=100).contains(&limit) {
             return Err(Error::Invalid("invalid_board_query"));
         }
         self.pool.with_connection(async |db| {
 
         db.build_transaction().repeatable_read().run::<_,Error,_>(async |db|{
             Self::authorize(db,p,a).await?;
-            let mut rows=sql_query("SELECT jsonb_build_object('sequence',seq,'taskId',task_id,'actor',actor,'kind',kind,'title',title,'details',details,'occurredAt',occurred_at,'read',read_at IS NOT NULL) AS value FROM hagency_project_v1.notifications WHERE project_id=$1 AND recipient=$2 AND ($3=0 OR seq<$3) ORDER BY seq DESC LIMIT 51")
-                .bind::<Text,_>(&a.project).bind::<Text,_>(&p.mxid).bind::<BigInt,_>(before).load::<Row>(db).await?.into_iter().map(|r|r.value).collect::<Vec<_>>();
-            let more=rows.len()>50; rows.truncate(50);
+            let mut rows=sql_query("SELECT jsonb_build_object('sequence',seq,'taskId',task_id,'actor',actor,'kind',kind,'title',title,'details',details,'occurredAt',occurred_at,'read',read_at IS NOT NULL) AS value FROM hagency_project_v1.notifications WHERE project_id=$1 AND recipient=$2 AND ($3=0 OR seq<$3) ORDER BY seq DESC LIMIT $4")
+                .bind::<Text,_>(&a.project).bind::<Text,_>(&p.mxid).bind::<BigInt,_>(before).bind::<BigInt,_>(limit+1).load::<Row>(db).await?.into_iter().map(|r|r.value).collect::<Vec<_>>();
+            let more=rows.len()>limit as usize; rows.truncate(limit as usize);
             let count={
                 use crate::schema::project_tables::notifications as q;
                 let params = (&a.project, &p.mxid);
