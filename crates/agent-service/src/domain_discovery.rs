@@ -108,8 +108,8 @@ impl DomainStore {
         if let Some(after) = after {
             key(after)?;
         }
-        self.db.write_transaction(async |db:&mut AsyncPgConnection| {
-                Self::authorize(db,p,now).await?;
+        self.db.transaction(async |db:&mut AsyncPgConnection| {
+                Self::authorize_identity(db,p,now).await?;
                 let mut agents=sql_query("SELECT a.id,a.puppet_mxid,a.display_name,u.mxid AS owner_mxid,a.visibility,a.state,(a.owner_user_id=$1) AS is_mine FROM hagency_agent_v1.agents a JOIN hagency_agent_v1.users u ON u.id=a.owner_user_id WHERE u.active AND a.execution_kind='personal' AND a.state IN ('active','suspended') AND a.visibility='public' AND a.id>$2 ORDER BY a.id LIMIT 257").bind::<Text,_>(&p.user_id).bind::<Text,_>(after.unwrap_or("")).load::<DiscoverableAgent>(db).await?;
                 let more=agents.len()>256;agents.truncate(256);
                 let next=if more {agents.last().map(|a|a.id.clone())} else {None};

@@ -1893,8 +1893,8 @@ impl DomainStore {
         now: i64,
     ) -> Result<Room> {
         self.db
-            .write_transaction(async move |db: &mut AsyncPgConnection| {
-                Self::authorize(db, p, now).await?;
+            .transaction(async move |db: &mut AsyncPgConnection| {
+                Self::authorize_identity(db, p, now).await?;
 
                 Self::room_db(db, room_id, project_id).await
             })
@@ -1918,8 +1918,8 @@ impl DomainStore {
     /// before returning it to clients; authentication alone is not discoverability.
     pub async fn projects(&self, p: &Principal, now: i64) -> Result<Vec<Project>> {
         self.db
-            .write_transaction(async move |db: &mut AsyncPgConnection| {
-                Self::authorize(db, p, now).await?;
+            .transaction(async move |db: &mut AsyncPgConnection| {
+                Self::authorize_identity(db, p, now).await?;
                 Ok({
                     use crate::schema::agent_tables::projects as q;
                     q::table
@@ -1935,8 +1935,8 @@ impl DomainStore {
 
     pub async fn agent(&self, p: &Principal, id: &str, now: i64) -> Result<Agent> {
         self.db
-            .write_transaction(async move |db: &mut AsyncPgConnection| {
-                Self::authorize(db, p, now).await?;
+            .transaction(async move |db: &mut AsyncPgConnection| {
+                Self::authorize_identity(db, p, now).await?;
 
                 Self::agent_db(db, p, id).await
             })
@@ -1945,8 +1945,8 @@ impl DomainStore {
 
     pub async fn binding(&self, p: &Principal, id: &str, now: i64) -> Result<Binding> {
         self.db
-            .write_transaction(async move |db: &mut AsyncPgConnection| {
-                Self::authorize(db, p, now).await?;
+            .transaction(async move |db: &mut AsyncPgConnection| {
+                Self::authorize_identity(db, p, now).await?;
 
                 Self::binding_db(db, p, id).await
             })
@@ -1988,8 +1988,8 @@ impl DomainStore {
 
     pub async fn agents(&self, p: &Principal, now: i64) -> Result<Vec<Agent>> {
         self.db
-            .write_transaction(async move |db: &mut AsyncPgConnection| {
-                Self::authorize(db, p, now).await?;
+            .transaction(async move |db: &mut AsyncPgConnection| {
+                Self::authorize_identity(db, p, now).await?;
                 Ok({
                     use crate::schema::agent_tables::agents as q;
                     let params = (&p.user_id,);
@@ -2050,8 +2050,8 @@ impl DomainStore {
 
     pub async fn bindings(&self, p: &Principal, agent_id: &str, now: i64) -> Result<Vec<Binding>> {
         self.db
-            .write_transaction(async move |db: &mut AsyncPgConnection| {
-                Self::authorize(db, p, now).await?;
+            .transaction(async move |db: &mut AsyncPgConnection| {
+                Self::authorize_identity(db, p, now).await?;
                 Self::agent_db(db, p, agent_id).await?;
                 Ok({
                     use crate::schema::agent_tables::bindings as q;
