@@ -63,3 +63,70 @@ async fn postgres_pending_routing_cursor_wraps_with_permanent_history_and_partia
         .await
         .unwrap();
 }
+
+#[tokio::test]
+#[ignore = "requires dedicated PostgreSQL database via HAGENCY_AGENT_TEST_DATABASE_URL"]
+async fn postgres_shared_room_lookups_use_indexes() {
+    let (name, url, mut admin) = database().await;
+    {
+        let _f = fixture_at(&url).await;
+        let mut db = AsyncPgConnection::establish(&url).await.unwrap();
+        // Bulk history only: bypass the history guards and foreign keys.
+        db.batch_execute(
+            "SET session_replication_role=replica;
+            INSERT INTO hagency_agent_v1.management_shared_intake(id,assignment_id,event_id,event_payload,event_digest,control_revision,received_at_ms,expires_at_ms,state,reason)
+             SELECT 'sin_'||i,'assignment_'||(i%50),'$event_'||i,jsonb_build_object('room_id','!room_'||(i%5000)||':example.test','sender_mxid','@user:example.test','body','hello')::text,'digest',1,i,i+1,'expired','event_expired'
+             FROM generate_series(1,100000)i;
+            INSERT INTO hagency_agent_v1.management_shared_e2ee_candidates(assignment_id,event_id,payload,received_at_ms,state)
+             SELECT 'assignment_'||(i%50),'$event_'||i,jsonb_build_object('room_id','!room_'||(i%5000)||':example.test','sender_mxid','@user:example.test')::text,i,'confirmed'
+             FROM generate_series(1,100000)i;
+            SET session_replication_role=DEFAULT;
+            ANALYZE hagency_agent_v1.management_shared_intake;
+            ANALYZE hagency_agent_v1.management_shared_e2ee_candidates;",
+        )
+        .await
+        .unwrap();
+        #[derive(diesel::QueryableByName)]
+        struct Plan {
+            #[diesel(sql_type=Json, column_name="QUERY PLAN")]
+            value: serde_json::Value,
+        }
+        for (query, index) in [
+            (
+                "SELECT i.id FROM hagency_agent_v1.management_shared_intake i WHERE i.event_payload::jsonb->>'room_id'='!room_7:example.test'",
+                "shared_intake_room",
+            ),
+            (
+                "SELECT c.assignment_id FROM hagency_agent_v1.management_shared_e2ee_candidates c WHERE c.payload::jsonb->>'room_id'='!room_7:example.test' AND c.received_at_ms>50000",
+                "shared_e2ee_candidate_room",
+            ),
+        ] {
+            let plan = sql_query(format!("EXPLAIN (FORMAT JSON) {query}"))
+                .get_result::<Plan>(&mut db)
+                .await
+                .unwrap()
+                .value;
+            assert!(plan.to_string().contains(index), "{plan}");
+            #[derive(diesel::QueryableByName)]
+            struct Line {
+                #[diesel(sql_type=diesel::sql_types::Text, column_name="QUERY PLAN")]
+                value: String,
+            }
+            let text = sql_query(format!("EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF) {query}"))
+                .load::<Line>(&mut db)
+                .await
+                .unwrap();
+            println!(
+                "{index}:\n{}",
+                text.into_iter()
+                    .map(|l| l.value)
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            );
+        }
+    }
+    admin
+        .batch_execute(&format!("DROP DATABASE {name}"))
+        .await
+        .unwrap();
+}
