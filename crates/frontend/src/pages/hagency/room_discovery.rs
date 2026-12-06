@@ -61,7 +61,7 @@ pub fn RoomDiscovery(project_id: Signal<String>, room: Signal<String>) -> Elemen
         if !rows(&data,"rooms").is_empty() {
             label {class:"hg-field","Room" select {class:"hg-input",value:room(),onchange:move |e| room.set(e.value()),
                 option {value:"","Select a Room"}
-                for item in rows(&data,"rooms") {option {value:text(&item,"roomId"),{name(&item,"roomId")}}}
+                for (room_key, item) in keyed_rows(&data,"rooms","roomId") {option {key:"{room_key}",value:text(&item,"roomId"),{name(&item,"roomId")}}}
             }}
         }
         if !room().is_empty() {
@@ -69,7 +69,7 @@ pub fn RoomDiscovery(project_id: Signal<String>, room: Signal<String>) -> Elemen
             if agents().is_none() {p {role:"status","Loading Agents…"}}
             if let Some((project,selected,Err(error)))=agents() {if project==project_id()&&selected==room() {p {role:"alert","{error}"}}}
             if !roster.is_null()&&rows(&roster,"agents").is_empty() {p {class:"hg-note","No visible Agents in this Room."}}
-            for agent in rows(&roster,"agents") {div {class:"hg-stack",key:"{agent}",
+            for (agent_id, agent) in keyed_rows(&roster,"agents","agentId") {div {class:"hg-stack",key:"{agent_id}",
                 div {class:"hg-heading",strong {{text(&agent,"displayName")}}span {class:"hg-badge","Public service"}if agent["isMine"]==true {span {class:"hg-badge","Mine"}}}
                 p {class:"hg-note",{format!("Owner: {} · Binding: {}",text(&agent,"ownerMxid"),text(&agent,"bindingState"))}}
                 details {summary {"Matrix identity"}code {{text(&agent,"puppetMxid")}}}

@@ -34,7 +34,7 @@ pub fn Projects() -> Element {
             label {class:"hg-field", "Project"
                 select {class:"hg-input", value:project_id(), disabled:busy(), onchange:move |e| {project_id.set(e.value());room.set(String::new());message.set(String::new());},
                     option {value:"", "Select a Project"}
-                    for item in rows(&data,"projects") {option {value:text(&item,"id"), {name(&item,"spaceId")}}}
+                    for (project_key, item) in keyed_rows(&data,"projects","id") {option {key:"{project_key}",value:text(&item,"id"), {name(&item,"spaceId")}}}
                 }
             }
         }
