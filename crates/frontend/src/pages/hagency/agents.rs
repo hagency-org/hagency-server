@@ -121,7 +121,7 @@ pub fn Agents() -> Element {
             if let Some(Err(error))=public_agents() {p {role:"alert","{error}"}}
             if let Some(Ok(catalog))=public_agents() {
                 if rows(&catalog,"agents").is_empty() {p {class:"hg-note","No public Agent services are available."}}
-                for agent in rows(&catalog,"agents") {div {class:"hg-stack",key:"{agent}",
+                for (agent_id, agent) in rows(&catalog,"agents").into_iter().map(|agent| (text(&agent, "id"), agent)) {div {class:"hg-stack",key:"{agent_id}",
                     div {class:"hg-heading",strong {{text(&agent,"displayName")}}span {class:"hg-badge","Public service"}if agent["isMine"]==true {span {class:"hg-badge","Mine"}}}
                     p {class:"hg-note",{format!("Creator: {}",text(&agent,"ownerMxid"))}}
                     details {summary {"Matrix identity"}code {{text(&agent,"puppetMxid")}}}
