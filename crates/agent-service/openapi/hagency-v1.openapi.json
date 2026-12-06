@@ -13686,7 +13686,7 @@
           "serializedFields": [
             "lease",
             "binding_id",
-                  "limit"
+            "limit"
           ],
           "strictInput": true
         },
@@ -17612,7 +17612,7 @@
     }
   },
   "x-source-sha256": {
-    "crates/agent-service/src/api.rs": "bea5faba766799d814035541539566fc92988d660fdbe506a502ce0a445e7a1a",
+    "crates/agent-service/src/api.rs": "4bb34145236a5af382cd1ce8ba3c0f40878c9f8fcdfa7ffc21aeae4926af6a86",
     "crates/agent-service/src/api_transport.rs": "d9d48cd8867592033987b40e297e5880f52d174917c2bcb7f07fffbb3a57d093",
     "crates/agent-service/src/transport_history.rs": "1d61b13ea345751e23d7d9078acb5c389d1fc8e71a827a25db9ebfb3c389266e",
     "crates/agent-service/src/api_configuration.rs": "300a8bc39ea2de23d653b7492787d7392323cc37c2fb979d6a60c83d6fa6c81f",
