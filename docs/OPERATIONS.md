@@ -307,9 +307,17 @@ its identity, original size, SHA-256 and receipt, clears its payload and frees
 the active 20-file/40-MiB allowance. Physical reclamation follows normal VACUUM.
 
 Browser login budgets use the direct socket IP, ignoring untrusted forwarding
-headers. Users behind one reverse proxy share that peer's budget; configure
-appropriate proxy-side admission for the deployment. Do not trust arbitrary
-client-supplied IP headers. See [dependency security](DEPENDENCY_SECURITY.md)
+headers. Users behind one reverse proxy share that peer's budget unless the
+proxy is listed in `trusted_proxies` (IP addresses or CIDR networks, empty by
+default). For a request whose socket peer is listed, the budget belongs to the
+right-most `X-Forwarded-For` hop that is not itself listed; entries left of it
+are client-supplied and ignored. List only proxies that append the peer they
+received to `X-Forwarded-For`, and never a network that clients can reach the
+listener from directly. Requests rejected before any upstream call (wrong
+content type or no usable bearer token) count against a separate, larger budget
+so they cannot lock out valid sign-ins. A fresh OAuth sign-in that waits for
+Matrix provisioning holds one of a few dedicated slots instead of the shared
+sign-in pool. Pasion routes still see only the direct socket peer. See [dependency security](DEPENDENCY_SECURITY.md)
 for the remaining upstream risks and the expiring CI review policy.
 
 BFF reads and writes both require the original CSRF token; `/session` remains

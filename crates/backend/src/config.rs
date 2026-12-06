@@ -30,6 +30,11 @@ pub struct HostConfig {
     pub authorization_window_ms: Option<i64>,
     #[serde(default)]
     pub read_timeout_ms: Option<u64>,
+    /// Reverse proxies (IP addresses or CIDR networks) whose X-Forwarded-For
+    /// names the browser client for sign-in rate limits. Empty by default:
+    /// only the direct socket peer is used.
+    #[serde(default)]
+    pub trusted_proxies: Vec<String>,
     #[serde(default)]
     pub queue: QueueConfig,
     #[serde(default)]
@@ -180,6 +185,25 @@ impl HostConfig {
         );
         Ok(window)
     }
+    /// Parsed `trusted_proxies`; a bare address trusts exactly that address.
+    pub(crate) fn trusted_proxy_networks(&self) -> anyhow::Result<Vec<ipnet::IpNet>> {
+        self.trusted_proxies
+            .iter()
+            .map(|value| {
+                let network = value
+                    .parse::<ipnet::IpNet>()
+                    .or_else(|_| value.parse::<std::net::IpAddr>().map(ipnet::IpNet::from))
+                    .map_err(|_| {
+                        anyhow::anyhow!("trusted_proxies entry {value:?} is not an IP or CIDR")
+                    })?;
+                anyhow::ensure!(
+                    network.prefix_len() > 0,
+                    "trusted_proxies entry {value:?} would trust every client address"
+                );
+                Ok(network.trunc())
+            })
+            .collect()
+    }
 }
 fn board_enabled() -> bool {
     true
@@ -313,6 +337,7 @@ impl Config {
         self.queue.validate()?;
         self.browser_session_ttl_ms()?;
         self.identity_window_ms()?;
+        self.trusted_proxy_networks()?;
         anyhow::ensure!(
             self.read_timeout_ms.unwrap_or(8000) > 0,
             "timeouts must be positive"
@@ -484,6 +509,32 @@ mod encrypted_delivery_tests {
                 valid,
                 "{lease_ms}"
             );
+        }
+    }
+
+    #[test]
+    fn trusted_proxies_default_to_none_and_accept_only_bounded_networks() {
+        let base = "listen='127.0.0.1:8088'\npublic_origin='http://127.0.0.1:8088'\ndatabase_url='postgres://localhost/hagency'\npalpo_config='palpo.toml'\n";
+        let config: HostConfig = toml::from_str(base).unwrap();
+        assert!(config.trusted_proxy_networks().unwrap().is_empty());
+        let config: HostConfig = toml::from_str(&format!(
+            "{base}trusted_proxies=['10.0.0.7', '172.16.5.9/12', '::1', 'fd00::/8']\n"
+        ))
+        .unwrap();
+        let networks: Vec<String> = config
+            .trusted_proxy_networks()
+            .unwrap()
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        assert_eq!(
+            networks,
+            ["10.0.0.7/32", "172.16.0.0/12", "::1/128", "fd00::/8"]
+        );
+        for rejected in ["0.0.0.0/0", "::/0", "proxy.internal", "10.0.0.1/33", ""] {
+            let config: HostConfig =
+                toml::from_str(&format!("{base}trusted_proxies=['{rejected}']\n")).unwrap();
+            assert!(config.trusted_proxy_networks().is_err(), "{rejected}");
         }
     }
 
