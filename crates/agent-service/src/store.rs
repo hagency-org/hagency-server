@@ -337,14 +337,20 @@ impl Store {
         now: i64,
         device: bool,
     ) -> Result<Principal> {
+        if credential.len() != 64 {
+            return Err(Error::Unauthorized("authentication_required"));
+        }
+        // The identity snapshot is one SELECT. Operations that mutate state still
+        // revalidate it in their own transaction before making a change.
         self.db
-            .transaction(async |db| {
-                // Read-only identity snapshot: every operational Domain/Transport call
-                // revalidates it under its own transaction lock. Autocommit row locks here
-                // can invert owner/session ordering against configuration publication.
-                Self::principal(&mut *db, credential, now, device, false).await
+            .with_connection(async |db| {
+                match Self::principal(db, credential, now, device, false).await {
+                    // A completed credential rejection can reuse the connection.
+                    Err(Error::Database(error)) => Err(error),
+                    outcome => Ok(outcome),
+                }
             })
-            .await
+            .await?
     }
     pub async fn renew(&self, credential: &str, identity: Identity, now: i64) -> Result<i64> {
         self.renew_with_window(credential, identity, None, now)
@@ -640,6 +646,18 @@ mod tests {
             .unwrap();
         crate::assert_entity_id(&s.user_id, "usr_");
         crate::assert_entity_id(&device.device_id, "dev_");
+        let checkouts = store.db.checkout_count();
+        assert!(matches!(
+            store.authenticate("short", base, false).await,
+            Err(Error::Unauthorized("authentication_required"))
+        ));
+        assert_eq!(store.db.checkout_count(), checkouts);
+        let connections = store.db.status().size;
+        assert!(matches!(
+            store.authenticate(&secret_token(), base, false).await,
+            Err(Error::Unauthorized("authorization_expired"))
+        ));
+        assert_eq!(store.db.status().size, connections);
         let principal = store
             .authenticate(&s.token, base + 10_000, false)
             .await
