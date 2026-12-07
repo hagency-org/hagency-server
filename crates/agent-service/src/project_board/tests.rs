@@ -537,6 +537,137 @@ async fn postgres_board_http_authentication_live_membership_and_typed_payloads()
         .send(&service)
         .await;
     assert_eq!(response.status_code, Some(StatusCode::OK));
+    assert_eq!(
+        response.headers().get("x-content-type-options").unwrap(),
+        "nosniff"
+    );
+    for (index, (content_type, bytes, expected)) in [
+        ("text/plain", "纯文本 notes\n".as_bytes(), StatusCode::OK),
+        ("text/markdown", b"# Notes\n".as_slice(), StatusCode::OK),
+        ("application/json", b"{\"a\":1}".as_slice(), StatusCode::OK),
+        (
+            "application/zip",
+            b"PK\x05\x06\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0".as_slice(),
+            StatusCode::OK,
+        ),
+        (
+            "image/webp",
+            b"RIFF\x1a\0\0\0WEBPVP8L\x0d\0\0\0".as_slice(),
+            StatusCode::OK,
+        ),
+        (
+            "text/plain",
+            b"\xff\xfe".as_slice(),
+            StatusCode::BAD_REQUEST,
+        ),
+        ("text/html", b"<b>x</b>".as_slice(), StatusCode::BAD_REQUEST),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut response = TestClient::post(format!("{root}/tasks/{id}/attachments"))
+            .add_header("host", "example.test", true)
+            .bearer_auth(&alice_token)
+            .json(&json!({"idempotencyKey":format!("typed-{index}"),"filename":format!("typed-{index}"),"contentType":content_type,"data":STANDARD.encode(bytes)}))
+            .send(&service)
+            .await;
+        assert_eq!(response.status_code, Some(expected), "{content_type}");
+        if expected != StatusCode::OK {
+            continue;
+        }
+        let uploaded = response.take_json::<Value>().await.unwrap();
+        let attachment = uploaded["attachment"].as_str().unwrap();
+        let mut response = TestClient::get(format!("{root}/tasks/{id}/attachments/{attachment}"))
+            .add_header("host", "example.test", true)
+            .bearer_auth(&bob_token)
+            .send(&service)
+            .await;
+        assert_eq!(
+            response.headers().get("content-type").unwrap(),
+            "application/json; charset=utf-8"
+        );
+        let download = response.take_json::<Value>().await.unwrap();
+        assert_eq!(download["contentType"], content_type);
+        assert_eq!(download["data"], STANDARD.encode(bytes));
+    }
+    // Bob is neither creator nor assignee: only exact mentions reach him.
+    for (index, body) in [
+        format!("请{}查看", bob.mxid),
+        format!("**{}**", bob.mxid),
+        format!("({}).", bob.mxid),
+        format!("{}x and mail{}", bob.mxid, bob.mxid),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let response = TestClient::post(format!("{root}/tasks/{id}/comments"))
+            .add_header("host", "example.test", true)
+            .bearer_auth(&alice_token)
+            .json(&json!({"idempotencyKey":format!("mention-{index}"),"body":body}))
+            .send(&service)
+            .await;
+        assert_eq!(response.status_code, Some(StatusCode::OK));
+    }
+    let notifications = async |query: &str| {
+        let mut response = TestClient::get(format!("{root}/board/notifications{query}"))
+            .add_header("host", "example.test", true)
+            .bearer_auth(&bob_token)
+            .send(&service)
+            .await;
+        let status = response.status_code.unwrap();
+        (status, response.take_json::<Value>().await.unwrap())
+    };
+    let (status, all) = notifications("").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(all["unread"], 3);
+    assert_eq!(all["items"].as_array().unwrap().len(), 3);
+    assert_eq!(all["hasMore"], false);
+    let mut validator = std::process::Command::new("python3")
+        .arg(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../scripts/validate-agent-openapi.py"
+        ))
+        .args([
+            "--check-get-response",
+            "/hagency/api/v1/projects/{projectId}/board/notifications",
+        ])
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    serde_json::to_writer(validator.stdin.take().unwrap(), &all).unwrap();
+    assert!(validator.wait().unwrap().success());
+    let (status, first) = notifications("?limit=1").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(first["items"].as_array().unwrap().len(), 1);
+    assert_eq!(first["items"][0], all["items"][0]);
+    assert_eq!(first["hasMore"], true);
+    let next = first["next"].as_i64().unwrap();
+    let (status, second) = notifications(&format!("?before={next}&limit=2")).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        second["items"].as_array().unwrap()[..],
+        all["items"].as_array().unwrap()[1..]
+    );
+    assert_eq!(second["hasMore"], false);
+    // The original `after` spelling of the same older-than cursor still works.
+    let (status, legacy) = notifications(&format!("?after={next}&limit=2")).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(legacy["items"], second["items"]);
+    for query in [
+        "?limit=0",
+        "?limit=101",
+        "?limit=-1",
+        "?before=-1",
+        "?before=1&after=1",
+        "?before=1&before=2",
+        "?cursor=1",
+    ] {
+        assert_eq!(
+            notifications(query).await.0,
+            StatusCode::BAD_REQUEST,
+            "{query}"
+        );
+    }
     members.write().unwrap().remove(&bob.mxid);
     for path in [
         format!("{root}/board"),
@@ -924,6 +1055,121 @@ fn attachments_reject_invalid_content_names_and_sizes() {
     input.data = STANDARD.encode(vec![0; 2 * 1024 * 1024 + 1]);
     assert!(collaboration::attachment_bytes(&input).is_err());
 }
+#[test]
+fn attachments_accept_common_types_only_when_content_matches() {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    let check = |content_type: &str, bytes: &[u8]| {
+        collaboration::attachment_bytes(&AttachmentUpload {
+            idempotency_key: "upload".into(),
+            filename: "fixture".into(),
+            content_type: content_type.into(),
+            data: STANDARD.encode(bytes),
+        })
+        .is_ok()
+    };
+    let webp = b"RIFF\x1a\x00\x00\x00WEBPVP8L\x0d\x00\x00\x00";
+    let zip = b"PK\x03\x04\x14\x00\x00\x00\x08\x00";
+    for (content_type, bytes) in [
+        ("text/plain", "Notes\n\tindented\r\n\u{feff}中文".as_bytes()),
+        (
+            "text/markdown",
+            "# Title\n\n- **@alice:example.test**".as_bytes(),
+        ),
+        ("application/json", b"{\"ok\":[1,2,3]}".as_slice()),
+        ("application/json", "\u{feff}{\"bom\":true}".as_bytes()),
+        ("image/gif", b"GIF87a".as_slice()),
+        ("image/gif", b"GIF89a".as_slice()),
+        ("text/csv", b"name,count\r\na,2".as_slice()),
+        ("image/webp", webp.as_slice()),
+        ("application/zip", zip.as_slice()),
+        ("application/zip", b"PK\x05\x06\x00\x00\x00\x00".as_slice()),
+        ("application/octet-stream", zip.as_slice()),
+        ("application/octet-stream", webp.as_slice()),
+        ("application/pdf", b"%PDF-1.7\n".as_slice()),
+        ("image/jpeg", b"\xff\xd8\xff\xe0".as_slice()),
+    ] {
+        assert!(check(content_type, bytes), "{content_type} {bytes:?}");
+    }
+    for (content_type, bytes) in [
+        ("text/plain", b"invalid \xff utf-8".as_slice()),
+        ("text/plain", b"nul\0byte".as_slice()),
+        ("text/markdown", b"\x1b[31mterminal escape".as_slice()),
+        ("text/plain", b"\x89PNG\r\n\x1a\nimage".as_slice()),
+        ("application/json", b"{\"truncated\":".as_slice()),
+        ("application/json", b"not json".as_slice()),
+        ("image/webp", b"RIFF\x1a\x00\x00\x00WAVEfmt ".as_slice()),
+        ("image/webp", b"RIFF".as_slice()),
+        ("application/zip", b"plain text".as_slice()),
+        ("image/png", webp.as_slice()),
+        ("application/octet-stream", b"%PDF-1.7\n".as_slice()),
+        ("image/gif", b"GIF00x".as_slice()),
+        ("text/csv", b"bad\0text".as_slice()),
+        ("text/html", b"<script>alert(1)</script>".as_slice()),
+        ("image/svg+xml", b"<svg/>".as_slice()),
+        ("TEXT/PLAIN", b"case matters".as_slice()),
+    ] {
+        assert!(!check(content_type, bytes), "{content_type} {bytes:?}");
+    }
+}
+#[test]
+fn comment_mentions_follow_matrix_user_id_grammar() {
+    let ids = |text: &str| {
+        collaboration::mentioned_user_ids(text)
+            .into_iter()
+            .collect::<Vec<_>>()
+    };
+    for text in [
+        "@alice:server",
+        "ping @alice:server.",
+        "ping @alice:server, thanks",
+        "**@alice:server**",
+        "(@alice:server)",
+        "请@alice:server查看",
+        "请 @alice:server。",
+        "「@alice:server」，谢谢",
+        "<@alice:server>!",
+        "[Alice](https://matrix.to/#/@alice:server)",
+        "cc:@alice:server;",
+        "@alice:server-",
+    ] {
+        assert_eq!(ids(text), ["@alice:server"], "{text}");
+    }
+    assert_eq!(
+        ids("@bob.smith_1=2/3+x-y:chat.example.test:8448. and @carol:[2001:db8::1]:443)"),
+        [
+            "@bob.smith_1=2/3+x-y:chat.example.test:8448",
+            "@carol:[2001:db8::1]:443"
+        ]
+    );
+    assert_eq!(
+        ids("@a:one.test @a:one.test,@b:two.test"),
+        ["@a:one.test", "@b:two.test"]
+    );
+    for text in [
+        "mail@alice:server",
+        "@alice:server_x",
+        "@alice:serverx",
+        "@alice:server:84x",
+        "@alice",
+        "@alice:",
+        "@:server",
+        "@alice:.",
+        "@alice:[]",
+        "@ali ce:server",
+        "@alice server",
+    ] {
+        assert!(
+            !ids(text).contains(&"@alice:server".to_owned()),
+            "{text} -> {:?}",
+            ids(text)
+        );
+    }
+    for text in ["@alice:server:123456", "@alice:server:65536"] {
+        assert!(ids(text).is_empty(), "{text}");
+    }
+    assert_eq!(ids("@alice:server:65535"), ["@alice:server:65535"]);
+    assert!(ids(&format!("@{}:server", "a".repeat(260))).is_empty());
+}
 #[tokio::test]
 #[ignore = "requires dedicated PostgreSQL database via HAGENCY_AGENT_TEST_DATABASE_URL"]
 async fn postgres_collaboration_notifications_diffs_attachments_and_authorization() {
@@ -968,7 +1214,7 @@ async fn postgres_collaboration_notifications_diffs_attachments_and_authorizatio
         )
         .await
         .unwrap();
-    let inbox = board.notifications(&bob, &bob_access, 0).await.unwrap();
+    let inbox = board.notifications(&bob, &bob_access, 0, 50).await.unwrap();
     assert_eq!(inbox["unread"], 1);
     assert_eq!(inbox["items"][0]["taskId"], task);
     assert!(
@@ -979,7 +1225,7 @@ async fn postgres_collaboration_notifications_diffs_attachments_and_authorizatio
             .any(|f| f["field"] == "assigneeMxid" && f["after"] == bob.mxid)
     );
     assert_eq!(
-        board.notifications(&alice, &access, 0).await.unwrap()["unread"],
+        board.notifications(&alice, &access, 0, 50).await.unwrap()["unread"],
         0
     );
     let sequence = inbox["items"][0]["sequence"].as_i64().unwrap();
@@ -995,7 +1241,7 @@ async fn postgres_collaboration_notifications_diffs_attachments_and_authorizatio
         .await
         .unwrap();
     assert_eq!(
-        board.notifications(&bob, &bob_access, 0).await.unwrap()["unread"],
+        board.notifications(&bob, &bob_access, 0, 50).await.unwrap()["unread"],
         1
     );
     board
@@ -1010,7 +1256,7 @@ async fn postgres_collaboration_notifications_diffs_attachments_and_authorizatio
         .await
         .unwrap();
     assert_eq!(
-        board.notifications(&bob, &bob_access, 0).await.unwrap()["unread"],
+        board.notifications(&bob, &bob_access, 0, 50).await.unwrap()["unread"],
         0
     );
     let bytes = b"\x89PNG\r\n\x1a\nattachment fixture";
@@ -1066,9 +1312,9 @@ async fn postgres_collaboration_notifications_diffs_attachments_and_authorizatio
             .await
             .is_err()
     );
-    assert!(board.notifications(&bob, &revoked, 0).await.is_err());
+    assert!(board.notifications(&bob, &revoked, 0, 50).await.is_err());
     assert_eq!(
-        board.notifications(&bob, &bob_access, 0).await.unwrap()["unread"],
+        board.notifications(&bob, &bob_access, 0, 50).await.unwrap()["unread"],
         1
     );
     board

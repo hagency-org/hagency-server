@@ -7892,14 +7892,36 @@
             }
           },
           {
-            "name": "after",
+            "name": "before",
             "in": "query",
             "schema": {
               "type": "integer",
               "minimum": 0,
               "default": 0
             },
-            "description": "Exclusive older-than sequence; zero returns newest 50."
+            "description": "Exclusive older-than sequence (the previous page's next); zero returns the newest page."
+          },
+          {
+            "name": "after",
+            "in": "query",
+            "deprecated": true,
+            "schema": {
+              "type": "integer",
+              "minimum": 0,
+              "default": 0
+            },
+            "description": "Legacy spelling of before (same exclusive older-than sequence); must not be combined with before."
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 100,
+              "default": 50
+            },
+            "description": "Page size."
           }
         ],
         "responses": {
@@ -10144,14 +10166,36 @@
             }
           },
           {
-            "name": "after",
+            "name": "before",
             "in": "query",
             "schema": {
               "type": "integer",
               "minimum": 0,
               "default": 0
             },
-            "description": "Exclusive older-than sequence; zero returns newest 50."
+            "description": "Exclusive older-than sequence (the previous page's next); zero returns the newest page."
+          },
+          {
+            "name": "after",
+            "in": "query",
+            "deprecated": true,
+            "schema": {
+              "type": "integer",
+              "minimum": 0,
+              "default": 0
+            },
+            "description": "Legacy spelling of before (same exclusive older-than sequence); must not be combined with before."
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 100,
+              "default": 50
+            },
+            "description": "Page size."
           }
         ],
         "responses": {
@@ -16940,6 +16984,13 @@
               "image/png",
               "image/jpeg",
               "application/pdf",
+              "image/gif",
+              "image/webp",
+              "application/zip",
+              "text/plain",
+              "text/markdown",
+              "text/csv",
+              "application/json",
               "application/octet-stream"
             ]
           },
@@ -17108,7 +17159,7 @@
             "items": {
               "$ref": "#/components/schemas/BoardNotification"
             },
-            "maxItems": 50
+            "maxItems": 100
           }
         },
         "required": [
@@ -17612,11 +17663,11 @@
     }
   },
   "x-source-sha256": {
-    "crates/agent-service/src/api.rs": "efe3a8d949570b1bfb7df96960ad8e48938edd698b803e9bcccc3bed7307eb49",
+    "crates/agent-service/src/api.rs": "4d3e27515ca66025dfcfb62eba635204ececb55662c68270f1cfa06d6c98865c",
     "crates/agent-service/src/api_transport.rs": "d9d48cd8867592033987b40e297e5880f52d174917c2bcb7f07fffbb3a57d093",
     "crates/agent-service/src/transport_history.rs": "1d61b13ea345751e23d7d9078acb5c389d1fc8e71a827a25db9ebfb3c389266e",
     "crates/agent-service/src/api_configuration.rs": "300a8bc39ea2de23d653b7492787d7392323cc37c2fb979d6a60c83d6fa6c81f",
-    "crates/agent-service/src/api_project_board.rs": "b775fe701a063bf817f3c50e87e6fd5bcf8891cf8205e987a70c6722aa56cea9",
+    "crates/agent-service/src/api_project_board.rs": "e28504c9036e9a070e5481c85267e74d602fdb3e18185dd227b95b7effd82160",
     "crates/agent-service/src/workers.rs": "1a2d8c6106d5c4058586ce085b2b48e7a93ef315a51f6fe1159672d27582f8e1",
     "crates/agent-service/src/transport.rs": "57c4f862819b3897e171ec7335751acfb213cf11a5ad5c25fa3cf40a4b4233ab",
     "crates/agent-service/src/owner_direct.rs": "8b00c34274b1cc100c347cb46f96fd88dbee9f1611aa6eedfe3501dc31bf58fa",
