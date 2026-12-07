@@ -405,7 +405,7 @@ impl TransportStore {
     /// Trusted gateway lookup, never directly exposed as a user HTTP endpoint.
     pub async fn binding_scope(&self, binding_id: &str) -> Result<RoutingScope> {
         self.db
-            .write_transaction(async |db: &mut AsyncPgConnection| {
+            .transaction(async |db: &mut AsyncPgConnection| {
                 let scope = Self::scope(db, binding_id).await?;
                 if !scope.active {
                     return Err(Error::Unauthorized("binding_not_running"));
@@ -416,7 +416,7 @@ impl TransportStore {
     }
     /// Trusted AS routing discovery. Actual Matrix memberships still require live facts.
     pub async fn routing_scopes(&self, room_id: &str) -> Result<Vec<RoutingScope>> {
-        self.db.write_transaction(async |db:&mut AsyncPgConnection| {
+        self.db.transaction(async |db:&mut AsyncPgConnection| {
 
             let rows=sql_query("SELECT b.id AS binding_id,a.owner_user_id,u.mxid AS owner_mxid,a.puppet_mxid,a.id AS agent_id,b.room_id,coalesce(p.space_id,'') AS space_id,b.generation AS binding_generation,b.thread_auto_reply,(u.active AND a.state='active' AND b.state='active' AND NOT b.admin_project_paused AND NOT b.admin_room_paused AND ((b.scope_kind='project' AND a.visibility='public' AND p.active AND r.active) OR (b.scope_kind='owner_direct' AND a.owner_direct_room_id=b.room_id))) AS active,(u.active AND a.state='active' AND b.state='suspended' AND b.owner_service_paused AND NOT b.admin_project_paused AND NOT b.admin_room_paused AND ((b.scope_kind='project' AND a.visibility='public' AND p.active AND r.active) OR (b.scope_kind='owner_direct' AND a.owner_direct_room_id=b.room_id))) AS service_paused FROM hagency_agent_v1.bindings b JOIN hagency_agent_v1.agents a ON a.id=b.agent_id JOIN hagency_agent_v1.users u ON u.id=a.owner_user_id LEFT JOIN hagency_agent_v1.projects p ON p.id=b.project_id LEFT JOIN hagency_agent_v1.rooms r ON r.room_id=b.room_id AND r.project_id=b.project_id WHERE b.room_id=$1")
                 .bind::<Text,_>(room_id).load::<RoutingScope>(db).await?;
