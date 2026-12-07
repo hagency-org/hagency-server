@@ -286,7 +286,7 @@ pub(super) async fn automatic(
         .bind::<Nullable<Text>,_>(p.device_id.as_deref()).get_result::<AgentPerson>(db).await.optional()?.map(|r| r.payload).unwrap_or_default();
     // Rotate a bounded page even when every candidate in it is unavailable.
     // This prevents early live/invalid intents from starving later Agents.
-    let query = "SELECT i.id,i.request_id FROM hagency_agent_v1.management_agent_intents i JOIN hagency_agent_v1.management_agent_recurring_terms t ON t.request_id=i.request_id JOIN hagency_agent_v1.management_shared_assignments a ON a.request_id=i.request_id WHERE i.executor_owner_user_id=$1 AND i.executor_device_id=$2 AND i.state<>'fenced' AND a.state='pending_native' AND i.id>$3 ORDER BY i.id LIMIT 1000";
+    let query = "SELECT i.id,i.request_id FROM hagency_agent_v1.management_agent_intents i JOIN hagency_agent_v1.management_agent_recurring_terms t ON t.request_id=i.request_id JOIN hagency_agent_v1.management_shared_assignments a ON a.request_id=i.request_id WHERE i.executor_owner_user_id=$1 AND i.executor_device_id=$2 AND i.state<>'fenced' AND a.state='pending_native' AND i.id>$3 ORDER BY i.id LIMIT 64";
     let mut ids = sql_query(query)
         .bind::<Text, _>(&p.user_id)
         .bind::<Nullable<Text>, _>(p.device_id.as_deref())

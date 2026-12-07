@@ -18,9 +18,8 @@ retains integer epoch seconds on the wire. Pasion now uses the crates.io Lettre
 release. Its optional async-std dependency appears in Cargo.lock, while the
 server uses Tokio for email.
 
-The updated audit reports zero vulnerability records and five maintenance warnings
-covering paste, pin-utils, chrono, chrono-tz and async-std. The review still
-expires on 2026-11-29. The original review started with 14
+The November 20 audit reported zero vulnerability records and five maintenance warnings
+covering paste, pin-utils, chrono, chrono-tz and async-std. That review expired on 2026-11-29. The original review started with 14
 vulnerability records.
 
 The 2026-11-23 update pins [Pasion #190](https://github.com/meldry-com/pasion/pull/190)
@@ -67,13 +66,13 @@ and informational warning with `security/dependency-policy.json`. It rejects:
   even when the advisory ID and locked version are unchanged. Version 2 policy
   records pin a SHA-256 of the reviewed advisory, version ranges and affected
   metadata; updating that fingerprint requires re-review, not automatic renewal.
-- Changes to the reviewed Pasion JOSE source commit.
+- Changes to the reviewed source commits for Pasion JOSE, Palpo or Palpo Core.
 - Expired, future-dated, duplicated or longer-than-30-day review records.
 - Stale dispositions after a vulnerable dependency is fixed or removed.
 - Malformed reports or a disposition that calls a vulnerable version resolved.
 
 It does not use `cargo audit --ignore`. Existing unresolved findings and warnings
-are printed on every run. The current review expires on **2026-11-29**. Updating
+are printed on every run. The current expiration date is recorded in the [review policy](../security/dependency-policy.json) under `expires_on`. Updating
 that date requires rechecking the call paths, affected operations, upstream fixes
 and source revisions; it is not an automatic renewal.
 Review dates explicitly use Asia/Shanghai, including on UTC GitHub runners.

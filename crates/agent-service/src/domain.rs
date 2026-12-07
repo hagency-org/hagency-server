@@ -494,6 +494,14 @@ impl DomainStore {
     }
     /// Authentication schema must be initialized first. Fixed server identity is never rewritten.
     pub async fn open(url: &str, server: &str, namespace: &str) -> Result<Self> {
+        Self::open_shared(&crate::AgentDatabase::connect(url)?, server, namespace).await
+    }
+    pub async fn open_shared(
+        database: &crate::AgentDatabase,
+        server: &str,
+        namespace: &str,
+    ) -> Result<Self> {
+        let url = database.url.as_str();
         matrix_id(&format!("@service:{server}"), '@')?;
 
         if !namespace.starts_with("_hagency_")
@@ -513,8 +521,8 @@ impl DomainStore {
 
         Ok(Self {
             controller_db: Arc::new(crate::database::DedicatedDatabase::new(db, url)),
-            board: project_board::BoardStore::open(url).await?,
-            db: Arc::new(crate::database::Database::business(url)?),
+            board: project_board::BoardStore::open_with_pool(url, database.store_pool()).await?,
+            db: Arc::new(database.store_pool()),
             server: server.into(),
             namespace: namespace.into(),
         })
@@ -1894,8 +1902,8 @@ impl DomainStore {
         now: i64,
     ) -> Result<Room> {
         self.db
-            .write_transaction(async move |db: &mut AsyncPgConnection| {
-                Self::authorize(db, p, now).await?;
+            .transaction(async move |db: &mut AsyncPgConnection| {
+                Self::authorize_identity(db, p, now).await?;
 
                 Self::room_db(db, room_id, project_id).await
             })
@@ -1919,8 +1927,8 @@ impl DomainStore {
     /// before returning it to clients; authentication alone is not discoverability.
     pub async fn projects(&self, p: &Principal, now: i64) -> Result<Vec<Project>> {
         self.db
-            .write_transaction(async move |db: &mut AsyncPgConnection| {
-                Self::authorize(db, p, now).await?;
+            .transaction(async move |db: &mut AsyncPgConnection| {
+                Self::authorize_identity(db, p, now).await?;
                 Ok({
                     use crate::schema::agent_tables::projects as q;
                     q::table
@@ -1936,8 +1944,8 @@ impl DomainStore {
 
     pub async fn agent(&self, p: &Principal, id: &str, now: i64) -> Result<Agent> {
         self.db
-            .write_transaction(async move |db: &mut AsyncPgConnection| {
-                Self::authorize(db, p, now).await?;
+            .transaction(async move |db: &mut AsyncPgConnection| {
+                Self::authorize_identity(db, p, now).await?;
 
                 Self::agent_db(db, p, id).await
             })
@@ -1949,8 +1957,8 @@ impl DomainStore {
             return self.shared_room_binding(p, id, now).await;
         }
         self.db
-            .write_transaction(async move |db: &mut AsyncPgConnection| {
-                Self::authorize(db, p, now).await?;
+            .transaction(async move |db: &mut AsyncPgConnection| {
+                Self::authorize_identity(db, p, now).await?;
 
                 Self::binding_db(db, p, id).await
             })
@@ -1992,8 +2000,8 @@ impl DomainStore {
 
     pub async fn agents(&self, p: &Principal, now: i64) -> Result<Vec<Agent>> {
         self.db
-            .write_transaction(async move |db: &mut AsyncPgConnection| {
-                Self::authorize(db, p, now).await?;
+            .transaction(async move |db: &mut AsyncPgConnection| {
+                Self::authorize_identity(db, p, now).await?;
                 Ok({
                     use crate::schema::agent_tables::agents as q;
                     let params = (&p.user_id,);
@@ -2054,8 +2062,8 @@ impl DomainStore {
 
     pub async fn bindings(&self, p: &Principal, agent_id: &str, now: i64) -> Result<Vec<Binding>> {
         self.db
-            .write_transaction(async move |db: &mut AsyncPgConnection| {
-                Self::authorize(db, p, now).await?;
+            .transaction(async move |db: &mut AsyncPgConnection| {
+                Self::authorize_identity(db, p, now).await?;
                 // Pool Agents keep their additional rooms in shared_agent_rooms.
                 let shared = Self::shared_room_bindings_db(db, p, agent_id).await?;
                 if shared.is_none() {

@@ -13,6 +13,28 @@ use std::sync::Arc;
 pub const MOUNT: &str = "/auth/";
 pub const ADMIN_CLIENT_ID: &str = "01KMQPADM1N000000000000000";
 
+/// `/readyz` check of the embedded Pasion: one `SELECT 1` on its own pool.
+pub fn readiness_check(
+    pasion: &crate::PasionServer,
+) -> hagency_agent_service::readiness::DependencyCheck {
+    use diesel_async::SimpleAsyncConnection;
+    use hagency_agent_service::Error;
+
+    let pool = pasion.state().repository_factory.pool().clone();
+    Arc::new(move || {
+        let pool = pool.clone();
+        Box::pin(async move {
+            let mut connection = pasion_data::pg::get_connection(&pool)
+                .await
+                .map_err(|_| Error::Unavailable("pasion_database_unavailable"))?;
+            connection
+                .batch_execute("SELECT 1")
+                .await
+                .map_err(|_| Error::Unavailable("pasion_database_unavailable"))
+        })
+    })
+}
+
 pub fn management_policy(
     pasion: &crate::PasionServer,
     server_name: String,

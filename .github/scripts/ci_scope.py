@@ -29,11 +29,14 @@ def scope(path):
         return Scope.RESTORE
     if matches("crates/*/src/*_tests.rs", "crates/*/tests/*.rs", "crates/*/src/*/tests.rs"):
         return Scope.QUALITY
+    if matches("crates/agent-service/src/management.rs", "crates/agent-service/src/management_*.rs",
+               "crates/agent-service/src/api_management.rs", "crates/agent-service/src/api_management/*.rs",
+               "crates/agent-service/src/project_board/*.rs"):
+        return Scope.RESTORE
     if matches("*/Cargo.toml", "*/build.rs", "*/src/*matrix*", "*/src/*auth*",
                "*/src/*session*", "*/src/*crypto*", "*/src/*e2ee*", "*/src/*pasion*"):
         return Scope.SMOKE
-    if matches("crates/agent-service/src/management_*.rs", "crates/agent-service/src/api_management/*.rs",
-               "crates/agent-service/src/project_board/*.rs", "crates/agent-service/src/recurring_quota*.rs",
+    if matches("crates/agent-service/src/recurring_quota*.rs",
                "crates/agent-service/src/domain_discovery.rs", "crates/agent-service/src/project_folders.rs",
                "crates/agent-service/src/reply_format.rs", "crates/agent-service/openapi/*",
                "crates/frontend/src/pages/hagency/*.rs",

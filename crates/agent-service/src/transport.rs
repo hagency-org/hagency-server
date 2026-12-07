@@ -344,13 +344,17 @@ pub struct TransportStore {
 impl TransportStore {
     /// Initialize only new transport tables in the fixed new-domain database.
     pub async fn open(url: &str, limits: Limits) -> Result<Self> {
+        Self::open_shared(&crate::AgentDatabase::connect(url)?, limits).await
+    }
+    pub async fn open_shared(database: &crate::AgentDatabase, limits: Limits) -> Result<Self> {
+        let url = database.url.as_str();
         limits.validate()?;
         let db = AsyncPgConnection::establish(url)
             .await
             .map_err(|_| Error::Unavailable("database_unavailable"))?;
         crate::migrations::transport(db).await?;
         Ok(Self {
-            db: Arc::new(crate::database::Database::business(url)?),
+            db: Arc::new(database.store_pool()),
             limits,
         })
     }
@@ -401,7 +405,7 @@ impl TransportStore {
     /// Trusted gateway lookup, never directly exposed as a user HTTP endpoint.
     pub async fn binding_scope(&self, binding_id: &str) -> Result<RoutingScope> {
         self.db
-            .write_transaction(async |db: &mut AsyncPgConnection| {
+            .transaction(async |db: &mut AsyncPgConnection| {
                 let scope = Self::scope(db, binding_id).await?;
                 if !scope.active {
                     return Err(Error::Unauthorized("binding_not_running"));
@@ -412,7 +416,7 @@ impl TransportStore {
     }
     /// Trusted AS routing discovery. Actual Matrix memberships still require live facts.
     pub async fn routing_scopes(&self, room_id: &str) -> Result<Vec<RoutingScope>> {
-        self.db.write_transaction(async |db:&mut AsyncPgConnection| {
+        self.db.transaction(async |db:&mut AsyncPgConnection| {
 
             let rows=sql_query("SELECT b.id AS binding_id,a.owner_user_id,u.mxid AS owner_mxid,a.puppet_mxid,a.id AS agent_id,b.room_id,coalesce(p.space_id,'') AS space_id,b.generation AS binding_generation,b.thread_auto_reply,(u.active AND a.state='active' AND b.state='active' AND NOT b.admin_project_paused AND NOT b.admin_room_paused AND ((b.scope_kind='project' AND a.visibility='public' AND p.active AND r.active) OR (b.scope_kind='owner_direct' AND a.owner_direct_room_id=b.room_id))) AS active,(u.active AND a.state='active' AND b.state='suspended' AND b.owner_service_paused AND NOT b.admin_project_paused AND NOT b.admin_room_paused AND ((b.scope_kind='project' AND a.visibility='public' AND p.active AND r.active) OR (b.scope_kind='owner_direct' AND a.owner_direct_room_id=b.room_id))) AS service_paused FROM hagency_agent_v1.bindings b JOIN hagency_agent_v1.agents a ON a.id=b.agent_id JOIN hagency_agent_v1.users u ON u.id=a.owner_user_id LEFT JOIN hagency_agent_v1.projects p ON p.id=b.project_id LEFT JOIN hagency_agent_v1.rooms r ON r.room_id=b.room_id AND r.project_id=b.project_id WHERE b.room_id=$1")
                 .bind::<Text,_>(room_id).load::<RoutingScope>(db).await?;
@@ -674,10 +678,38 @@ impl TransportStore {
         if !(1000..=self.limits.max_lease_ms).contains(&ttl_ms) {
             return Err(Error::Invalid("invalid_lease_ttl"));
         }
-        self.db.write_transaction(async |db:&mut AsyncPgConnection| {
-            let (now,until)=Self::authenticate(db,p,now).await?;Self::agent_active(db,p,&reference.agent_id).await?;Self::lease(db,p,reference,now).await?;
-            Ok(sql_query("UPDATE hagency_agent_v1.execution_leases SET expires_at_ms=least($1,$2) WHERE agent_id=$3 RETURNING agent_id,owner_user_id,device_id,device_generation,epoch,expires_at_ms").bind::<BigInt,_>(now.saturating_add(ttl_ms)).bind::<BigInt,_>(until).bind::<Text,_>(&reference.agent_id).get_result(db).await?)
-        }).await
+        self.db
+            .write_transaction(async |db: &mut AsyncPgConnection| {
+                let (now, until) = Self::authenticate(db, p, now).await?;
+                Self::agent_active(db, p, &reference.agent_id).await?;
+                key(&reference.agent_id)?;
+                if reference.epoch <= 0 {
+                    return Err(Error::Invalid("invalid_lease_epoch"));
+                }
+                let (device, generation) = device(p)?;
+                // agent_active already checked the execution-device assignment.
+                // Check lease ownership, epoch and liveness in the update itself.
+                sql_query(
+                    "UPDATE hagency_agent_v1.execution_leases
+                     SET expires_at_ms=least($1,$2)
+                     WHERE agent_id=$3 AND owner_user_id=$4 AND device_id=$5
+                       AND device_generation=$6 AND epoch=$7
+                       AND expires_at_ms>greatest($8,(extract(epoch from clock_timestamp())*1000)::bigint)
+                     RETURNING agent_id,owner_user_id,device_id,device_generation,epoch,expires_at_ms",
+                )
+                .bind::<BigInt, _>(now.saturating_add(ttl_ms))
+                .bind::<BigInt, _>(until)
+                .bind::<Text, _>(&reference.agent_id)
+                .bind::<Text, _>(&p.user_id)
+                .bind::<Text, _>(device)
+                .bind::<BigInt, _>(generation)
+                .bind::<BigInt, _>(reference.epoch)
+                .bind::<BigInt, _>(now)
+                .get_result(db)
+                .await
+                .map_err(unauthorized)
+            })
+            .await
     }
     pub async fn release_lease(&self, p: &Principal, reference: &LeaseRef, now: i64) -> Result<()> {
         self.db

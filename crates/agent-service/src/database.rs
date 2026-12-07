@@ -29,6 +29,30 @@ pub(crate) async fn require_domain_writer(db: &mut AsyncPgConnection) -> Result<
         Err(Error::Unavailable("domain_writer_busy"))
     }
 }
+/// Pool and local writer queue for one embedded Agent service deployment.
+pub struct AgentDatabase {
+    pub(crate) url: String,
+    pool: Database,
+}
+
+impl AgentDatabase {
+    pub fn connect(url: &str) -> Result<Self> {
+        Ok(Self {
+            url: url.into(),
+            pool: Database::business(url)?,
+        })
+    }
+
+    // Transaction policy switches belong to the store that enabled them.
+    pub(crate) fn store_pool(&self) -> Database {
+        Database {
+            pool_chain_lifetime: Default::default(),
+            shared_demand_reoffers: Default::default(),
+            ..self.pool.clone()
+        }
+    }
+}
+
 /// Pool handles never retain a checked-out connection.
 #[derive(Clone)]
 pub(crate) struct Database {
@@ -442,7 +466,11 @@ mod tests {
     async fn blocked_writers_leave_single_pool_slot_available_and_execute_once() {
         use diesel_async::RunQueryDsl;
         let url = std::env::var("HAGENCY_AGENT_TEST_DATABASE_URL").unwrap();
-        let db = Database::connect(&url, 1).unwrap();
+        let deployment = AgentDatabase {
+            pool: Database::connect(&url, 1).unwrap(),
+            url: url.clone(),
+        };
+        let db = deployment.store_pool();
         let mut held = AsyncPgConnection::establish(&url).await.unwrap();
         held.batch_execute("BEGIN; SELECT pg_advisory_xact_lock(5210750088328904)")
             .await
@@ -450,7 +478,8 @@ mod tests {
         let mut writers = tokio::task::JoinSet::new();
         let executed = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         for _ in 0..8 {
-            let pool = db.clone();
+            let pool = deployment.store_pool();
+            assert!(Arc::ptr_eq(&db.writer, &pool.writer));
             let executed = executed.clone();
             writers.spawn(async move {
                 pool.write_transaction(async |_conn| {

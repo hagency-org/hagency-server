@@ -8,6 +8,7 @@ use diesel::{OptionalExtension, QueryableByName};
 pub(crate) const HEADER: &str = "x-hagency-shared-protocol";
 pub(crate) const CURRENT: &str = "native-context-v3;claude-v4";
 const FRESH_MS: i64 = 300_000;
+const UNQUALIFIED_REFRESH_INTERVAL_MS: i64 = 15_000;
 
 /// true: new worker admission; false: activity of already admitted work.
 /// History, settlement, cleanup and GUI projections do not need a declaration
@@ -105,14 +106,19 @@ impl DomainStore {
             Self::authorize(db,p,0).await?;
             let device = p.device_id.as_deref().ok_or(Error::Unauthorized("device_required"))?;
             let generation = p.device_generation.ok_or(Error::Unauthorized("device_required"))?;
-            #[derive(QueryableByName)] struct Clock { #[diesel(sql_type=BigInt)] now:i64 }
-            let now=sql_query("SELECT (extract(epoch from clock_timestamp())*1000)::bigint AS now").get_result::<Clock>(db).await?.now;
-            sql_query("INSERT INTO hagency_agent_v1.management_shared_executor_protocols AS prev(device_id,owner_user_id,generation,session_id,qualified,observed_at_ms,expires_at_ms) VALUES($1,$2,$3,$4,$5,$6,$7) ON CONFLICT(device_id) DO UPDATE SET owner_user_id=excluded.owner_user_id,generation=excluded.generation,session_id=excluded.session_id,qualified=excluded.qualified,observed_at_ms=excluded.observed_at_ms,expires_at_ms=excluded.expires_at_ms,
+            // Qualified declarations must stay fresh for five minutes from every observation.
+            sql_query("WITH sample AS (SELECT (extract(epoch from clock_timestamp())*1000)::bigint AS now)
+                INSERT INTO hagency_agent_v1.management_shared_executor_protocols AS prev(device_id,owner_user_id,generation,session_id,qualified,observed_at_ms,expires_at_ms)
+                SELECT $1,$2,$3,$4,$5,now,now+$6 FROM sample WHERE true ON CONFLICT(device_id) DO UPDATE SET owner_user_id=excluded.owner_user_id,generation=excluded.generation,session_id=excluded.session_id,qualified=excluded.qualified,observed_at_ms=excluded.observed_at_ms,expires_at_ms=excluded.expires_at_ms,
                 ordinary_poll_at_ms=CASE WHEN excluded.qualified AND (prev.owner_user_id,prev.generation,prev.session_id)=(excluded.owner_user_id,excluded.generation,excluded.session_id) THEN prev.ordinary_poll_at_ms END,
-                budget_poll_at_ms=CASE WHEN excluded.qualified AND (prev.owner_user_id,prev.generation,prev.session_id)=(excluded.owner_user_id,excluded.generation,excluded.session_id) THEN prev.budget_poll_at_ms END")
+                budget_poll_at_ms=CASE WHEN excluded.qualified AND (prev.owner_user_id,prev.generation,prev.session_id)=(excluded.owner_user_id,excluded.generation,excluded.session_id) THEN prev.budget_poll_at_ms END
+                WHERE excluded.qualified OR (prev.owner_user_id,prev.generation,prev.session_id,prev.qualified)
+                      IS DISTINCT FROM (excluded.owner_user_id,excluded.generation,excluded.session_id,excluded.qualified)
+                   OR prev.observed_at_ms > excluded.observed_at_ms
+                   OR prev.expires_at_ms <= excluded.expires_at_ms - $7")
                 .bind::<Text,_>(device).bind::<Text,_>(&p.user_id).bind::<BigInt,_>(generation)
-                .bind::<Text,_>(&p.session_id).bind::<Bool,_>(qualified).bind::<BigInt,_>(now)
-                .bind::<BigInt,_>(now+FRESH_MS).execute(db).await?;
+                .bind::<Text,_>(&p.session_id).bind::<Bool,_>(qualified).bind::<BigInt,_>(FRESH_MS)
+                .bind::<BigInt,_>(UNQUALIFIED_REFRESH_INTERVAL_MS).execute(db).await?;
             Ok(())
         }).await
     }

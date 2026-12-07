@@ -5,19 +5,21 @@ pub fn rows(value: &Value, key: &str) -> Vec<Value> {
     value[key].as_array().cloned().unwrap_or_default()
 }
 pub fn keyed_rows(value: &Value, list_key: &str, id_key: &str) -> Vec<(String, Value)> {
-    rows(value, list_key)
-        .into_iter()
-        .enumerate()
-        .map(|(index, item)| {
-            let id = text(&item, id_key);
-            let key = if id.is_empty() {
-                format!("row-{index}")
-            } else {
-                id
-            };
-            (key, item)
-        })
-        .collect()
+    keyed_items(rows(value, list_key).into_iter(), id_key).collect()
+}
+pub fn keyed_items<'a>(
+    items: impl Iterator<Item = Value> + 'a,
+    id_key: &'a str,
+) -> impl Iterator<Item = (String, Value)> + 'a {
+    items.enumerate().map(move |(index, item)| {
+        let id = text(&item, id_key);
+        let key = if id.is_empty() {
+            format!("row-{index}")
+        } else {
+            id
+        };
+        (key, item)
+    })
 }
 pub fn text(value: &Value, key: &str) -> String {
     value[key].as_str().unwrap_or("").to_owned()

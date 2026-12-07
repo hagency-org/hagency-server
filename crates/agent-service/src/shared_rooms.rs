@@ -112,8 +112,8 @@ impl DomainStore {
         now: i64,
     ) -> Result<Binding> {
         self.db
-            .write_transaction(async |db| {
-                Self::authorize(db, p, now).await?;
+            .transaction(async |db| {
+                Self::authorize_identity(db, p, now).await?;
                 Ok(owned_row(db, p, id).await?.binding())
             })
             .await

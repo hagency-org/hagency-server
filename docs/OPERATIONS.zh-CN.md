@@ -136,7 +136,8 @@ handover 的安全处理，不初始化旧业务 store。
 
 网页 `/hagency/api/browser/v1` 是封闭 BFF，只允许 Project、Agent、binding 的管理
 操作。服务器从已保存的个人 OAuth grant 获取新服务授权，操作后注销，凭据不返回
-网页；不开放设备执行或通用 HTTP 转发。原生 `/hagency/api/v1` 拒绝 browser
+网页；不开放设备执行或通用 HTTP 转发。创建 Agent 和更换执行设备需要设备凭据，
+只能在 Hagency Desktop 中完成。原生 `/hagency/api/v1` 拒绝 browser
 Cookie/Origin，负责 Pasion proof、设备和执行协议。AS 使用原有 Matrix AS 路由。
 
 网页入口为 `/hagency/projects` 和 `/hagency/agents`。本地 token 配额、模型与工具
@@ -231,8 +232,17 @@ leaving，实际 Matrix 退群确认后成为 left。后台也检查 suspended�
 
 ## 运行健康与正常停机
 
-`/readyz` 保留一次启动 AS 往返成功的语义。容器通过 `/healthz` 检查 HTTP 监听器。单独监控 `/workers-healthz` 可检查启动和队列运行状态；连续三轮失败、队列异常退出或 60 秒无活动时返回
-503，恢复后重新健康。空闲队列的成功检查也计作进展。这是队列运行健康，
+服务提供三个用途不同的探针：
+
+- `/healthz` 是存活探针：进程正在提供 HTTP 服务。镜像 `HEALTHCHECK` 使用它，
+  因此数据库、Pasion 或 Matrix 的暂时故障不会重启容器、连带中断 Matrix 同步和 OIDC。
+- `/readyz` 是流量就绪探针。启动 AS 往返成功前返回 503；之后当 Hagency 数据库或
+  内嵌 Pasion 数据库的 `SELECT 1` 失败（各自 2 秒超时）时返回 503。结果缓存 5 秒并由
+  并发探测共享，探测频率不会放大数据库负载。响应体逐项给出 `ok` 或 `unavailable`。
+  负载均衡应以它为准。
+- `/workers-healthz` 用于告警：要求启动成功且队列持续运行；连续三轮失败、队列异常
+  退出或 60 秒无活动时返回 503，恢复后重新健康。上游故障（例如 Matrix 限流）可能让它
+  暂时失败而进程本身无碍，所以应据此告警，而不是据此重启。空闲队列的成功检查也计作进展。这是队列运行健康，
 不是对所有外部依赖持续发送主动探针。响应仅有队列名、固定错误码和时间，
 不含用户、凭据或消息正文；错误日志按队列节流。
 `membership` 队列的每一轮还会放弃超过宽限期仍无消息的资源池进程。某个进程放弃失败
