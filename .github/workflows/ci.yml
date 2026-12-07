@@ -153,8 +153,11 @@ jobs:
           build-args: HAGENCY_SOURCE_FINGERPRINT=${{ github.sha }}
           platforms: linux/${{ matrix.arch }}
           outputs: type=image,name=${{ steps.image.outputs.name }},push-by-digest=true,name-canonical=true,push=true
-          cache-from: type=gha,scope=server-${{ matrix.arch }}
-          cache-to: type=gha,scope=server-${{ matrix.arch }},mode=max
+          cache-from: |
+            type=registry,ref=${{ steps.image.outputs.name }}:buildcache-${{ matrix.arch }}
+            type=gha,scope=server-${{ matrix.arch }}
+          # Only the main branch updates the shared dependency layers.
+          cache-to: ${{ github.ref == 'refs/heads/main' && format('type=registry,ref={0}:buildcache-{1},mode=max,ignore-error=true', steps.image.outputs.name, matrix.arch) || '' }}
           provenance: true
           sbom: true
           labels: |
