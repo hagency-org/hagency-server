@@ -3278,7 +3278,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "39cab71617ae0d63f51a36d69f866391735b51691dbda63cf6f96d042b63efeb"
 dependencies = [
  "libc",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -6226,7 +6226,7 @@ dependencies = [
 [[package]]
 name = "oauth2-types"
 version = "1.8.0"
-source = "git+https://github.com/meldry-com/pasion.git?rev=596596d27109ee344f8aca6c2a9f4bbb5aba7693#596596d27109ee344f8aca6c2a9f4bbb5aba7693"
+source = "git+https://github.com/meldry-com/pasion.git?rev=cfdcc152fe2f0b0667ed78b78094335aa165ea20#cfdcc152fe2f0b0667ed78b78094335aa165ea20"
 dependencies = [
  "base64ct",
  "indexmap 2.14.2",
@@ -6784,7 +6784,7 @@ dependencies = [
 [[package]]
 name = "palpo"
 version = "0.6.0"
-source = "git+https://github.com/palpo-im/palpo.git?rev=0dd22a3e6ab5b61264859e285f119fa86109af88#0dd22a3e6ab5b61264859e285f119fa86109af88"
+source = "git+https://github.com/palpo-im/palpo.git?rev=da543a66be9c6f6206aa41e85a8eb2bee5b2befe#da543a66be9c6f6206aa41e85a8eb2bee5b2befe"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -6880,7 +6880,7 @@ dependencies = [
 [[package]]
 name = "palpo-core"
 version = "0.6.0"
-source = "git+https://github.com/palpo-im/palpo.git?rev=0dd22a3e6ab5b61264859e285f119fa86109af88#0dd22a3e6ab5b61264859e285f119fa86109af88"
+source = "git+https://github.com/palpo-im/palpo.git?rev=da543a66be9c6f6206aa41e85a8eb2bee5b2befe#da543a66be9c6f6206aa41e85a8eb2bee5b2befe"
 dependencies = [
  "as_variant",
  "async-trait",
@@ -6945,7 +6945,7 @@ dependencies = [
 [[package]]
 name = "palpo-core-macros"
 version = "0.6.0"
-source = "git+https://github.com/palpo-im/palpo.git?rev=0dd22a3e6ab5b61264859e285f119fa86109af88#0dd22a3e6ab5b61264859e285f119fa86109af88"
+source = "git+https://github.com/palpo-im/palpo.git?rev=da543a66be9c6f6206aa41e85a8eb2bee5b2befe#da543a66be9c6f6206aa41e85a8eb2bee5b2befe"
 dependencies = [
  "as_variant",
  "palpo-identifiers-validation",
@@ -6960,7 +6960,7 @@ dependencies = [
 [[package]]
 name = "palpo-data"
 version = "0.6.0"
-source = "git+https://github.com/palpo-im/palpo.git?rev=0dd22a3e6ab5b61264859e285f119fa86109af88#0dd22a3e6ab5b61264859e285f119fa86109af88"
+source = "git+https://github.com/palpo-im/palpo.git?rev=da543a66be9c6f6206aa41e85a8eb2bee5b2befe#da543a66be9c6f6206aa41e85a8eb2bee5b2befe"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -7030,7 +7030,7 @@ dependencies = [
 [[package]]
 name = "palpo-identifiers-validation"
 version = "0.6.0"
-source = "git+https://github.com/palpo-im/palpo.git?rev=0dd22a3e6ab5b61264859e285f119fa86109af88#0dd22a3e6ab5b61264859e285f119fa86109af88"
+source = "git+https://github.com/palpo-im/palpo.git?rev=da543a66be9c6f6206aa41e85a8eb2bee5b2befe#da543a66be9c6f6206aa41e85a8eb2bee5b2befe"
 dependencies = [
  "thiserror 2.0.21",
 ]
@@ -7038,7 +7038,7 @@ dependencies = [
 [[package]]
 name = "palpo-server-macros"
 version = "0.6.0"
-source = "git+https://github.com/palpo-im/palpo.git?rev=0dd22a3e6ab5b61264859e285f119fa86109af88#0dd22a3e6ab5b61264859e285f119fa86109af88"
+source = "git+https://github.com/palpo-im/palpo.git?rev=da543a66be9c6f6206aa41e85a8eb2bee5b2befe#da543a66be9c6f6206aa41e85a8eb2bee5b2befe"
 dependencies = [
  "palpo-identifiers-validation",
  "proc-macro-crate",
@@ -7103,7 +7103,7 @@ dependencies = [
 [[package]]
 name = "pasion-backend"
 version = "1.8.0"
-source = "git+https://github.com/meldry-com/pasion.git?rev=596596d27109ee344f8aca6c2a9f4bbb5aba7693#596596d27109ee344f8aca6c2a9f4bbb5aba7693"
+source = "git+https://github.com/meldry-com/pasion.git?rev=cfdcc152fe2f0b0667ed78b78094335aa165ea20#cfdcc152fe2f0b0667ed78b78094335aa165ea20"
 dependencies = [
  "anyhow",
  "argon2",
@@ -7213,7 +7213,7 @@ dependencies = [
 [[package]]
 name = "pasion-config"
 version = "1.8.0"
-source = "git+https://github.com/meldry-com/pasion.git?rev=596596d27109ee344f8aca6c2a9f4bbb5aba7693#596596d27109ee344f8aca6c2a9f4bbb5aba7693"
+source = "git+https://github.com/meldry-com/pasion.git?rev=cfdcc152fe2f0b0667ed78b78094335aa165ea20#cfdcc152fe2f0b0667ed78b78094335aa165ea20"
 dependencies = [
  "anyhow",
  "camino",
@@ -7245,7 +7245,7 @@ dependencies = [
 [[package]]
 name = "pasion-data"
 version = "1.8.0"
-source = "git+https://github.com/meldry-com/pasion.git?rev=596596d27109ee344f8aca6c2a9f4bbb5aba7693#596596d27109ee344f8aca6c2a9f4bbb5aba7693"
+source = "git+https://github.com/meldry-com/pasion.git?rev=cfdcc152fe2f0b0667ed78b78094335aa165ea20#cfdcc152fe2f0b0667ed78b78094335aa165ea20"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -7287,7 +7287,7 @@ dependencies = [
 [[package]]
 name = "pasion-i18n"
 version = "1.8.0"
-source = "git+https://github.com/meldry-com/pasion.git?rev=596596d27109ee344f8aca6c2a9f4bbb5aba7693#596596d27109ee344f8aca6c2a9f4bbb5aba7693"
+source = "git+https://github.com/meldry-com/pasion.git?rev=cfdcc152fe2f0b0667ed78b78094335aa165ea20#cfdcc152fe2f0b0667ed78b78094335aa165ea20"
 dependencies = [
  "camino",
  "fluent-bundle",
@@ -7307,7 +7307,7 @@ dependencies = [
 [[package]]
 name = "pasion-iana"
 version = "1.8.0"
-source = "git+https://github.com/meldry-com/pasion.git?rev=596596d27109ee344f8aca6c2a9f4bbb5aba7693#596596d27109ee344f8aca6c2a9f4bbb5aba7693"
+source = "git+https://github.com/meldry-com/pasion.git?rev=cfdcc152fe2f0b0667ed78b78094335aa165ea20#cfdcc152fe2f0b0667ed78b78094335aa165ea20"
 dependencies = [
  "schemars 1.2.2",
  "serde",
@@ -7316,7 +7316,7 @@ dependencies = [
 [[package]]
 name = "pasion-jose"
 version = "1.8.0"
-source = "git+https://github.com/meldry-com/pasion.git?rev=596596d27109ee344f8aca6c2a9f4bbb5aba7693#596596d27109ee344f8aca6c2a9f4bbb5aba7693"
+source = "git+https://github.com/meldry-com/pasion.git?rev=cfdcc152fe2f0b0667ed78b78094335aa165ea20#cfdcc152fe2f0b0667ed78b78094335aa165ea20"
 dependencies = [
  "base64ct",
  "digest 0.11.3",
@@ -7347,7 +7347,7 @@ dependencies = [
 [[package]]
 name = "pasion-keystore"
 version = "1.8.0"
-source = "git+https://github.com/meldry-com/pasion.git?rev=596596d27109ee344f8aca6c2a9f4bbb5aba7693#596596d27109ee344f8aca6c2a9f4bbb5aba7693"
+source = "git+https://github.com/meldry-com/pasion.git?rev=cfdcc152fe2f0b0667ed78b78094335aa165ea20#cfdcc152fe2f0b0667ed78b78094335aa165ea20"
 dependencies = [
  "aead 0.5.2",
  "base64ct",
@@ -7375,7 +7375,7 @@ dependencies = [
 [[package]]
 name = "pasion-matrix"
 version = "1.8.0"
-source = "git+https://github.com/meldry-com/pasion.git?rev=596596d27109ee344f8aca6c2a9f4bbb5aba7693#596596d27109ee344f8aca6c2a9f4bbb5aba7693"
+source = "git+https://github.com/meldry-com/pasion.git?rev=cfdcc152fe2f0b0667ed78b78094335aa165ea20#cfdcc152fe2f0b0667ed78b78094335aa165ea20"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -7386,7 +7386,7 @@ dependencies = [
 [[package]]
 name = "pasion-matrix-palpo"
 version = "1.8.0"
-source = "git+https://github.com/meldry-com/pasion.git?rev=596596d27109ee344f8aca6c2a9f4bbb5aba7693#596596d27109ee344f8aca6c2a9f4bbb5aba7693"
+source = "git+https://github.com/meldry-com/pasion.git?rev=cfdcc152fe2f0b0667ed78b78094335aa165ea20#cfdcc152fe2f0b0667ed78b78094335aa165ea20"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -7403,7 +7403,7 @@ dependencies = [
 [[package]]
 name = "pasion-messaging"
 version = "1.8.0"
-source = "git+https://github.com/meldry-com/pasion.git?rev=596596d27109ee344f8aca6c2a9f4bbb5aba7693#596596d27109ee344f8aca6c2a9f4bbb5aba7693"
+source = "git+https://github.com/meldry-com/pasion.git?rev=cfdcc152fe2f0b0667ed78b78094335aa165ea20#cfdcc152fe2f0b0667ed78b78094335aa165ea20"
 dependencies = [
  "async-trait",
  "base64 0.23.1",
@@ -7426,7 +7426,7 @@ dependencies = [
 [[package]]
 name = "pasion-policy"
 version = "1.8.0"
-source = "git+https://github.com/meldry-com/pasion.git?rev=596596d27109ee344f8aca6c2a9f4bbb5aba7693#596596d27109ee344f8aca6c2a9f4bbb5aba7693"
+source = "git+https://github.com/meldry-com/pasion.git?rev=cfdcc152fe2f0b0667ed78b78094335aa165ea20#cfdcc152fe2f0b0667ed78b78094335aa165ea20"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -7445,7 +7445,7 @@ dependencies = [
 [[package]]
 name = "pasion-tasks"
 version = "1.8.0"
-source = "git+https://github.com/meldry-com/pasion.git?rev=596596d27109ee344f8aca6c2a9f4bbb5aba7693#596596d27109ee344f8aca6c2a9f4bbb5aba7693"
+source = "git+https://github.com/meldry-com/pasion.git?rev=cfdcc152fe2f0b0667ed78b78094335aa165ea20#cfdcc152fe2f0b0667ed78b78094335aa165ea20"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -7478,7 +7478,7 @@ dependencies = [
 [[package]]
 name = "pasion-templates"
 version = "1.8.0"
-source = "git+https://github.com/meldry-com/pasion.git?rev=596596d27109ee344f8aca6c2a9f4bbb5aba7693#596596d27109ee344f8aca6c2a9f4bbb5aba7693"
+source = "git+https://github.com/meldry-com/pasion.git?rev=cfdcc152fe2f0b0667ed78b78094335aa165ea20#cfdcc152fe2f0b0667ed78b78094335aa165ea20"
 dependencies = [
  "anyhow",
  "arc-swap",
@@ -8333,7 +8333,7 @@ dependencies = [
  "once_cell",
  "socket2",
  "tracing",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -9076,7 +9076,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -9135,7 +9135,7 @@ dependencies = [
  "security-framework",
  "security-framework-sys",
  "webpki-root-certs",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -9195,9 +9195,9 @@ dependencies = [
 
 [[package]]
 name = "salvo"
-version = "1.2.1"
+version = "1.2.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "eefb370a3b081da644e2794b5c44b5649793f859a5f1f75d6d0be5b81085aab3"
+checksum = "3189597a22a037f23234a32f3e265eac5c0d2e957bc8f895552d1dc54c686259"
 dependencies = [
  "salvo-compression",
  "salvo-cors",
@@ -9213,9 +9213,9 @@ dependencies = [
 
 [[package]]
 name = "salvo-compression"
-version = "1.2.1"
+version = "1.2.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a3c4d1161ca3bb02f7424064189c6717fabef92784dbf6903717e5e893305d6e"
+checksum = "ebecb09d43588234204dddc399bcb00cd262f876169789c1dca63e0c7ed02aa4"
 dependencies = [
  "brotli",
  "bytes",
@@ -9232,9 +9232,9 @@ dependencies = [
 
 [[package]]
 name = "salvo-cors"
-version = "1.2.1"
+version = "1.2.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1f3f5e26b06e759a94e2ae30d48f98af21b45a8eb43315d6fe6e451846f1c2ab"
+checksum = "66926083154bcdbd8dcb6080c559226c16cdd85ebd4b19bc6884c677732a8c69"
 dependencies = [
  "bytes",
  "salvo_core",
@@ -9243,9 +9243,9 @@ dependencies = [
 
 [[package]]
 name = "salvo-jwt-auth"
-version = "1.2.1"
+version = "1.2.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cd2b11210bc32c3bc1ba57cda4bec3dfcfccc5dffb142cc744e252bebe54feef"
+checksum = "482751eebefb353257f1ebb8bdc7701c7e5b0becd6fed074aab15102c0f3a529"
 dependencies = [
  "base64 0.23.1",
  "bytes",
@@ -9264,9 +9264,9 @@ dependencies = [
 
 [[package]]
 name = "salvo-oapi"
-version = "1.2.1"
+version = "1.2.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3ed25c14fc752a646c6fcedd9c8455697b6844c24bf1bcceeb03c53ee10a463c"
+checksum = "bc10592c8fedf5343948e1be4c362ad7c2b5be960d416feb15434b97eb28a19c"
 dependencies = [
  "anyhow",
  "base64 0.23.1",
@@ -9299,9 +9299,9 @@ dependencies = [
 
 [[package]]
 name = "salvo-oapi-macros"
-version = "1.2.1"
+version = "1.2.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ff6636d2c22b1b1f567d9b2dbeaf82e60e088dd9a0abceee592f98c02730b5c6"
+checksum = "2105e9c0902bec0d63e2a73dfb069b7f0ff0b1adae2654c22709e9fd8ec818cd"
 dependencies = [
  "proc-macro-crate",
  "proc-macro2",
@@ -9313,9 +9313,9 @@ dependencies = [
 
 [[package]]
 name = "salvo-otel"
-version = "1.2.1"
+version = "1.2.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b98a5f2af2e202031cc6783493921cf44d4e75b08243432677b00aabe3903216"
+checksum = "5baa14d7134cb12dd03b423ae3c7a9b688d0e71752a6c91d4b97a518e0194ffe"
 dependencies = [
  "opentelemetry",
  "opentelemetry-http",
@@ -9327,9 +9327,9 @@ dependencies = [
 
 [[package]]
 name = "salvo-proxy"
-version = "1.2.1"
+version = "1.2.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "62f0fb1405d1d5f2f7dc872be1bf1a2a41447959b4f22c36300d87195bed6c79"
+checksum = "f9650e382170ae6d9738a1a334822d28066ae45160972d8c5ac02f6b609728c2"
 dependencies = [
  "fastrand",
  "futures-util",
@@ -9346,9 +9346,9 @@ dependencies = [
 
 [[package]]
 name = "salvo-rate-limiter"
-version = "1.2.1"
+version = "1.2.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "aa56567aceecbd630562153f17107596aa52839682db5723755fab60ae2fdc56"
+checksum = "2ad9147c4e597771b13734881873962f32de337be899929cecbb63177e95e9b1"
 dependencies = [
  "moka",
  "salvo_core",
@@ -9360,9 +9360,9 @@ dependencies = [
 
 [[package]]
 name = "salvo-serde-util"
-version = "1.2.1"
+version = "1.2.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f8c0d983018a0c9ce6a182d72dac63bf4ef60436d0647fe7ce9934777d9b1f9b"
+checksum = "41c6b8850b8212218796c0cac971a5b6f4638712f5dc59f0e792619da99f4825"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -9371,9 +9371,9 @@ dependencies = [
 
 [[package]]
 name = "salvo-serve-static"
-version = "1.2.1"
+version = "1.2.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "410af8ff1e5463e73cb8fbb2eb419fd6a6f36c81345836f2c94e4294bdec57dd"
+checksum = "79da8daf48b8937d782e6eed00933fdca0f33f7737e21e2fcae31478dd8063d4"
 dependencies = [
  "hex",
  "mime",
@@ -9391,9 +9391,9 @@ dependencies = [
 
 [[package]]
 name = "salvo_core"
-version = "1.2.1"
+version = "1.2.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f8a316ecb26c99b489786f339fb7c1493e026faca5f6691aa12e8ab708c7cf2f"
+checksum = "7276ded944e97ad02ab29109c2431ac4b64e591fb3e8663f7e549ccf14f20dfd"
 dependencies = [
  "arc-swap",
  "async-trait",
@@ -9444,9 +9444,9 @@ dependencies = [
 
 [[package]]
 name = "salvo_extra"
-version = "1.2.1"
+version = "1.2.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e0efa9b7704b69df848d616209acaeabb142ecc01fe9fcf58ac4794d6681d6b7"
+checksum = "54f64b3395dcfd91418157ccf1efe6161f7f0c21937678484a27e4c8c39c7a43"
 dependencies = [
  "futures-util",
  "pin-project",
@@ -9459,9 +9459,9 @@ dependencies = [
 
 [[package]]
 name = "salvo_macros"
-version = "1.2.1"
+version = "1.2.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7b350922ce067d7f0a9bfa9f07a520ade9c849f3fb9f730ca28666bb53bc833d"
+checksum = "0567daaa56ff99882be2b30991f471bb2f06e8c5b2a772b31c28fcc01d19ead4"
 dependencies = [
  "proc-macro-crate",
  "proc-macro2",
@@ -9755,7 +9755,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "969cde0349344dbbf58b5f9badbfb8f806db13969364eb8007c057ef687007d9"
 dependencies = [
  "annotate-snippets",
- "base64 0.22.1",
+ "base64 0.23.1",
  "encoding_rs_io",
  "figment",
  "granit-parser",
@@ -10498,10 +10498,10 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.3.4",
+ "getrandom 0.4.3",
  "once_cell",
  "rustix",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -11753,7 +11753,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
