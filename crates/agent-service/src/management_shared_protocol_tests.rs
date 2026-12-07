@@ -404,6 +404,19 @@ async fn discovery_observations_require_the_current_worker_and_a_successful_lane
         .observe_shared_daemon_protocol(&f.owner.p, true)
         .await
         .unwrap();
+    let revision = || {
+        sql_query("SELECT xmin::text AS value FROM hagency_agent_v1.management_shared_executor_protocols WHERE device_id=$1")
+        .bind::<Text,_>(f.owner.p.device_id.clone().unwrap())
+    };
+    let before = revision().get_result::<Raw>(&mut db).await.unwrap().value;
+    f.domain
+        .observe_shared_daemon_protocol(&f.owner.p, true)
+        .await
+        .unwrap();
+    assert_eq!(
+        revision().get_result::<Raw>(&mut db).await.unwrap().value,
+        before
+    );
     let times: Value =
         serde_json::from_str(&read().get_result::<Raw>(&mut db).await.unwrap().value).unwrap();
     assert_eq!(times, json!([null, null]));
