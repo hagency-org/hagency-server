@@ -6784,7 +6784,7 @@ dependencies = [
 [[package]]
 name = "palpo"
 version = "0.6.0"
-source = "git+https://github.com/palpo-im/palpo.git?rev=da543a66be9c6f6206aa41e85a8eb2bee5b2befe#da543a66be9c6f6206aa41e85a8eb2bee5b2befe"
+source = "git+https://github.com/palpo-im/palpo.git?rev=2782edcb6272dc9c51e3db92f6fe48aeb98e19ee#2782edcb6272dc9c51e3db92f6fe48aeb98e19ee"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -6880,7 +6880,7 @@ dependencies = [
 [[package]]
 name = "palpo-core"
 version = "0.6.0"
-source = "git+https://github.com/palpo-im/palpo.git?rev=da543a66be9c6f6206aa41e85a8eb2bee5b2befe#da543a66be9c6f6206aa41e85a8eb2bee5b2befe"
+source = "git+https://github.com/palpo-im/palpo.git?rev=2782edcb6272dc9c51e3db92f6fe48aeb98e19ee#2782edcb6272dc9c51e3db92f6fe48aeb98e19ee"
 dependencies = [
  "as_variant",
  "async-trait",
@@ -6945,7 +6945,7 @@ dependencies = [
 [[package]]
 name = "palpo-core-macros"
 version = "0.6.0"
-source = "git+https://github.com/palpo-im/palpo.git?rev=da543a66be9c6f6206aa41e85a8eb2bee5b2befe#da543a66be9c6f6206aa41e85a8eb2bee5b2befe"
+source = "git+https://github.com/palpo-im/palpo.git?rev=2782edcb6272dc9c51e3db92f6fe48aeb98e19ee#2782edcb6272dc9c51e3db92f6fe48aeb98e19ee"
 dependencies = [
  "as_variant",
  "palpo-identifiers-validation",
@@ -6960,7 +6960,7 @@ dependencies = [
 [[package]]
 name = "palpo-data"
 version = "0.6.0"
-source = "git+https://github.com/palpo-im/palpo.git?rev=da543a66be9c6f6206aa41e85a8eb2bee5b2befe#da543a66be9c6f6206aa41e85a8eb2bee5b2befe"
+source = "git+https://github.com/palpo-im/palpo.git?rev=2782edcb6272dc9c51e3db92f6fe48aeb98e19ee#2782edcb6272dc9c51e3db92f6fe48aeb98e19ee"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -7030,7 +7030,7 @@ dependencies = [
 [[package]]
 name = "palpo-identifiers-validation"
 version = "0.6.0"
-source = "git+https://github.com/palpo-im/palpo.git?rev=da543a66be9c6f6206aa41e85a8eb2bee5b2befe#da543a66be9c6f6206aa41e85a8eb2bee5b2befe"
+source = "git+https://github.com/palpo-im/palpo.git?rev=2782edcb6272dc9c51e3db92f6fe48aeb98e19ee#2782edcb6272dc9c51e3db92f6fe48aeb98e19ee"
 dependencies = [
  "thiserror 2.0.21",
 ]
@@ -7038,7 +7038,7 @@ dependencies = [
 [[package]]
 name = "palpo-server-macros"
 version = "0.6.0"
-source = "git+https://github.com/palpo-im/palpo.git?rev=da543a66be9c6f6206aa41e85a8eb2bee5b2befe#da543a66be9c6f6206aa41e85a8eb2bee5b2befe"
+source = "git+https://github.com/palpo-im/palpo.git?rev=2782edcb6272dc9c51e3db92f6fe48aeb98e19ee#2782edcb6272dc9c51e3db92f6fe48aeb98e19ee"
 dependencies = [
  "palpo-identifiers-validation",
  "proc-macro-crate",
