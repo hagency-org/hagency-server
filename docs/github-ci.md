@@ -19,6 +19,13 @@ backup/restore or the deployment gates additionally exercise the stopped
 three-database and private-file restore drill. Mixed PRs run the highest required
 level, including the old path of a rename.
 
+Main image builds export intermediate BuildKit layers to the public GHCR package
+under separate `buildcache-amd64` and `buildcache-arm64` tags. PR smoke builds
+read the amd64 cache anonymously and build the reviewed checkout. A missing
+cache falls back to a normal build. The old Actions caches remain readable
+during the transition. Only main writes cache tags, and these tags are for
+BuildKit use, separate from the runnable release tags.
+
 Main pushes smoke the publication candidate by digest. Version tags run both smoke
 and restore on the same candidate before tagging. Weekly runs exercise both. Use
 the Embedded Deployment manual dispatch to smoke any selected ref, with
