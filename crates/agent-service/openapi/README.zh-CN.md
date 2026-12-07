@@ -20,7 +20,7 @@ Agent 的 `ownerUserId` 只来自经过验证的会话，终身不变。没有�
 
 Agent 创建与绑定提交的是**持久化接入意图**。首次通常返回 HTTP **202**、`commandState: pending`，后台 worker 执行 Matrix puppet 注册/加入及真实状态核验。HTTP 200/active 才证明绑定已激活。使用同一 owner/operation/idempotencyKey 重试，参数改变返回冲突；命令查询的 operation 是 `agent.create` 或 `agent.bind`。取消 HTTP 请求不删除已提交意图。离开和退休也依赖后台清理。管理员解除服务暂停不自动恢复 owner 暂停的绑定。
 
-`/readyz` 在启动 AS 真实 send→receive 探针成功前返回 503，之后返回 200；这是启动 latch，不是持续健康探针。`/hagency/api/v1/readiness` 的返回码始终为 200，通过字段表达是否就绪，仍受 native-origin 校验。
+`/readyz` 在启动 AS 真实 send→receive 探针成功前返回 503；之后按缓存 5 秒的数据库依赖检查（Hagency 数据库、内嵌 Pasion 数据库）返回 200 或 503，并在 `dependencies` 中逐项给出 `ok`/`unavailable`。`/hagency/api/v1/readiness` 的返回码始终为 200，通过字段表达是否就绪，仍受 native-origin 校验。
 
 ## 执行、审批及回复恢复
 

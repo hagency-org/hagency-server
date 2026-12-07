@@ -258,11 +258,22 @@ Hagency Desktop before #304 (0.5.0-rc.19 and every earlier version) reads every 
 
 ## Worker health and shutdown
 
-`/readyz` remains the startup AS-roundtrip latch. The image healthcheck uses
-`/healthz` to check the HTTP listener. Monitor `/workers-healthz` separately
-for startup and ongoing queue health. Three consecutive failed
-passes, unexpected queue exit or 60 seconds without activity return 503;
-successful idle passes remain healthy. This measures queue operation and observed
+The server exposes three probes with distinct purposes:
+
+- `/healthz` is liveness: the process is serving HTTP. The image
+  `HEALTHCHECK` uses it, so a transient database, Pasion or Matrix problem
+  never restarts the container and drops Matrix sync and OIDC with it.
+- `/readyz` is readiness for traffic. It returns 503 until the startup
+  AS roundtrip succeeds, and afterwards 503 while the Hagency database or the
+  embedded Pasion database fails a `SELECT 1` (2 second timeout each). Results
+  are cached for 5 seconds and shared by concurrent probes, so probe frequency
+  does not add database load. The body names each dependency as `ok` or
+  `unavailable`. Load balancers should route on it.
+- `/workers-healthz` is for alerting. It requires the startup roundtrip and
+  live queues: three consecutive failed passes, unexpected queue exit or 60
+  seconds without activity return 503; successful idle passes remain healthy.
+  An upstream outage (for example a Matrix rate limit) can fail it for a while
+  without the process being broken, so alert on it rather than restart on it. This measures queue operation and observed
 failures, not active probes of every external dependency. Aggregate responses
 contain queue names, fixed error codes and ages, without identities or content.
 The `membership` queue's pass also gives up pooled processes that stayed

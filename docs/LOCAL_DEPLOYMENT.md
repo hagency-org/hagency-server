@@ -33,8 +33,9 @@ curl --fail --silent --show-error http://127.0.0.1:8088/auth/.well-known/openid-
 
 `--check-config` reads referenced configuration and requires delegated Pasion;
 it does not connect to PostgreSQL or verify TLS. `/healthz` is listener health.
-`/readyz` requires the integrated Appservice's real startup send/receive probe;
-This is a startup latch, not a continuous transport-health probe.
+`/readyz` requires the integrated Appservice's real startup send/receive probe,
+then stays 200 only while the Hagency and Pasion databases answer (checked at
+most every 5 seconds); it does not probe Matrix transport continuously.
 200 health alone is insufficient for Agent creation. Readiness also does not
 prove a human's Matrix identity has completed asynchronous provisioning.
 
@@ -112,7 +113,7 @@ to component storage, not revival of retired Hagency business data.
 | Address already in use | Existing source watcher, Compose server or proxy on the same interface/port |
 | Database missing/password rejected | Volume initialization history and all three private connection URLs |
 | Empty page/assets 404 | Run both resource preparation commands; check `public_dir` and Pasion resources |
-| `/healthz` 200, `/readyz` 503 | Server logs, internal Appservice registration/send/receive; do not bypass readiness |
+| `/healthz` 200, `/readyz` 503 | `startupRoundtripConfirmed` false: server logs, internal Appservice registration/send/receive. A `dependencies` entry `unavailable`: that database's reachability. Do not bypass readiness |
 | Matrix `auth_metadata` 400 or issuer fetch fails | Server/container DNS, TLS trust, IPv4/IPv6 and public issuer reachability |
 | Login succeeds, Agent operation denied | Current account, independent Space/Room membership, creation policy and service pause |
 | Binding suspended after owner/member loss | Restore actual authorization and explicitly re-adopt/resume where allowed; old dispatches remain fenced |
