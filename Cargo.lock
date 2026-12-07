@@ -6226,7 +6226,7 @@ dependencies = [
 [[package]]
 name = "oauth2-types"
 version = "1.8.0"
-source = "git+https://github.com/meldry-com/pasion.git?rev=cfdcc152fe2f0b0667ed78b78094335aa165ea20#cfdcc152fe2f0b0667ed78b78094335aa165ea20"
+source = "git+https://github.com/meldry-com/pasion.git?rev=e96c5b0f70a9b77468d2ddb499da81bde485250f#e96c5b0f70a9b77468d2ddb499da81bde485250f"
 dependencies = [
  "base64ct",
  "indexmap 2.14.2",
@@ -7103,7 +7103,7 @@ dependencies = [
 [[package]]
 name = "pasion-backend"
 version = "1.8.0"
-source = "git+https://github.com/meldry-com/pasion.git?rev=cfdcc152fe2f0b0667ed78b78094335aa165ea20#cfdcc152fe2f0b0667ed78b78094335aa165ea20"
+source = "git+https://github.com/meldry-com/pasion.git?rev=e96c5b0f70a9b77468d2ddb499da81bde485250f#e96c5b0f70a9b77468d2ddb499da81bde485250f"
 dependencies = [
  "anyhow",
  "argon2",
@@ -7213,7 +7213,7 @@ dependencies = [
 [[package]]
 name = "pasion-config"
 version = "1.8.0"
-source = "git+https://github.com/meldry-com/pasion.git?rev=cfdcc152fe2f0b0667ed78b78094335aa165ea20#cfdcc152fe2f0b0667ed78b78094335aa165ea20"
+source = "git+https://github.com/meldry-com/pasion.git?rev=e96c5b0f70a9b77468d2ddb499da81bde485250f#e96c5b0f70a9b77468d2ddb499da81bde485250f"
 dependencies = [
  "anyhow",
  "camino",
@@ -7245,7 +7245,7 @@ dependencies = [
 [[package]]
 name = "pasion-data"
 version = "1.8.0"
-source = "git+https://github.com/meldry-com/pasion.git?rev=cfdcc152fe2f0b0667ed78b78094335aa165ea20#cfdcc152fe2f0b0667ed78b78094335aa165ea20"
+source = "git+https://github.com/meldry-com/pasion.git?rev=e96c5b0f70a9b77468d2ddb499da81bde485250f#e96c5b0f70a9b77468d2ddb499da81bde485250f"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -7287,7 +7287,7 @@ dependencies = [
 [[package]]
 name = "pasion-i18n"
 version = "1.8.0"
-source = "git+https://github.com/meldry-com/pasion.git?rev=cfdcc152fe2f0b0667ed78b78094335aa165ea20#cfdcc152fe2f0b0667ed78b78094335aa165ea20"
+source = "git+https://github.com/meldry-com/pasion.git?rev=e96c5b0f70a9b77468d2ddb499da81bde485250f#e96c5b0f70a9b77468d2ddb499da81bde485250f"
 dependencies = [
  "camino",
  "fluent-bundle",
@@ -7307,7 +7307,7 @@ dependencies = [
 [[package]]
 name = "pasion-iana"
 version = "1.8.0"
-source = "git+https://github.com/meldry-com/pasion.git?rev=cfdcc152fe2f0b0667ed78b78094335aa165ea20#cfdcc152fe2f0b0667ed78b78094335aa165ea20"
+source = "git+https://github.com/meldry-com/pasion.git?rev=e96c5b0f70a9b77468d2ddb499da81bde485250f#e96c5b0f70a9b77468d2ddb499da81bde485250f"
 dependencies = [
  "schemars 1.2.2",
  "serde",
@@ -7316,7 +7316,7 @@ dependencies = [
 [[package]]
 name = "pasion-jose"
 version = "1.8.0"
-source = "git+https://github.com/meldry-com/pasion.git?rev=cfdcc152fe2f0b0667ed78b78094335aa165ea20#cfdcc152fe2f0b0667ed78b78094335aa165ea20"
+source = "git+https://github.com/meldry-com/pasion.git?rev=e96c5b0f70a9b77468d2ddb499da81bde485250f#e96c5b0f70a9b77468d2ddb499da81bde485250f"
 dependencies = [
  "base64ct",
  "digest 0.11.3",
@@ -7347,7 +7347,7 @@ dependencies = [
 [[package]]
 name = "pasion-keystore"
 version = "1.8.0"
-source = "git+https://github.com/meldry-com/pasion.git?rev=cfdcc152fe2f0b0667ed78b78094335aa165ea20#cfdcc152fe2f0b0667ed78b78094335aa165ea20"
+source = "git+https://github.com/meldry-com/pasion.git?rev=e96c5b0f70a9b77468d2ddb499da81bde485250f#e96c5b0f70a9b77468d2ddb499da81bde485250f"
 dependencies = [
  "aead 0.5.2",
  "base64ct",
@@ -7375,7 +7375,7 @@ dependencies = [
 [[package]]
 name = "pasion-matrix"
 version = "1.8.0"
-source = "git+https://github.com/meldry-com/pasion.git?rev=cfdcc152fe2f0b0667ed78b78094335aa165ea20#cfdcc152fe2f0b0667ed78b78094335aa165ea20"
+source = "git+https://github.com/meldry-com/pasion.git?rev=e96c5b0f70a9b77468d2ddb499da81bde485250f#e96c5b0f70a9b77468d2ddb499da81bde485250f"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -7386,7 +7386,7 @@ dependencies = [
 [[package]]
 name = "pasion-matrix-palpo"
 version = "1.8.0"
-source = "git+https://github.com/meldry-com/pasion.git?rev=cfdcc152fe2f0b0667ed78b78094335aa165ea20#cfdcc152fe2f0b0667ed78b78094335aa165ea20"
+source = "git+https://github.com/meldry-com/pasion.git?rev=e96c5b0f70a9b77468d2ddb499da81bde485250f#e96c5b0f70a9b77468d2ddb499da81bde485250f"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -7403,7 +7403,7 @@ dependencies = [
 [[package]]
 name = "pasion-messaging"
 version = "1.8.0"
-source = "git+https://github.com/meldry-com/pasion.git?rev=cfdcc152fe2f0b0667ed78b78094335aa165ea20#cfdcc152fe2f0b0667ed78b78094335aa165ea20"
+source = "git+https://github.com/meldry-com/pasion.git?rev=e96c5b0f70a9b77468d2ddb499da81bde485250f#e96c5b0f70a9b77468d2ddb499da81bde485250f"
 dependencies = [
  "async-trait",
  "base64 0.23.1",
@@ -7426,7 +7426,7 @@ dependencies = [
 [[package]]
 name = "pasion-policy"
 version = "1.8.0"
-source = "git+https://github.com/meldry-com/pasion.git?rev=cfdcc152fe2f0b0667ed78b78094335aa165ea20#cfdcc152fe2f0b0667ed78b78094335aa165ea20"
+source = "git+https://github.com/meldry-com/pasion.git?rev=e96c5b0f70a9b77468d2ddb499da81bde485250f#e96c5b0f70a9b77468d2ddb499da81bde485250f"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -7445,7 +7445,7 @@ dependencies = [
 [[package]]
 name = "pasion-tasks"
 version = "1.8.0"
-source = "git+https://github.com/meldry-com/pasion.git?rev=cfdcc152fe2f0b0667ed78b78094335aa165ea20#cfdcc152fe2f0b0667ed78b78094335aa165ea20"
+source = "git+https://github.com/meldry-com/pasion.git?rev=e96c5b0f70a9b77468d2ddb499da81bde485250f#e96c5b0f70a9b77468d2ddb499da81bde485250f"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -7478,7 +7478,7 @@ dependencies = [
 [[package]]
 name = "pasion-templates"
 version = "1.8.0"
-source = "git+https://github.com/meldry-com/pasion.git?rev=cfdcc152fe2f0b0667ed78b78094335aa165ea20#cfdcc152fe2f0b0667ed78b78094335aa165ea20"
+source = "git+https://github.com/meldry-com/pasion.git?rev=e96c5b0f70a9b77468d2ddb499da81bde485250f#e96c5b0f70a9b77468d2ddb499da81bde485250f"
 dependencies = [
  "anyhow",
  "arc-swap",
