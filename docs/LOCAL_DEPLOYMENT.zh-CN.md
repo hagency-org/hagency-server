@@ -41,7 +41,7 @@ curl --fail --silent --show-error http://127.0.0.1:8088/auth/.well-known/openid-
 
 `--check-config` 读取引用配置并检查 Pasion 委托认证要求，不连接数据库或验证 TLS。
 `/healthz` 只证明监听器健康；`/readyz` 要求集成 Appservice 的实际启动收发探针成功，
-这是启动 latch，不是持续传输健康探针；
+之后仅在 Hagency 与 Pasion 数据库可应答时保持 200（最多每 5 秒检查一次），不持续探测 Matrix 传输；
 仅 health 200 不足以证明 Agent 创建就绪。就绪也不代表用户的异步 Matrix 身份配置完成。
 
 Web 控制台访问 `/login`。Desktop/client 登录填写服务器 **origin**，如

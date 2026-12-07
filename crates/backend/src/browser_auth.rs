@@ -1,5 +1,6 @@
 //! Browser-only authentication bridge; no Hagency domain storage or enrollment.
 use std::collections::HashMap;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 
@@ -9,6 +10,7 @@ use serde_json::{Value, json};
 use subtle::ConstantTimeEq;
 use tokio::sync::{Mutex, Semaphore};
 use url::Url;
+use zeroize::Zeroizing;
 
 use crate::config::Config;
 
@@ -39,9 +41,46 @@ fn secret() -> String {
 fn same(a: &str, b: &str) -> bool {
     a.len() == b.len() && bool::from(a.as_bytes().ct_eq(b.as_bytes()))
 }
+const FRESH_LOGIN_SLOTS: usize = 8;
+/// The address that owns a sign-in budget: the direct socket peer, unless it
+/// is a configured trusted proxy. Then X-Forwarded-For is read from the right,
+/// skipping trusted proxies, and the first other hop is the client. Hops left
+/// of it are client-controlled and never used; an unreadable hop stops the
+/// walk at the last trusted address, so the request shares the proxy's budget.
+fn client_ip<'a>(
+    peer: Option<IpAddr>,
+    forwarded_for: impl DoubleEndedIterator<Item = &'a header::HeaderValue>,
+    trusted: &[ipnet::IpNet],
+) -> Option<IpAddr> {
+    let mut client = peer?.to_canonical();
+    let is_trusted = |ip: &IpAddr| trusted.iter().any(|net| net.contains(ip));
+    if !is_trusted(&client) {
+        return Some(client);
+    }
+    for value in forwarded_for.rev() {
+        let Ok(value) = value.to_str() else {
+            return Some(client);
+        };
+        for hop in value.rsplit(',') {
+            let hop = hop.trim();
+            let Some(ip) = hop
+                .parse::<IpAddr>()
+                .or_else(|_| hop.parse::<SocketAddr>().map(|addr| addr.ip()))
+                .ok()
+            else {
+                return Some(client);
+            };
+            client = ip.to_canonical();
+            if !is_trusted(&client) {
+                return Some(client);
+            }
+        }
+    }
+    Some(client)
+}
 #[derive(Clone)]
 struct Session {
-    token: String,
+    token: Zeroizing<String>,
     user_id: String,
     csrf: String,
     expires: i64,
@@ -56,6 +95,10 @@ pub struct BrowserAuth {
     rates: Arc<Mutex<HashMap<String, (u32, i64)>>>,
     handover: Arc<Mutex<HashMap<String, Weak<Mutex<()>>>>>,
     login_admission: Arc<Semaphore>,
+    /// Fresh OAuth sign-ins may wait for Matrix provisioning; they leave the
+    /// shared pool above for this smaller one so waits cannot starve it.
+    fresh_login_admission: Arc<Semaphore>,
+    trusted_proxies: Arc<[ipnet::IpNet]>,
     session_ttl: i64,
     read_timeout: Duration,
     oauth_revocation: Option<(Url, String)>,
@@ -80,6 +123,8 @@ impl BrowserAuth {
             rates: Default::default(),
             handover: Default::default(),
             login_admission: Arc::new(Semaphore::new(16)),
+            fresh_login_admission: Arc::new(Semaphore::new(FRESH_LOGIN_SLOTS)),
+            trusted_proxies: conf.trusted_proxy_networks()?.into(),
             session_ttl: ttl as i64,
             read_timeout: Duration::from_millis(conf.read_timeout_ms.unwrap_or(8_000)),
             oauth_revocation: Some((
@@ -258,7 +303,7 @@ impl BrowserAuth {
         &self,
         req: &Request,
         res: &mut Response,
-        token: String,
+        token: Zeroizing<String>,
         user: String,
         is_admin: bool,
     ) -> Result<Value> {
@@ -279,7 +324,7 @@ impl BrowserAuth {
             None
         };
         if let (Some((endpoint, shared_secret)), Some(old)) = (&self.oauth_revocation, old)
-            && old.token != token
+            && old.token.as_str() != token.as_str()
         {
             // Revoke only after the replacement token is fully verified. Calling
             // Matrix logout here would delete a device shared by both grants.
@@ -289,8 +334,8 @@ impl BrowserAuth {
                 .timeout(Duration::from_secs(10))
                 .bearer_auth(shared_secret)
                 .form(&[
-                    ("token", old.token),
-                    ("token_type_hint", "access_token".into()),
+                    ("token", old.token.as_str()),
+                    ("token_type_hint", "access_token"),
                 ])
                 .send()
                 .await
@@ -449,7 +494,7 @@ impl BrowserAuth {
                 "/hagency/api/v1/sessions/pasion",
                 reqwest::Method::POST,
                 None,
-                Some(&json!({"accessToken":session.token})),
+                Some(&json!({"accessToken":session.token.as_str()})),
             )
             .await?;
         let token = grant["token"]
@@ -550,6 +595,37 @@ impl BrowserAuth {
         }
         Ok(())
     }
+    /// Login checks that need no body or upstream call.
+    fn login_token(req: &Request) -> Result<Zeroizing<String>> {
+        if req
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .split(';')
+            .next()
+            != Some("application/json")
+        {
+            return Err(err(415, "json_required", "Use application/json."));
+        }
+        req.headers()
+            .get(header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.strip_prefix("Bearer "))
+            .filter(|s| {
+                !s.is_empty()
+                    && s.len() <= 16_384
+                    && !s.chars().any(|c| c.is_control() || c.is_whitespace())
+            })
+            .map(|token| Zeroizing::new(token.to_owned()))
+            .ok_or_else(|| {
+                err(
+                    401,
+                    "sign_in_required",
+                    "A Matrix access token is required.",
+                )
+            })
+    }
     async fn route(&self, req: &mut Request, res: &mut Response) -> Result<Value> {
         let path = req.uri().path().to_owned();
         if req.headers().get_all(header::HOST).iter().count() != 1
@@ -588,19 +664,33 @@ impl BrowserAuth {
             ));
         }
         if path == "/hagency/api/login/token" && req.method() == salvo::http::Method::POST {
-            // Only the direct socket peer is trusted. In particular, source
+            // Only the direct socket peer, or the client reported by a
+            // configured trusted proxy, owns a budget. In particular, source
             // ports and unverified Forwarded/X-Forwarded-For cannot mint budgets.
             // Non-IP transports share one fail-closed bucket.
-            let peer = req
-                .remote_addr()
-                .ip()
-                .map(|ip| ip.to_canonical().to_string())
-                .unwrap_or_else(|| "non-ip".into());
-            self.rate(format!("login:{peer}"), 120, 900_000).await?;
+            let client = client_ip(
+                req.remote_addr().ip(),
+                req.headers().get_all("x-forwarded-for").iter(),
+                &self.trusted_proxies,
+            )
+            .map(|ip| ip.to_string())
+            .unwrap_or_else(|| "non-ip".into());
+            // Header-only checks come first: a request that can never reach
+            // Matrix must not spend the sign-in budget it shares with every
+            // user behind the same address. It has its own, larger bucket.
+            let token = match Self::login_token(req) {
+                Ok(token) => token,
+                Err(error) => {
+                    self.rate(format!("login-malformed:{client}"), 600, 900_000)
+                        .await?;
+                    return Err(error);
+                }
+            };
+            self.rate(format!("login:{client}"), 120, 900_000).await?;
             // Bound waiters before reading bodies or taking per-grant locks.
             // Keep each lock through validation/replacement/logout so a token
             // cannot be accepted after a competing logout has revoked it.
-            let _admission = self.login_admission.try_acquire().map_err(|_| {
+            let admission = self.login_admission.try_acquire().map_err(|_| {
                 err(
                     429,
                     "authorization_busy",
@@ -608,24 +698,6 @@ impl BrowserAuth {
                 )
             })?;
             Self::body(req).await?;
-            let token = req
-                .headers()
-                .get(header::AUTHORIZATION)
-                .and_then(|v| v.to_str().ok())
-                .and_then(|s| s.strip_prefix("Bearer "))
-                .filter(|s| {
-                    !s.is_empty()
-                        && s.len() <= 16_384
-                        && !s.chars().any(|c| c.is_control() || c.is_whitespace())
-                })
-                .ok_or_else(|| {
-                    err(
-                        401,
-                        "sign_in_required",
-                        "A Matrix access token is required.",
-                    )
-                })?
-                .to_owned();
             // Only the callback that just exchanged an OAuth code requests
             // provisioning tolerance. Cookie recovery keeps one-shot checks.
             let fresh_oauth = req
@@ -638,6 +710,22 @@ impl BrowserAuth {
                     .headers()
                     .get("x-hagency-fresh-oauth")
                     .is_some_and(|value| value == "1");
+            // Its provisioning wait can last the whole request deadline, so it
+            // moves to its own smaller pool before waiting for handover locks
+            // or Matrix; such waits cannot hold the shared sign-in pool.
+            let _fresh_admission = if fresh_oauth {
+                let permit = self.fresh_login_admission.try_acquire().map_err(|_| {
+                    err(
+                        429,
+                        "authorization_busy",
+                        "Too many concurrent sign-in requests.",
+                    )
+                })?;
+                drop(admission);
+                Some(permit)
+            } else {
+                None
+            };
             let previous = req
                 .headers()
                 .get(header::COOKIE)
@@ -1175,6 +1263,8 @@ mod tests {
             rates: Default::default(),
             handover: Default::default(),
             login_admission: Arc::new(Semaphore::new(16)),
+            fresh_login_admission: Arc::new(Semaphore::new(FRESH_LOGIN_SLOTS)),
+            trusted_proxies: Arc::new([]),
             session_ttl: 60_000,
             read_timeout: Duration::from_secs(3),
             oauth_revocation: None,
@@ -1395,6 +1485,8 @@ mod tests {
                 .add_header("host", "example.test", true)
                 .add_header("x-forwarded-for", format!("203.0.113.{}", n), true)
                 .add_header("forwarded", format!("for=203.0.113.{n}"), true)
+                .bearer_auth("personal-token")
+                .json(&json!({"unexpected": n}))
                 .build();
             *request.remote_addr_mut() = format!("198.51.100.5:{}", 30000 + n)
                 .parse::<std::net::SocketAddr>()
@@ -1404,7 +1496,7 @@ mod tests {
             assert_eq!(
                 response.status_code,
                 Some(if n < 120 {
-                    StatusCode::UNSUPPORTED_MEDIA_TYPE
+                    StatusCode::BAD_REQUEST
                 } else {
                     StatusCode::TOO_MANY_REQUESTS
                 }),
@@ -1418,6 +1510,8 @@ mod tests {
         );
         let mut mapped = TestClient::post("http://example.test/hagency/api/login/token")
             .add_header("host", "example.test", true)
+            .bearer_auth("personal-token")
+            .json(&json!({}))
             .build();
         *mapped.remote_addr_mut() = "[::ffff:198.51.100.5]:32000"
             .parse::<std::net::SocketAddr>()
@@ -1429,6 +1523,8 @@ mod tests {
         );
         let mut other = TestClient::post("http://example.test/hagency/api/login/token")
             .add_header("host", "example.test", true)
+            .bearer_auth("personal-token")
+            .json(&json!({"unexpected": true}))
             .build();
         *other.remote_addr_mut() = "198.51.100.6:30000"
             .parse::<std::net::SocketAddr>()
@@ -1436,8 +1532,233 @@ mod tests {
             .into();
         assert_eq!(
             service.handle(other).await.status_code,
-            Some(StatusCode::UNSUPPORTED_MEDIA_TYPE)
+            Some(StatusCode::BAD_REQUEST)
         );
+        worker.abort();
+    }
+
+    #[tokio::test]
+    async fn malformed_logins_do_not_spend_the_sign_in_budget() {
+        use salvo::test::TestClient;
+        let (auth, _, worker) = fixture().await;
+        let service = Service::new(auth.router());
+        let from_peer = |mut request: Request| {
+            *request.remote_addr_mut() = "198.51.100.5:30000"
+                .parse::<std::net::SocketAddr>()
+                .unwrap()
+                .into();
+            request
+        };
+        for n in 0..600 {
+            let request = if n % 2 == 0 {
+                // No JSON content type.
+                TestClient::post("http://example.test/hagency/api/login/token")
+                    .add_header("host", "example.test", true)
+                    .bearer_auth("personal-token")
+                    .build()
+            } else {
+                // No usable bearer token.
+                TestClient::post("http://example.test/hagency/api/login/token")
+                    .add_header("host", "example.test", true)
+                    .add_header("authorization", "Bearer bad token", true)
+                    .json(&json!({}))
+                    .build()
+            };
+            let status = service.handle(from_peer(request)).await.status_code;
+            assert!(
+                matches!(
+                    status,
+                    Some(StatusCode::UNSUPPORTED_MEDIA_TYPE | StatusCode::UNAUTHORIZED)
+                ),
+                "attempt {n}: {status:?}"
+            );
+        }
+        let excess = TestClient::post("http://example.test/hagency/api/login/token")
+            .add_header("host", "example.test", true)
+            .build();
+        assert_eq!(
+            service.handle(from_peer(excess)).await.status_code,
+            Some(StatusCode::TOO_MANY_REQUESTS)
+        );
+        let valid = TestClient::post("http://example.test/hagency/api/login/token")
+            .add_header("host", "example.test", true)
+            .bearer_auth("personal-token")
+            .json(&json!({}))
+            .build();
+        assert_eq!(
+            service.handle(from_peer(valid)).await.status_code,
+            Some(StatusCode::OK),
+            "a well-formed sign-in keeps its own budget"
+        );
+        worker.abort();
+    }
+
+    #[tokio::test]
+    async fn trusted_proxy_login_budgets_follow_the_forwarded_client() {
+        use salvo::test::TestClient;
+        let (mut auth, _, worker) = fixture().await;
+        auth.trusted_proxies = Arc::new(["10.0.0.0/8".parse().unwrap()]);
+        let rates = auth.rates.clone();
+        let service = Service::new(auth.router());
+        let attempt = |peer: &str, forwarded: &str| {
+            let mut request = TestClient::post("http://example.test/hagency/api/login/token")
+                .add_header("host", "example.test", true)
+                .add_header("x-forwarded-for", forwarded, true)
+                .bearer_auth("personal-token")
+                .json(&json!({"unexpected": true}))
+                .build();
+            *request.remote_addr_mut() = peer.parse::<std::net::SocketAddr>().unwrap().into();
+            service.handle(request)
+        };
+        for n in 0..120 {
+            // The spoofed left-most entry varies; the proxy-appended one does not.
+            let forwarded = format!("192.0.2.{n}, 203.0.113.7");
+            assert_eq!(
+                attempt("10.0.0.2:40000", &forwarded).await.status_code,
+                Some(StatusCode::BAD_REQUEST)
+            );
+        }
+        assert_eq!(
+            attempt("10.0.0.3:40000", "203.0.113.7").await.status_code,
+            Some(StatusCode::TOO_MANY_REQUESTS)
+        );
+        assert_eq!(
+            attempt("10.0.0.2:40000", "203.0.113.8, 10.0.0.9")
+                .await
+                .status_code,
+            Some(StatusCode::BAD_REQUEST),
+            "another client behind the same proxies keeps its own budget"
+        );
+        let mut keys: Vec<_> = rates.lock().await.keys().cloned().collect();
+        keys.sort();
+        assert_eq!(keys, ["login:203.0.113.7", "login:203.0.113.8"]);
+        worker.abort();
+    }
+
+    #[test]
+    fn client_ip_trusts_forwarded_for_only_from_configured_proxies() {
+        use header::HeaderValue;
+        let ip = |value: &str| value.parse::<IpAddr>().unwrap();
+        let resolve = |peer: &str, headers: &[&str], trusted: &[&str]| {
+            let headers: Vec<HeaderValue> = headers
+                .iter()
+                .map(|value| HeaderValue::from_str(value).unwrap())
+                .collect();
+            let trusted: Vec<ipnet::IpNet> = trusted.iter().map(|n| n.parse().unwrap()).collect();
+            client_ip(Some(ip(peer)), headers.iter(), &trusted).unwrap()
+        };
+        // No trusted proxies: forwarding headers are never read.
+        assert_eq!(
+            resolve("198.51.100.5", &["203.0.113.1"], &[]),
+            ip("198.51.100.5")
+        );
+        // A spoofed chain from an untrusted peer is ignored.
+        assert_eq!(
+            resolve("198.51.100.5", &["203.0.113.1, 10.0.0.1"], &["10.0.0.0/8"]),
+            ip("198.51.100.5")
+        );
+        // The right-most untrusted hop wins over client-supplied entries.
+        assert_eq!(
+            resolve(
+                "10.0.0.2",
+                &["192.0.2.66, 203.0.113.1, 10.0.0.9"],
+                &["10.0.0.0/8"]
+            ),
+            ip("203.0.113.1")
+        );
+        // Repeated headers are one list in order; IPv4-mapped peers canonicalize.
+        assert_eq!(
+            resolve(
+                "::ffff:10.0.0.2",
+                &["192.0.2.66", "[2001:db8::1]:443, 10.0.0.9"],
+                &["10.0.0.0/8"]
+            ),
+            ip("2001:db8::1")
+        );
+        // Missing or unreadable entries leave the request on the proxy's budget.
+        assert_eq!(resolve("10.0.0.2", &[], &["10.0.0.0/8"]), ip("10.0.0.2"));
+        assert_eq!(
+            resolve("10.0.0.2", &["203.0.113.1, unknown"], &["10.0.0.0/8"]),
+            ip("10.0.0.2")
+        );
+        assert_eq!(
+            resolve(
+                "10.0.0.2",
+                &["203.0.113.1, junk, 10.0.0.9"],
+                &["10.0.0.0/8"]
+            ),
+            ip("10.0.0.9")
+        );
+        // Only trusted hops: the left-most one is the client.
+        assert_eq!(
+            resolve("10.0.0.2", &["10.0.0.8, 10.0.0.9"], &["10.0.0.0/8"]),
+            ip("10.0.0.8")
+        );
+        assert_eq!(client_ip(None, std::iter::empty(), &[]), None);
+    }
+
+    #[tokio::test]
+    async fn fresh_login_wait_releases_the_shared_sign_in_pool() {
+        use salvo::test::TestClient;
+        let readiness = Arc::new(Readiness::default());
+        let (auth, _, worker) = fixture_with_readiness(readiness.clone()).await;
+        let held = auth
+            .login_admission
+            .clone()
+            .acquire_many_owned(15)
+            .await
+            .unwrap();
+        let service = Service::new(auth.router());
+        let mut pending = Box::pin(
+            TestClient::post("http://example.test/hagency/api/login/token")
+                .add_header("host", "example.test", true)
+                .add_header("x-hagency-fresh-oauth", "1", true)
+                .bearer_auth("unready-token")
+                .json(&json!({}))
+                .send(&service),
+        );
+        tokio::time::timeout(Duration::from_secs(1), async {
+            tokio::select! {
+                _ = &mut pending => panic!("readiness must still be pending"),
+                _ = async {
+                    while !readiness.requests.lock().unwrap().iter().any(|(_, token)| token == "Bearer unready-token") {
+                        tokio::time::sleep(Duration::from_millis(1)).await;
+                    }
+                } => {}
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(auth.login_admission.available_permits(), 1);
+        assert_eq!(
+            auth.fresh_login_admission.available_permits(),
+            FRESH_LOGIN_SLOTS - 1
+        );
+        let signed_in = tokio::time::timeout(
+            Duration::from_secs(1),
+            TestClient::post("http://example.test/hagency/api/login/token")
+                .add_header("host", "example.test", true)
+                .bearer_auth("other-personal-token")
+                .json(&json!({}))
+                .send(&service),
+        )
+        .await
+        .expect("a waiting fresh sign-in must not hold the shared pool");
+        assert_eq!(signed_in.status_code, Some(StatusCode::OK));
+        drop(held);
+        let fresh = auth
+            .fresh_login_admission
+            .clone()
+            .acquire_many_owned((FRESH_LOGIN_SLOTS - 1) as u32)
+            .await
+            .unwrap();
+        assert_eq!(
+            login().send(&service).await.status_code,
+            Some(StatusCode::TOO_MANY_REQUESTS)
+        );
+        assert_eq!(auth.login_admission.available_permits(), 16);
+        drop(fresh);
+        drop(pending);
         worker.abort();
     }
 
@@ -1454,15 +1775,19 @@ mod tests {
         let service = Service::new(auth.router());
         let reply = TestClient::post("http://example.test/hagency/api/login/token")
             .add_header("host", "example.test", true)
+            .bearer_auth("personal-token")
+            .json(&json!({"unexpected": true}))
             .send(&service)
             .await;
         assert_eq!(reply.status_code, Some(StatusCode::TOO_MANY_REQUESTS));
         drop(permits);
         let reply = TestClient::post("http://example.test/hagency/api/login/token")
             .add_header("host", "example.test", true)
+            .bearer_auth("personal-token")
+            .json(&json!({"unexpected": true}))
             .send(&service)
             .await;
-        assert_eq!(reply.status_code, Some(StatusCode::UNSUPPORTED_MEDIA_TYPE));
+        assert_eq!(reply.status_code, Some(StatusCode::BAD_REQUEST));
         worker.abort();
     }
 

@@ -10,8 +10,9 @@ the callback.
 The runtime rejects same-task nested checkout of the same pool, including cloned
 handles and join/select branches. A separately spawned task has its own task-local
 scope; admission and deadlines bound that case rather than proving it impossible.
-At most twice the pool size can be admitted, including waiters and cleanup. Checkout
-is bounded to 5 seconds; the callback plus session reset to 30 seconds. PostgreSQL
+At most twice the pool size can be admitted, including waiters and cleanup; further
+requests queue for admission. Admission plus checkout is bounded to 5 seconds; the
+callback plus session reset to 30 seconds. PostgreSQL
 statement, lock and idle-transaction timeouts also apply. Successful callbacks roll
 back leftover transactions, release session advisory locks and reset session state.
 Errors, cancellation, deadline expiry and panic detach the session, issue
@@ -19,11 +20,10 @@ PostgreSQL Cancel, attempt rollback and close it. An errored callback can abando
 a row stream while PostgreSQL is still executing; closing its transport alone
 does not stop that SQL promptly. Cleanup retains admission and has its own deadline.
 
-Agent business pools default to 8 connections **per Store/Domain/Transport/Inbox
-handle family**; clones share their pool. `HAGENCY_AGENT_DB_POOL_SIZE` overrides
-that per-pool size and must be a positive integer. The independent board pool has
-4 connections. Budget the aggregate connections across all stores and replicas
-against PostgreSQL's limit, plus dedicated infrastructure sessions.
+The embedded server shares one Agent business pool and writer queue across identity,
+inbox, domain, transport and boards. `HAGENCY_AGENT_DB_POOL_SIZE` sets the pool
+size for the whole replica (default 8). Budget separate connections for controller
+leadership, migrations, Palpo and Pasion.
 
 The membership controller intentionally retains a dedicated unpooled session for
 its leadership advisory lock. Agent crypto reserves the affected authorization

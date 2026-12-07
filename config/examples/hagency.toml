@@ -17,6 +17,11 @@ public_dir = "../../resources/frontend/public"
 # window lets an owner computer that stalls keep its Agents; a sign-in revoked
 # at the identity service also stays usable for that long.
 # authorization_window_ms = 30000
+# Reverse proxies whose X-Forwarded-For names the browser client for sign-in
+# rate limits (IP addresses or CIDR networks). Empty by default: every request
+# is limited by its direct socket peer, so users behind one proxy share a budget.
+# List only proxies that overwrite or append to X-Forwarded-For themselves.
+# trusted_proxies = ["127.0.0.1", "10.0.0.0/8"]
 
 [queue]
 # Do not start stale offline requests; trusted server receipt time, 24h default.

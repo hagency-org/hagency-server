@@ -170,7 +170,8 @@ It has no old business store.
 OAuth grant to obtain a separately verified short authorization and revokes it
 after the operation. Credentials are never returned to the browser. It allows
 Project/Agent/binding operations only, without device execution or an arbitrary
-HTTP proxy. Native `/hagency/api/v1` continues rejecting browser Cookie/Origin;
+HTTP proxy. Creating an Agent and changing its execution device need a device
+credential, so they stay in Hagency Desktop. Native `/hagency/api/v1` continues rejecting browser Cookie/Origin;
 it provides Pasion proof, device and execution protocols. AS keeps Matrix AS APIs.
 
 Browser pages are `/hagency/projects` and `/hagency/agents`. Local quotas, model
@@ -257,10 +258,22 @@ Hagency Desktop before #304 (0.5.0-rc.19 and every earlier version) reads every 
 
 ## Worker health and shutdown
 
-`/readyz` remains the startup AS-roundtrip latch. Containers use
-`/workers-healthz`, which also requires live queues. Three consecutive failed
-passes, unexpected queue exit or 60 seconds without activity return 503;
-successful idle passes remain healthy. This measures queue operation and observed
+The server exposes three probes with distinct purposes:
+
+- `/healthz` is liveness: the process is serving HTTP. The image
+  `HEALTHCHECK` uses it, so a transient database, Pasion or Matrix problem
+  never restarts the container and drops Matrix sync and OIDC with it.
+- `/readyz` is readiness for traffic. It returns 503 until the startup
+  AS roundtrip succeeds, and afterwards 503 while the Hagency database or the
+  embedded Pasion database fails a `SELECT 1` (2 second timeout each). Results
+  are cached for 5 seconds and shared by concurrent probes, so probe frequency
+  does not add database load. The body names each dependency as `ok` or
+  `unavailable`. Load balancers should route on it.
+- `/workers-healthz` is for alerting. It requires the startup roundtrip and
+  live queues: three consecutive failed passes, unexpected queue exit or 60
+  seconds without activity return 503; successful idle passes remain healthy.
+  An upstream outage (for example a Matrix rate limit) can fail it for a while
+  without the process being broken, so alert on it rather than restart on it. This measures queue operation and observed
 failures, not active probes of every external dependency. Aggregate responses
 contain queue names, fixed error codes and ages, without identities or content.
 The `membership` queue's pass also gives up pooled processes that stayed
@@ -306,9 +319,17 @@ its identity, original size, SHA-256 and receipt, clears its payload and frees
 the active 20-file/40-MiB allowance. Physical reclamation follows normal VACUUM.
 
 Browser login budgets use the direct socket IP, ignoring untrusted forwarding
-headers. Users behind one reverse proxy share that peer's budget; configure
-appropriate proxy-side admission for the deployment. Do not trust arbitrary
-client-supplied IP headers. See [dependency security](DEPENDENCY_SECURITY.md)
+headers. Users behind one reverse proxy share that peer's budget unless the
+proxy is listed in `trusted_proxies` (IP addresses or CIDR networks, empty by
+default). For a request whose socket peer is listed, the budget belongs to the
+right-most `X-Forwarded-For` hop that is not itself listed; entries left of it
+are client-supplied and ignored. List only proxies that append the peer they
+received to `X-Forwarded-For`, and never a network that clients can reach the
+listener from directly. Requests rejected before any upstream call (wrong
+content type or no usable bearer token) count against a separate, larger budget
+so they cannot lock out valid sign-ins. A fresh OAuth sign-in that waits for
+Matrix provisioning holds one of a few dedicated slots instead of the shared
+sign-in pool. Pasion routes still see only the direct socket peer. See [dependency security](DEPENDENCY_SECURITY.md)
 for the remaining upstream risks and the expiring CI review policy.
 
 BFF reads and writes both require the original CSRF token; `/session` remains

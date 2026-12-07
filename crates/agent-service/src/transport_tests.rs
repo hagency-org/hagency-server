@@ -810,6 +810,11 @@ async fn postgres_transport_owner_isolation_and_terminal_unknown_constraints() {
         .await
         .unwrap();
     assert_eq!(header.requester_mxid, f.facts.requester_mxid);
+    let mut writer = f.transport.db.test_connection().await.unwrap();
+    writer
+        .batch_execute("BEGIN; SELECT pg_advisory_xact_lock(5210750088328904)")
+        .await
+        .unwrap();
     let scopes = f.transport.routing_scopes(&f.facts.room_id).await.unwrap();
     assert_eq!(scopes.len(), 1);
     assert_eq!(scopes[0].binding_id, f.binding);
@@ -821,6 +826,7 @@ async fn postgres_transport_owner_isolation_and_terminal_unknown_constraints() {
             .owner_user_id,
         f.p.user_id
     );
+    writer.batch_execute("ROLLBACK").await.unwrap();
     running(&f, &lease, &id, "exec-unknown").await;
     f.transport
         .finish_without_reply(&f.p, &lease, &id, "exec-unknown", "unknown", now)

@@ -38,6 +38,7 @@ pub struct App {
     transport: Option<crate::transport::TransportStore>,
     management: Option<crate::management_types::ManagementPolicy>,
     board_enabled: bool,
+    readiness_checks: Vec<(&'static str, crate::readiness::DependencyCheck)>,
 }
 impl App {
     pub fn new(
@@ -47,6 +48,7 @@ impl App {
         issuer: Url,
         server_name: String,
     ) -> Self {
+        let database = store.clone();
         Self {
             store,
             verifier,
@@ -60,6 +62,13 @@ impl App {
             transport: None,
             management: None,
             board_enabled: true,
+            readiness_checks: vec![(
+                "database",
+                Arc::new(move || {
+                    let database = database.clone();
+                    Box::pin(async move { database.ping().await })
+                }),
+            )],
         }
     }
     pub fn with_management(mut self, policy: crate::management_types::ManagementPolicy) -> Self {
@@ -86,6 +95,15 @@ impl App {
     /// Existing configurations can use the feature without new Cloud inputs.
     pub fn with_project_board_enabled(mut self, enabled: bool) -> Self {
         self.board_enabled = enabled;
+        self
+    }
+    /// Another dependency `/readyz` requires once startup is confirmed.
+    pub fn with_readiness_check(
+        mut self,
+        name: &'static str,
+        check: crate::readiness::DependencyCheck,
+    ) -> Self {
+        self.readiness_checks.push((name, check));
         self
     }
     pub fn with_transport(mut self, transport: crate::transport::TransportStore) -> Self {
@@ -149,7 +167,12 @@ impl App {
             )
     }
     pub fn readiness_router(&self) -> Router {
-        Router::with_path("readyz").get(StartupReadiness(self.startup_ready.clone()))
+        Router::with_path("readyz").get(crate::readiness::Readiness::new(
+            self.startup_ready.clone(),
+            self.readiness_checks.clone(),
+            crate::readiness::CACHE_TTL,
+            crate::readiness::CHECK_TIMEOUT,
+        ))
     }
     pub fn startup_ready(&self) -> bool {
         self.startup_ready.load(Ordering::Acquire)
@@ -552,19 +575,12 @@ impl App {
                 return Ok(json!({"agents":domain.agents(&principal,now).await?}));
             }
             if path == "/hagency/api/v1/projects" && method == salvo::http::Method::GET {
-                let mut projects = Vec::new();
-                for project in domain.projects(&principal, now).await? {
-                    if let Some(metadata) = gateway
-                        .member_metadata(&project.space_id, &principal.mxid)
-                        .await?
-                    {
-                        let mut value = serde_json::to_value(project)
-                            .map_err(|_| Error::Unavailable("invalid_project_response"))?;
-                        value["name"] = metadata["name"].clone();
-                        value["topic"] = metadata["topic"].clone();
-                        projects.push(value);
-                    }
-                }
+                let projects = joined_project_views(
+                    gateway,
+                    domain.projects(&principal, now).await?,
+                    &principal.mxid,
+                )
+                .await?;
                 self.store
                     .authenticate(&credential, now_ms(), false)
                     .await?;
@@ -1188,6 +1204,45 @@ fn room_query(req: &Request) -> Result<String> {
     }
     room.ok_or(Error::Invalid("invalid_room_id"))
 }
+/// Projects whose Space the actor has joined, decorated with Space metadata.
+/// The candidate list spans every active project, so one unreadable Space must
+/// not take the endpoint down for everyone. A failed read is treated like a
+/// non-member snapshot: the project is omitted (never shown), keeping the
+/// listing fail-closed. If every candidate read fails, report the outage.
+async fn joined_project_views(
+    gateway: &crate::gateway::Gateway,
+    projects: Vec<crate::domain::Project>,
+    actor: &str,
+) -> Result<Vec<Value>> {
+    let mut failed_reads = 0;
+    let candidate_count = projects.len();
+    let mut views = Vec::new();
+    for project in projects {
+        let metadata = match gateway.member_metadata(&project.space_id, actor).await {
+            Ok(Some(metadata)) => metadata,
+            Ok(None) => continue,
+            Err(error) => {
+                failed_reads += 1;
+                tracing::warn!(
+                    project_id = %project.id,
+                    space_id = %project.space_id,
+                    %error,
+                    "skipping project whose Matrix Space state could not be read"
+                );
+                continue;
+            }
+        };
+        let mut value = serde_json::to_value(project)
+            .map_err(|_| Error::Unavailable("invalid_project_response"))?;
+        value["name"] = metadata["name"].clone();
+        value["topic"] = metadata["topic"].clone();
+        views.push(value);
+    }
+    if candidate_count > 0 && failed_reads == candidate_count {
+        return Err(Error::Unavailable("matrix_state_unavailable"));
+    }
+    Ok(views)
+}
 pub fn now_ms() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -1198,6 +1253,10 @@ pub fn now_ms() -> i64 {
 impl App {
     async fn handle(&self, req: &mut Request, res: &mut Response) {
         res.add_header("cache-control", "no-store", true).unwrap();
+        // Bodies embed user-supplied content (e.g. base64 board attachments);
+        // they must only ever be interpreted as the declared JSON.
+        res.add_header("x-content-type-options", "nosniff", true)
+            .unwrap();
         match self.call(req).await {
             Ok(value) => {
                 if value["commandState"] == "pending" {
@@ -1210,21 +1269,6 @@ impl App {
                 res.render(Json(json!({"code":error.to_string()})));
             }
         }
-    }
-}
-
-#[derive(Clone)]
-struct StartupReadiness(Arc<AtomicBool>);
-#[handler]
-impl StartupReadiness {
-    async fn handle(&self, res: &mut Response) {
-        let ready = self.0.load(Ordering::Acquire);
-        res.status_code(if ready {
-            StatusCode::OK
-        } else {
-            StatusCode::SERVICE_UNAVAILABLE
-        });
-        res.render(Json(json!({"startupRoundtripConfirmed":ready})));
     }
 }
 
@@ -1308,5 +1352,109 @@ mod worker_health_tests {
             Some(StatusCode::SERVICE_UNAVAILABLE)
         );
         assert!(startup.load(Ordering::Acquire));
+    }
+}
+
+#[cfg(test)]
+mod project_list_tests {
+    use super::*;
+    use crate::domain::Project;
+    use crate::gateway::Gateway;
+
+    const ACTOR: &str = "@alice:example.test";
+
+    fn project(id: &str, space: &str) -> Project {
+        Project {
+            archived: false,
+            id: id.into(),
+            space_id: space.into(),
+            active: true,
+            creation_policy: "{}".into(),
+            revision: 1,
+        }
+    }
+    fn space(name: &str, members: &[&str]) -> Vec<Value> {
+        let mut state = vec![
+            json!({"type":"m.room.create","state_key":"","content":{"type":"m.space"}}),
+            json!({"type":"m.room.name","state_key":"","content":{"name":name}}),
+        ];
+        state.extend(members.iter().map(
+            |m| json!({"type":"m.room.member","state_key":m,"content":{"membership":"join"}}),
+        ));
+        state
+    }
+    fn gateway() -> Gateway {
+        Gateway::new(
+            Arc::new(|room: String| {
+                Box::pin(async move {
+                    match room.as_str() {
+                        "!joined:example.test" => Ok(space("Joined", &[ACTOR])),
+                        "!other:example.test" => Ok(space("Other", &["@bob:example.test"])),
+                        "!also:example.test" => Ok(space("Also", &[ACTOR, "@bob:example.test"])),
+                        "!invalid:example.test" => Err(Error::Invalid("invalid_room_id")),
+                        _ => Err(Error::Unavailable("matrix_state_unavailable")),
+                    }
+                })
+            }),
+            "@_hagency_service:example.test".into(),
+        )
+    }
+
+    #[tokio::test]
+    async fn project_list_skips_unreadable_spaces_without_failing_or_leaking() {
+        let views = joined_project_views(
+            &gateway(),
+            vec![
+                project("p1", "!broken:example.test"),
+                project("p2", "!joined:example.test"),
+                project("p3", "!invalid:example.test"),
+                project("p4", "!other:example.test"),
+                project("p5", "!also:example.test"),
+            ],
+            ACTOR,
+        )
+        .await
+        .unwrap();
+        let ids: Vec<_> = views.iter().map(|v| v["id"].as_str().unwrap()).collect();
+        assert_eq!(ids, ["p2", "p5"]);
+        assert_eq!(views[0]["name"], "Joined");
+        assert!(views[0]["topic"].is_null());
+        assert_eq!(views[1]["name"], "Also");
+    }
+
+    #[tokio::test]
+    async fn project_list_with_only_unreadable_spaces_reports_unavailable() {
+        let error = joined_project_views(
+            &gateway(),
+            vec![
+                project("p1", "!broken:example.test"),
+                project("p2", "!invalid:example.test"),
+            ],
+            ACTOR,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(
+            error,
+            Error::Unavailable("matrix_state_unavailable")
+        ));
+    }
+
+    #[tokio::test]
+    async fn project_list_can_be_empty_when_no_visible_project_is_found() {
+        for candidates in [
+            vec![],
+            vec![
+                project("p1", "!other:example.test"),
+                project("p2", "!broken:example.test"),
+            ],
+        ] {
+            assert!(
+                joined_project_views(&gateway(), candidates, ACTOR)
+                    .await
+                    .unwrap()
+                    .is_empty()
+            );
+        }
     }
 }

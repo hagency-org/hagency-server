@@ -154,6 +154,81 @@ fn zero_pool_size_or_timeouts_are_rejected() {
     );
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn requests_beyond_admission_capacity_queue_until_checkout_timeout() {
+    // One connection admits two requests; the rest must queue rather than fail.
+    let db =
+        Database::with_timeouts(&url(), 1, Duration::from_secs(5), Duration::from_secs(5)).unwrap();
+    let tasks = (0..5)
+        .map(|_| {
+            let db = db.clone();
+            tokio::spawn(async move {
+                db.with_connection(async |connection| {
+                    diesel::sql_query("SELECT pg_sleep(0.2)")
+                        .execute(connection)
+                        .await
+                })
+                .await
+            })
+        })
+        .collect::<Vec<_>>();
+    for task in tasks {
+        task.await.unwrap().unwrap();
+    }
+    assert_eq!(db.checkout_count(), 5);
+    assert_eq!(db.status().available, 1);
+
+    // The wait stays bounded: a held connection still times out queued requests.
+    let short = Database::with_timeouts(
+        &url(),
+        1,
+        Duration::from_millis(300),
+        Duration::from_secs(5),
+    )
+    .unwrap();
+    let (ready, started) = tokio::sync::oneshot::channel();
+    let holder = tokio::spawn({
+        let short = short.clone();
+        async move {
+            short
+                .with_connection(async |connection| {
+                    ready.send(()).unwrap();
+                    diesel::sql_query("SELECT pg_sleep(1.5)")
+                        .execute(connection)
+                        .await
+                })
+                .await
+        }
+    });
+    started.await.unwrap();
+    let waiters = (0..2)
+        .map(|_| {
+            let short = short.clone();
+            tokio::spawn(async move {
+                short
+                    .with_connection(async |connection| {
+                        diesel::sql_query("SELECT 1").execute(connection).await
+                    })
+                    .await
+            })
+        })
+        .collect::<Vec<_>>();
+    for waiter in waiters {
+        let error = tokio::time::timeout(Duration::from_secs(1), waiter)
+            .await
+            .expect("queued requests give up at the checkout timeout")
+            .unwrap()
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("checkout timed out") || error.contains("admission capacity exceeded"),
+            "{error}"
+        );
+    }
+    holder.await.unwrap().unwrap();
+    ping(&short).await;
+}
+
 #[tokio::test]
 async fn terminated_idle_connection_is_replaced_before_the_next_query() {
     #[derive(QueryableByName)]

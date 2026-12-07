@@ -136,7 +136,8 @@ handover 的安全处理，不初始化旧业务 store。
 
 网页 `/hagency/api/browser/v1` 是封闭 BFF，只允许 Project、Agent、binding 的管理
 操作。服务器从已保存的个人 OAuth grant 获取新服务授权，操作后注销，凭据不返回
-网页；不开放设备执行或通用 HTTP 转发。原生 `/hagency/api/v1` 拒绝 browser
+网页；不开放设备执行或通用 HTTP 转发。创建 Agent 和更换执行设备需要设备凭据，
+只能在 Hagency Desktop 中完成。原生 `/hagency/api/v1` 拒绝 browser
 Cookie/Origin，负责 Pasion proof、设备和执行协议。AS 使用原有 Matrix AS 路由。
 
 网页入口为 `/hagency/projects` 和 `/hagency/agents`。本地 token 配额、模型与工具
@@ -231,9 +232,17 @@ leaving，实际 Matrix 退群确认后成为 left。后台也检查 suspended�
 
 ## 运行健康与正常停机
 
-`/readyz` 保留一次启动 AS 往返成功的语义。容器改用 `/workers-healthz`，
-要求启动成功且队列持续运行；连续三轮失败、队列异常退出或 60 秒无活动时返回
-503，恢复后重新健康。空闲队列的成功检查也计作进展。这是队列运行健康，
+服务提供三个用途不同的探针：
+
+- `/healthz` 是存活探针：进程正在提供 HTTP 服务。镜像 `HEALTHCHECK` 使用它，
+  因此数据库、Pasion 或 Matrix 的暂时故障不会重启容器、连带中断 Matrix 同步和 OIDC。
+- `/readyz` 是流量就绪探针。启动 AS 往返成功前返回 503；之后当 Hagency 数据库或
+  内嵌 Pasion 数据库的 `SELECT 1` 失败（各自 2 秒超时）时返回 503。结果缓存 5 秒并由
+  并发探测共享，探测频率不会放大数据库负载。响应体逐项给出 `ok` 或 `unavailable`。
+  负载均衡应以它为准。
+- `/workers-healthz` 用于告警：要求启动成功且队列持续运行；连续三轮失败、队列异常
+  退出或 60 秒无活动时返回 503，恢复后重新健康。上游故障（例如 Matrix 限流）可能让它
+  暂时失败而进程本身无碍，所以应据此告警，而不是据此重启。空闲队列的成功检查也计作进展。这是队列运行健康，
 不是对所有外部依赖持续发送主动探针。响应仅有队列名、固定错误码和时间，
 不含用户、凭据或消息正文；错误日志按队列节流。
 `membership` 队列的每一轮还会放弃超过宽限期仍无消息的资源池进程。某个进程放弃失败
@@ -264,8 +273,13 @@ unknown 继续占额度。看板删除附件保留原 ID、大小、SHA-256 和�
 payload、释放 20 件/40 MiB 活动额度。物理空间回收取决于 PostgreSQL VACUUM。
 
 浏览器登录按直接 socket IP 限流，不信任任意转发头。同一反向代理后的用户
-共享该代理的预算，部署时需据实际流量配置代理侧限流；修改可信代理边界需另行
-显式配置与审查，不能直接采用客户端提交的 IP。
+共享该代理的预算，除非在 `trusted_proxies` 中列出该代理（IP 地址或 CIDR 网段，
+默认为空）。socket 对端在列表中时，预算归属于 `X-Forwarded-For` 中从右往左第一个
+不在列表中的地址；其左侧的条目由客户端提交，一律忽略。只列出会把收到的对端地址
+追加到 `X-Forwarded-For` 的代理，不要列出客户端可直接访问监听端口的网段。未发起
+任何上游请求即被拒绝的请求（内容类型错误或缺少可用 bearer token）计入另一个更宽松
+的预算，不会锁死正常登录。等待 Matrix 开通身份的新 OAuth 登录占用少量专用名额，
+不占用共享登录并发池。Pasion 路由仍只看到直接 socket 对端。
 
 依赖剩余风险及有时限的 CI 审计规则见 [依赖安全记录](DEPENDENCY_SECURITY.md)。
 
