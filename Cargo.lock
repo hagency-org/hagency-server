@@ -3967,7 +3967,6 @@ dependencies = [
 name = "hagency-server"
 version = "0.1.0"
 dependencies = [
- "aes-gcm 0.11.1",
  "anyhow",
  "base64 0.23.1",
  "camino",
@@ -3978,6 +3977,7 @@ dependencies = [
  "figment",
  "hagency-agent-service",
  "hex",
+ "ipnet",
  "libc",
  "palpo",
  "pasion-backend",

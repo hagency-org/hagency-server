@@ -116,11 +116,17 @@ impl StateCache {
             let frame = (self.current)(room.clone()).await?;
             let key = (room.clone(), frame);
             let slot = self.slot(&key)?;
-            let mut value = slot.value.lock().await;
-            // Waiting behind a same-frame load must not extend old authority.
-            if (self.current)(room.clone()).await? != frame {
-                continue;
-            }
+            let mut value = match slot.value.try_lock() {
+                Ok(value) => value,
+                Err(_) => {
+                    let value = slot.value.lock().await;
+                    // The room may have advanced while another reader held this slot.
+                    if (self.current)(room.clone()).await? != frame {
+                        continue;
+                    }
+                    value
+                }
+            };
             if let Some(value) = &*value {
                 return Ok(value.clone());
             }
@@ -159,6 +165,11 @@ impl StateCache {
     }
 }
 
+// Memory stays bounded by the byte budget; the entry limit only has to be large
+// enough that listing a few hundred Spaces does not evict the working set.
+const STATE_CACHE_MAX_ENTRIES: usize = 1024;
+const STATE_CACHE_MAX_BYTES: usize = 32 * 1024 * 1024;
+
 pub fn shared_reader() -> SharedReadState {
     let current: ReadFrame = Arc::new(|room| {
         Box::pin(async move {
@@ -189,7 +200,12 @@ pub fn shared_reader() -> SharedReadState {
             Ok((expected, events))
         })
     });
-    let cache = Arc::new(StateCache::new(current, load, 128, 32 * 1024 * 1024));
+    let cache = Arc::new(StateCache::new(
+        current,
+        load,
+        STATE_CACHE_MAX_ENTRIES,
+        STATE_CACHE_MAX_BYTES,
+    ));
     Arc::new(move |room| {
         let cache = cache.clone();
         Box::pin(async move { cache.read(room).await })
@@ -205,6 +221,7 @@ mod tests {
 
     struct Fixture {
         frame: Arc<AtomicI64>,
+        frame_reads: Arc<AtomicUsize>,
         calls: Arc<AtomicUsize>,
         mode: Arc<AtomicU8>,
         gate: Arc<Semaphore>,
@@ -216,9 +233,12 @@ mod tests {
             let calls = Arc::new(AtomicUsize::new(0));
             let mode = Arc::new(AtomicU8::new(0));
             let gate = Arc::new(Semaphore::new(0));
+            let frame_reads = Arc::new(AtomicUsize::new(0));
+            let reads = frame_reads.clone();
             let read_frame = frame.clone();
             let read_mode = mode.clone();
             let current: ReadFrame = Arc::new(move |_| {
+                reads.fetch_add(1, Ordering::SeqCst);
                 let frame = read_frame.clone();
                 let mode = read_mode.clone();
                 Box::pin(async move {
@@ -255,6 +275,7 @@ mod tests {
             let cache = Arc::new(StateCache::new(current, load, max_entries, max_bytes));
             Self {
                 frame,
+                frame_reads,
                 calls,
                 mode,
                 gate,
@@ -276,8 +297,10 @@ mod tests {
     async fn matrix_projection_reuses_exact_frame_and_revocation_changes_it() {
         let f = Fixture::new(8, 16384);
         let first = f.cache.read("room".into()).await.unwrap();
+        assert_eq!(f.frame_reads.load(Ordering::SeqCst), 2);
         let second = f.cache.read("room".into()).await.unwrap();
         assert!(Arc::ptr_eq(&first, &second));
+        assert_eq!(f.frame_reads.load(Ordering::SeqCst), 3);
         assert_eq!(f.calls.load(Ordering::SeqCst), 1);
         f.frame.store(2, Ordering::SeqCst);
         let revoked = f.cache.read("room".into()).await.unwrap();

@@ -1150,7 +1150,7 @@
       "get": {
         "operationId": "listVisibleProjects",
         "summary": "listVisibleProjects",
-        "description": "Registered Projects filtered by current Matrix Space visibility. Does not enumerate unadopted Spaces. Names/topics are read from the current Matrix state after live membership checks; a missing name is null.",
+        "description": "Registered Projects filtered by current Matrix Space visibility. Does not enumerate unadopted Spaces. Names/topics are read from the current Matrix state after live membership checks; a missing name is null. Unreadable Spaces are omitted when another candidate can be checked. If every candidate read fails, the endpoint returns 503.",
         "security": [
           {
             "userBearer": []
@@ -13686,7 +13686,7 @@
           "serializedFields": [
             "lease",
             "binding_id",
-                  "limit"
+            "limit"
           ],
           "strictInput": true
         },
@@ -17612,13 +17612,13 @@
     }
   },
   "x-source-sha256": {
-    "crates/agent-service/src/api.rs": "bea5faba766799d814035541539566fc92988d660fdbe506a502ce0a445e7a1a",
+    "crates/agent-service/src/api.rs": "efe3a8d949570b1bfb7df96960ad8e48938edd698b803e9bcccc3bed7307eb49",
     "crates/agent-service/src/api_transport.rs": "d9d48cd8867592033987b40e297e5880f52d174917c2bcb7f07fffbb3a57d093",
     "crates/agent-service/src/transport_history.rs": "1d61b13ea345751e23d7d9078acb5c389d1fc8e71a827a25db9ebfb3c389266e",
     "crates/agent-service/src/api_configuration.rs": "300a8bc39ea2de23d653b7492787d7392323cc37c2fb979d6a60c83d6fa6c81f",
     "crates/agent-service/src/api_project_board.rs": "b775fe701a063bf817f3c50e87e6fd5bcf8891cf8205e987a70c6722aa56cea9",
     "crates/agent-service/src/workers.rs": "1a2d8c6106d5c4058586ce085b2b48e7a93ef315a51f6fe1159672d27582f8e1",
-    "crates/agent-service/src/transport.rs": "9259bad4dbfb370314ea695eb404c546dd9e0e12a3180668da9688305df1190a",
+    "crates/agent-service/src/transport.rs": "570664202260d09c0a7d13d8f9442e95d1d57553533cd7d89bab43de5d767e35",
     "crates/agent-service/src/owner_direct.rs": "8b00c34274b1cc100c347cb46f96fd88dbee9f1611aa6eedfe3501dc31bf58fa",
     "crates/agent-service/src/domain.rs": "5694e1c55ea74fd243f142545b83e8cd0c8cd89294b9779e0cc891e1765ff5b1",
     "crates/agent-service/src/matrix_client.rs": "20ddefe8bd2a726b0c06bc5a68ef212f6d88791d2c834459e066f057bba149c5",
