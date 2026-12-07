@@ -10,6 +10,7 @@ use serde_json::{Value, json};
 use subtle::ConstantTimeEq;
 use tokio::sync::{Mutex, Semaphore};
 use url::Url;
+use zeroize::Zeroizing;
 
 use crate::config::Config;
 
@@ -79,7 +80,7 @@ fn client_ip<'a>(
 }
 #[derive(Clone)]
 struct Session {
-    token: String,
+    token: Zeroizing<String>,
     user_id: String,
     csrf: String,
     expires: i64,
@@ -302,7 +303,7 @@ impl BrowserAuth {
         &self,
         req: &Request,
         res: &mut Response,
-        token: String,
+        token: Zeroizing<String>,
         user: String,
         is_admin: bool,
     ) -> Result<Value> {
@@ -323,7 +324,7 @@ impl BrowserAuth {
             None
         };
         if let (Some((endpoint, shared_secret)), Some(old)) = (&self.oauth_revocation, old)
-            && old.token != token
+            && old.token.as_str() != token.as_str()
         {
             // Revoke only after the replacement token is fully verified. Calling
             // Matrix logout here would delete a device shared by both grants.
@@ -333,8 +334,8 @@ impl BrowserAuth {
                 .timeout(Duration::from_secs(10))
                 .bearer_auth(shared_secret)
                 .form(&[
-                    ("token", old.token),
-                    ("token_type_hint", "access_token".into()),
+                    ("token", old.token.as_str()),
+                    ("token_type_hint", "access_token"),
                 ])
                 .send()
                 .await
@@ -493,7 +494,7 @@ impl BrowserAuth {
                 "/hagency/api/v1/sessions/pasion",
                 reqwest::Method::POST,
                 None,
-                Some(&json!({"accessToken":session.token})),
+                Some(&json!({"accessToken":session.token.as_str()})),
             )
             .await?;
         let token = grant["token"]
@@ -595,7 +596,7 @@ impl BrowserAuth {
         Ok(())
     }
     /// Login checks that need no body or upstream call.
-    fn login_token(req: &Request) -> Result<String> {
+    fn login_token(req: &Request) -> Result<Zeroizing<String>> {
         if req
             .headers()
             .get(header::CONTENT_TYPE)
@@ -616,7 +617,7 @@ impl BrowserAuth {
                     && s.len() <= 16_384
                     && !s.chars().any(|c| c.is_control() || c.is_whitespace())
             })
-            .map(str::to_owned)
+            .map(|token| Zeroizing::new(token.to_owned()))
             .ok_or_else(|| {
                 err(
                     401,

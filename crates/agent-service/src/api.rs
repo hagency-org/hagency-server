@@ -1253,6 +1253,10 @@ pub fn now_ms() -> i64 {
 impl App {
     async fn handle(&self, req: &mut Request, res: &mut Response) {
         res.add_header("cache-control", "no-store", true).unwrap();
+        // Bodies embed user-supplied content (e.g. base64 board attachments);
+        // they must only ever be interpreted as the declared JSON.
+        res.add_header("x-content-type-options", "nosniff", true)
+            .unwrap();
         match self.call(req).await {
             Ok(value) => {
                 if value["commandState"] == "pending" {

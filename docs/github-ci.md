@@ -12,10 +12,9 @@ dedicated empty database. A version tag must equal
 `v` plus `workspace.package.version` in Cargo.toml, including any prerelease suffix.
 
 PRs run spelling and dependency policy. Documentation-only changes skip Rust
-quality checks. Ordinary Agent management, budget, board and unit-test changes
-run quality checks. Deployment inputs, dependencies, startup, authentication,
+quality checks. Unit-test changes run quality checks. Deployment inputs, dependencies, startup, authentication,
 Matrix integration and unclassified production paths also run an amd64 image
-smoke covering PKCE, AS delivery, drain and restart. Changes to schema migrations,
+smoke covering PKCE, AS delivery, drain and restart. Changes to Agent management and project board production code, schema migrations,
 backup/restore or the deployment gates additionally exercise the stopped
 three-database and private-file restore drill. Mixed PRs run the highest required
 level, including the old path of a rename.

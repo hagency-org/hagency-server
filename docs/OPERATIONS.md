@@ -170,7 +170,8 @@ It has no old business store.
 OAuth grant to obtain a separately verified short authorization and revokes it
 after the operation. Credentials are never returned to the browser. It allows
 Project/Agent/binding operations only, without device execution or an arbitrary
-HTTP proxy. Native `/hagency/api/v1` continues rejecting browser Cookie/Origin;
+HTTP proxy. Creating an Agent and changing its execution device need a device
+credential, so they stay in Hagency Desktop. Native `/hagency/api/v1` continues rejecting browser Cookie/Origin;
 it provides Pasion proof, device and execution protocols. AS keeps Matrix AS APIs.
 
 Browser pages are `/hagency/projects` and `/hagency/agents`. Local quotas, model
