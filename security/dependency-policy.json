@@ -3,9 +3,9 @@
   "reviewed_on": "2026-11-30",
   "expires_on": "2026-12-29",
   "reviewed_sources": {
-    "pasion-jose": "git+https://github.com/meldry-com/pasion.git?rev=596596d27109ee344f8aca6c2a9f4bbb5aba7693#596596d27109ee344f8aca6c2a9f4bbb5aba7693",
-    "palpo": "git+https://github.com/palpo-im/palpo.git?rev=0dd22a3e6ab5b61264859e285f119fa86109af88#0dd22a3e6ab5b61264859e285f119fa86109af88",
-    "palpo-core": "git+https://github.com/palpo-im/palpo.git?rev=0dd22a3e6ab5b61264859e285f119fa86109af88#0dd22a3e6ab5b61264859e285f119fa86109af88"
+    "pasion-jose": "git+https://github.com/meldry-com/pasion.git?rev=e96c5b0f70a9b77468d2ddb499da81bde485250f#e96c5b0f70a9b77468d2ddb499da81bde485250f",
+    "palpo": "git+https://github.com/palpo-im/palpo.git?rev=da543a66be9c6f6206aa41e85a8eb2bee5b2befe#da543a66be9c6f6206aa41e85a8eb2bee5b2befe",
+    "palpo-core": "git+https://github.com/palpo-im/palpo.git?rev=da543a66be9c6f6206aa41e85a8eb2bee5b2befe#da543a66be9c6f6206aa41e85a8eb2bee5b2befe"
   },
   "findings": [
     {
