@@ -20,11 +20,10 @@ PostgreSQL Cancel, attempt rollback and close it. An errored callback can abando
 a row stream while PostgreSQL is still executing; closing its transport alone
 does not stop that SQL promptly. Cleanup retains admission and has its own deadline.
 
-Agent business pools default to 8 connections **per Store/Domain/Transport/Inbox
-handle family**; clones share their pool. `HAGENCY_AGENT_DB_POOL_SIZE` overrides
-that per-pool size and must be a positive integer. The independent board pool has
-4 connections. Budget the aggregate connections across all stores and replicas
-against PostgreSQL's limit, plus dedicated infrastructure sessions.
+The embedded server shares one Agent business pool and writer queue across identity,
+inbox, domain, transport and boards. `HAGENCY_AGENT_DB_POOL_SIZE` sets the pool
+size for the whole replica (default 8). Budget separate connections for controller
+leadership, migrations, Palpo and Pasion.
 
 The membership controller intentionally retains a dedicated unpooled session for
 its leadership advisory lock. Agent crypto reserves the affected authorization
