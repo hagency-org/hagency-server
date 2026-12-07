@@ -678,10 +678,38 @@ impl TransportStore {
         if !(1000..=self.limits.max_lease_ms).contains(&ttl_ms) {
             return Err(Error::Invalid("invalid_lease_ttl"));
         }
-        self.db.write_transaction(async |db:&mut AsyncPgConnection| {
-            let (now,until)=Self::authenticate(db,p,now).await?;Self::agent_active(db,p,&reference.agent_id).await?;Self::lease(db,p,reference,now).await?;
-            Ok(sql_query("UPDATE hagency_agent_v1.execution_leases SET expires_at_ms=least($1,$2) WHERE agent_id=$3 RETURNING agent_id,owner_user_id,device_id,device_generation,epoch,expires_at_ms").bind::<BigInt,_>(now.saturating_add(ttl_ms)).bind::<BigInt,_>(until).bind::<Text,_>(&reference.agent_id).get_result(db).await?)
-        }).await
+        self.db
+            .write_transaction(async |db: &mut AsyncPgConnection| {
+                let (now, until) = Self::authenticate(db, p, now).await?;
+                Self::agent_active(db, p, &reference.agent_id).await?;
+                key(&reference.agent_id)?;
+                if reference.epoch <= 0 {
+                    return Err(Error::Invalid("invalid_lease_epoch"));
+                }
+                let (device, generation) = device(p)?;
+                // agent_active already checked the execution-device assignment.
+                // Check lease ownership, epoch and liveness in the update itself.
+                sql_query(
+                    "UPDATE hagency_agent_v1.execution_leases
+                     SET expires_at_ms=least($1,$2)
+                     WHERE agent_id=$3 AND owner_user_id=$4 AND device_id=$5
+                       AND device_generation=$6 AND epoch=$7
+                       AND expires_at_ms>greatest($8,(extract(epoch from clock_timestamp())*1000)::bigint)
+                     RETURNING agent_id,owner_user_id,device_id,device_generation,epoch,expires_at_ms",
+                )
+                .bind::<BigInt, _>(now.saturating_add(ttl_ms))
+                .bind::<BigInt, _>(until)
+                .bind::<Text, _>(&reference.agent_id)
+                .bind::<Text, _>(&p.user_id)
+                .bind::<Text, _>(device)
+                .bind::<BigInt, _>(generation)
+                .bind::<BigInt, _>(reference.epoch)
+                .bind::<BigInt, _>(now)
+                .get_result(db)
+                .await
+                .map_err(unauthorized)
+            })
+            .await
     }
     pub async fn release_lease(&self, p: &Principal, reference: &LeaseRef, now: i64) -> Result<()> {
         self.db
