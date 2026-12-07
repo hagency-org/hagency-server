@@ -35,6 +35,7 @@ mod shared_rooms;
 pub(crate) use execution_devices::require_assigned;
 pub use execution_devices::{OwnerDevice, SetExecutionDevice};
 pub use project_folders::{PROJECT_FOLDER_CAPABILITY, ProjectFolder, validate_project_folder};
+pub(crate) use shared_rooms::is_shared_room_binding;
 
 #[path = "project_board/mod.rs"]
 pub mod project_board;
@@ -1952,6 +1953,9 @@ impl DomainStore {
     }
 
     pub async fn binding(&self, p: &Principal, id: &str, now: i64) -> Result<Binding> {
+        if shared_rooms::is_shared_room_binding(id) {
+            return self.shared_room_binding(p, id, now).await;
+        }
         self.db
             .transaction(async move |db: &mut AsyncPgConnection| {
                 Self::authorize_identity(db, p, now).await?;
@@ -2060,8 +2064,12 @@ impl DomainStore {
         self.db
             .transaction(async move |db: &mut AsyncPgConnection| {
                 Self::authorize_identity(db, p, now).await?;
-                Self::agent_db(db, p, agent_id).await?;
-                Ok({
+                // Pool Agents keep their additional rooms in shared_agent_rooms.
+                let shared = Self::shared_room_bindings_db(db, p, agent_id).await?;
+                if shared.is_none() {
+                    Self::agent_db(db, p, agent_id).await?;
+                }
+                let mut bindings: Vec<Binding> = {
                     use crate::schema::agent_tables::bindings as q;
                     let params = (agent_id,);
                     q::table
@@ -2070,7 +2078,9 @@ impl DomainStore {
                         .order((q::id.asc(),))
                         .load(db)
                         .await
-                }?)
+                }?;
+                bindings.extend(shared.unwrap_or_default());
+                Ok(bindings)
             })
             .await
     }
