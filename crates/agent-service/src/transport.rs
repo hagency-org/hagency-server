@@ -373,6 +373,14 @@ impl TransportStore {
         now: i64,
     ) -> Result<(i64, i64)> {
         crate::database::require_domain_writer(db).await?;
+        Self::authenticate_device(db, p, now).await
+    }
+
+    async fn authenticate_device(
+        db: &mut AsyncPgConnection,
+        p: &Principal,
+        now: i64,
+    ) -> Result<(i64, i64)> {
         let auth=sql_query("SELECT s.valid_until_ms FROM hagency_agent_v1.sessions s JOIN hagency_agent_v1.users u ON u.id=s.user_id WHERE s.id=$1 AND u.id=$2 AND u.mxid=$3 AND u.subject=$4 AND s.client_id=$5 AND u.active AND NOT s.revoked FOR SHARE OF s,u")
             .bind::<Text,_>(&p.session_id).bind::<Text,_>(&p.user_id).bind::<Text,_>(&p.mxid).bind::<Text,_>(&p.subject).bind::<Text,_>(&p.client_id).get_result::<Auth>(db).await.map_err(unauthorized)?;
         let (device, generation) = device(p)?;

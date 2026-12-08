@@ -17700,11 +17700,11 @@
   "x-source-sha256": {
     "crates/agent-service/src/api.rs": "8ff10f4ded320293fc99f8a39f3a5a038d7f422c5dcc79d78e1a48809eebef63",
     "crates/agent-service/src/api_transport.rs": "d9d48cd8867592033987b40e297e5880f52d174917c2bcb7f07fffbb3a57d093",
-    "crates/agent-service/src/transport_history.rs": "1d61b13ea345751e23d7d9078acb5c389d1fc8e71a827a25db9ebfb3c389266e",
+    "crates/agent-service/src/transport_history.rs": "94304dc22c09950731ab3dfbbdef23902eb1c3705a3eed2f145f24c062ca26df",
     "crates/agent-service/src/api_configuration.rs": "300a8bc39ea2de23d653b7492787d7392323cc37c2fb979d6a60c83d6fa6c81f",
     "crates/agent-service/src/api_project_board.rs": "e28504c9036e9a070e5481c85267e74d602fdb3e18185dd227b95b7effd82160",
     "crates/agent-service/src/workers.rs": "1a2d8c6106d5c4058586ce085b2b48e7a93ef315a51f6fe1159672d27582f8e1",
-    "crates/agent-service/src/transport.rs": "57c4f862819b3897e171ec7335751acfb213cf11a5ad5c25fa3cf40a4b4233ab",
+    "crates/agent-service/src/transport.rs": "e9dca1700ac7154b019a6ee938a19c33e255ab40bc46dd98180f775c984ac8d3",
     "crates/agent-service/src/owner_direct.rs": "8b00c34274b1cc100c347cb46f96fd88dbee9f1611aa6eedfe3501dc31bf58fa",
     "crates/agent-service/src/domain.rs": "b622f808580080d89df15fe53ca142d7965920ff1714be2c8fc5c5af5e9759f8",
     "crates/agent-service/src/matrix_client.rs": "20ddefe8bd2a726b0c06bc5a68ef212f6d88791d2c834459e066f057bba149c5",
