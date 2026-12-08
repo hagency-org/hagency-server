@@ -3978,6 +3978,7 @@ dependencies = [
  "figment",
  "hagency-agent-service",
  "hex",
+ "horme",
  "ipnet",
  "libc",
  "palpo",

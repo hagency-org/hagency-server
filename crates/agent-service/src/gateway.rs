@@ -1,5 +1,6 @@
 //! Reads current Matrix state from the host's existing privileged state API.
 //! Human membership and Matrix power levels remain the domain authority.
+use std::collections::HashSet;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -15,9 +16,15 @@ pub type ReadState =
 pub type SharedReadState = Arc<
     dyn Fn(String) -> Pin<Box<dyn Future<Output = Result<Arc<Vec<Value>>>> + Send>> + Send + Sync,
 >;
+pub type JoinedRooms = Arc<
+    dyn Fn(String, Vec<String>) -> Pin<Box<dyn Future<Output = Result<HashSet<String>>> + Send>>
+        + Send
+        + Sync,
+>;
 #[derive(Clone)]
 pub struct Gateway {
     read: SharedReadState,
+    joined_rooms: Option<JoinedRooms>,
     service_mxid: String,
 }
 impl Gateway {
@@ -31,7 +38,35 @@ impl Gateway {
         )
     }
     pub fn new_shared(read: SharedReadState, service_mxid: String) -> Self {
-        Self { read, service_mxid }
+        Self {
+            read,
+            service_mxid,
+            joined_rooms: None,
+        }
+    }
+
+    pub fn with_joined_rooms(mut self, read: JoinedRooms) -> Self {
+        self.joined_rooms = Some(read);
+        self
+    }
+
+    pub(crate) async fn project_candidates(
+        &self,
+        actor: &str,
+        projects: &[crate::domain::Project],
+    ) -> Option<HashSet<String>> {
+        let read = self.joined_rooms.as_ref()?;
+        let spaces = projects
+            .iter()
+            .map(|project| project.space_id.clone())
+            .collect();
+        match read(actor.to_owned(), spaces).await {
+            Ok(rooms) => Some(rooms),
+            Err(error) => {
+                tracing::warn!(%error, "membership index unavailable; checking individual project Spaces");
+                None
+            }
+        }
     }
     pub async fn state(&self, room: &str) -> Result<Vec<Value>> {
         self.shared_state(room).await.map(|state| (*state).clone())

@@ -230,7 +230,12 @@ async fn run() -> anyhow::Result<()> {
         let gateway = hagency_agent_service::gateway::Gateway::new_shared(
             read,
             format!("@_hagency_service:{}", conf.matrix.server_name),
-        );
+        )
+        .with_joined_rooms(Arc::new(|actor, spaces| {
+            Box::pin(hagency_server::matrix_state::joined_project_spaces(
+                actor, spaces,
+            ))
+        }));
         if let Some(inbox) = agent_inbox.take() {
             let known_domain = domain.clone();
             let service_mxid = format!("@_hagency_service:{}", conf.matrix.server_name);

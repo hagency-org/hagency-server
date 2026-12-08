@@ -1221,15 +1221,21 @@ fn room_query(req: &Request) -> Result<String> {
     room.ok_or(Error::Invalid("invalid_room_id"))
 }
 /// Projects whose Space the actor has joined, decorated with Space metadata.
-/// The candidate list spans every active project, so one unreadable Space must
+/// Candidates still require a current membership check. One unreadable Space must
 /// not take the endpoint down for everyone. A failed read is treated like a
 /// non-member snapshot: the project is omitted (never shown), keeping the
 /// listing fail-closed. If every candidate read fails, report the outage.
 async fn joined_project_views(
     gateway: &crate::gateway::Gateway,
-    projects: Vec<crate::domain::Project>,
+    mut projects: Vec<crate::domain::Project>,
     actor: &str,
 ) -> Result<Vec<Value>> {
+    if projects.is_empty() {
+        return Ok(vec![]);
+    }
+    if let Some(joined) = gateway.project_candidates(actor, &projects).await {
+        projects.retain(|project| joined.contains(&project.space_id));
+    }
     let mut failed_reads = 0;
     let candidate_count = projects.len();
     let mut views = Vec::new();
@@ -1407,6 +1413,7 @@ mod project_list_tests {
                         "!joined:example.test" => Ok(space("Joined", &[ACTOR])),
                         "!other:example.test" => Ok(space("Other", &["@bob:example.test"])),
                         "!also:example.test" => Ok(space("Also", &[ACTOR, "@bob:example.test"])),
+                        "!excluded:example.test" => panic!("index miss reached full state lookup"),
                         "!invalid:example.test" => Err(Error::Invalid("invalid_room_id")),
                         _ => Err(Error::Unavailable("matrix_state_unavailable")),
                     }
@@ -1414,6 +1421,69 @@ mod project_list_tests {
             }),
             "@_hagency_service:example.test".into(),
         )
+    }
+
+    #[tokio::test]
+    async fn project_list_distinguishes_no_memberships_from_an_unavailable_index() {
+        let projects = || vec![project("p1", "!joined:example.test")];
+        let empty = gateway().with_joined_rooms(Arc::new(|actor, spaces| {
+            Box::pin(async move {
+                assert_eq!(actor, ACTOR);
+                assert_eq!(spaces, ["!joined:example.test"]);
+                Ok(Default::default())
+            })
+        }));
+        assert!(
+            joined_project_views(&empty, projects(), ACTOR)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            joined_project_views(&empty, vec![], ACTOR)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        let failed = gateway().with_joined_rooms(Arc::new(|_, _| {
+            Box::pin(async { Err(Error::Unavailable("matrix_state_unavailable")) })
+        }));
+        assert_eq!(
+            joined_project_views(&failed, projects(), ACTOR)
+                .await
+                .unwrap()[0]["id"],
+            "p1"
+        );
+    }
+
+    #[tokio::test]
+    async fn project_list_rechecks_index_hits_and_preserves_project_order() {
+        let gateway = gateway().with_joined_rooms(Arc::new(|_, spaces| {
+            Box::pin(async move {
+                assert_eq!(spaces.len(), 4);
+                Ok(spaces
+                    .into_iter()
+                    .filter(|room| room != "!excluded:example.test")
+                    .collect())
+            })
+        }));
+        let views = joined_project_views(
+            &gateway,
+            vec![
+                project("p1", "!joined:example.test"),
+                project("p2", "!other:example.test"),
+                project("p3", "!also:example.test"),
+                project("p4", "!excluded:example.test"),
+            ],
+            ACTOR,
+        )
+        .await
+        .unwrap();
+        let ids: Vec<_> = views
+            .iter()
+            .map(|view| view["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(ids, ["p1", "p3"]);
     }
 
     #[tokio::test]

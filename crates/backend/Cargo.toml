@@ -29,6 +29,7 @@ clap.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 reqwest.workspace = true
+horme.workspace = true
 diesel.workspace = true
 diesel-async.workspace = true
 chrono.workspace = true
