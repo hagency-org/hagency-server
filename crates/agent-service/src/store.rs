@@ -183,7 +183,7 @@ impl Store {
     /// One pooled `SELECT 1` for readiness; reads no table.
     pub async fn ping(&self) -> Result<()> {
         self.db
-            .with_connection(async |db| Ok(db.batch_execute("SELECT 1").await?))
+            .with_readonly_connection(async |db| Ok(db.batch_execute("SELECT 1").await?))
             .await
     }
     pub async fn sign_in(&self, identity: Identity, now: i64) -> Result<SessionGrant> {
@@ -349,7 +349,7 @@ impl Store {
         // The identity snapshot is one SELECT. Operations that mutate state still
         // revalidate it in their own transaction before making a change.
         self.db
-            .with_connection(async |db| {
+            .with_readonly_connection(async |db| {
                 match Self::principal(db, credential, now, device, false).await {
                     // A completed credential rejection can reuse the connection.
                     Err(Error::Database(error)) => Err(error),

@@ -73,7 +73,7 @@ impl Database {
                     "HAGENCY_AGENT_DB_POOL_SIZE must be a positive integer",
                 )))
             })?,
-            Err(std::env::VarError::NotPresent) => 8,
+            Err(std::env::VarError::NotPresent) => 16,
             Err(error) => return Err(diesel::result::Error::QueryBuilderError(Box::new(error))),
         };
         Self::connect(url, size)
