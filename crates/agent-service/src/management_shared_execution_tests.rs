@@ -455,6 +455,76 @@ async fn shared_octos_v5_gates_original_and_successor_from_older_workers() {
 
 #[tokio::test]
 #[ignore = "requires dedicated PostgreSQL database via HAGENCY_AGENT_TEST_DATABASE_URL"]
+async fn shared_antigravity_v6_gates_original_and_successor_from_v5_workers() {
+    let (f, request, _, matrix) = Box::pin(prepared_pool(false)).await;
+    let mut db = AsyncPgConnection::establish(&f.url).await.unwrap();
+    sql_query("UPDATE hagency_agent_v1.management_contributions SET runtime='antigravity' WHERE id=(SELECT pool_contribution_id FROM hagency_agent_v1.management_agent_requests WHERE id=$1)")
+        .bind::<Text, _>(&request.id)
+        .execute(&mut db)
+        .await
+        .unwrap();
+
+    assert!(
+        f.domain
+            .poll_shared_runtime_v5(&f.owner.p, &f.policy, ExecutorPollInput::default())
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let root = f
+        .domain
+        .poll_shared_runtime_v6(&f.owner.p, &f.policy, ExecutorPollInput::default())
+        .await
+        .unwrap()
+        .expect("v6 worker can claim Antigravity");
+    assert_eq!(root.command.version, 6);
+    assert_eq!(root.command.runtime().unwrap(), "antigravity");
+    assert_eq!(root.command.policy, SHARED_ANTIGRAVITY_POLICY);
+    assert!(
+        f.domain
+            .poll_shared_runtime_v5(&f.owner.p, &f.policy, ExecutorPollInput::default())
+            .await
+            .unwrap()
+            .is_none(),
+        "v5 workers must not see an issued Antigravity command"
+    );
+
+    save(&f, &root, "qualified", 200)
+        .await
+        .unwrap()
+        .activity
+        .unwrap();
+    let stopped = attempts::stop(&f, &root, 220).await;
+    let successor = f
+        .domain
+        .start_shared_attempt(
+            &f.owner.p,
+            &f.policy,
+            attempts::start(&root, &stopped),
+            &matrix.gateway,
+        )
+        .await
+        .unwrap();
+    assert!(
+        f.domain
+            .poll_shared_attempt_v5(&f.owner.p, &f.policy, ExecutorPollInput::default())
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let replay = f
+        .domain
+        .poll_shared_attempt_v6(&f.owner.p, &f.policy, ExecutorPollInput::default())
+        .await
+        .unwrap()
+        .expect("v6 worker can poll the Antigravity successor");
+    assert_eq!(replay.command_digest, successor.command_digest);
+    assert_eq!(replay.command.original_runtime_command.version, 6);
+    assert_eq!(replay.command.original_runtime_digest, root.command_digest);
+}
+
+#[tokio::test]
+#[ignore = "requires dedicated PostgreSQL database via HAGENCY_AGENT_TEST_DATABASE_URL"]
 async fn shared_octos_demand_is_visible_only_to_v5_workers() {
     use std::collections::BTreeSet;
 

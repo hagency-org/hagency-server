@@ -444,7 +444,7 @@ impl DomainStore {
                 if elsewhere { return Err(Error::Conflict("contribution_account_on_another_device")); }
             }
             let id=format!("con_{}",entity_id()?); let request_id=format!("req_{}",entity_id()?);
-            let runtime=match input.runtime { Runtime::Codex=>"codex",Runtime::Claude=>"claude",Runtime::Octos=>"octos" };
+            let runtime=match input.runtime { Runtime::Codex=>"codex",Runtime::Claude=>"claude",Runtime::Octos=>"octos",Runtime::Antigravity=>"antigravity" };
             sql_query("INSERT INTO hagency_agent_v1.management_contributions(id,owner_user_id,executor_device_id,executor_generation,resource_id,resource_revision,label,runtime,capabilities,coordinator_mxid,state,request_id,created_at_ms,updated_at_ms,publication_first,account_key) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$13,$11,$12,$12,$14,$15)")
                 .bind::<Text,_>(&id).bind::<Text,_>(&p.user_id).bind::<Text,_>(executor).bind::<BigInt,_>(generation).bind::<Text,_>(&input.resource_id).bind::<Text,_>(&input.resource_revision).bind::<Text,_>(&input.label).bind::<Text,_>(runtime).bind::<Text,_>(encode(&input.capabilities)?).bind::<Text,_>(&input.coordinator_mxid).bind::<Text,_>(&request_id).bind::<BigInt,_>(now).bind::<Text,_>(if input.publication_first {"draft"} else {"pending_admission"}).bind::<Bool,_>(input.publication_first).bind::<Nullable<Text>,_>(input.account_key.as_deref()).execute(db).await?;
             sql_query("INSERT INTO hagency_agent_v1.management_requests(id,kind,contribution_id,requester_user_id,approver_mxid,state,created_at_ms,expires_at_ms) VALUES($1,'resource_admission',$2,$3,$4,$7,$5,$6)")

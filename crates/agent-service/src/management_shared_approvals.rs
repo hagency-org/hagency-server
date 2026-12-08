@@ -146,6 +146,7 @@ fn plain_request_runtime(request: &Value, requester_decides: bool) -> Result<&'s
     let runtime = match request["method"].as_str() {
         Some("claude/can_use_tool") => "claude",
         Some("octos/can_use_tool") => "octos",
+        Some("antigravity/can_use_tool") => "antigravity",
         _ => return Err(invalid()),
     };
     if request["sessionAllowed"] != false
@@ -240,7 +241,7 @@ impl DomainStore {
    let now=clock(db).await?;let r=runtime(db,&input.authority.runtime_command_id).await?;
    let c=require_activity(db,p,&r,&input.authority,&self.server,now).await?;
    if request_runtime.is_some_and(|runtime| runtime!=c.runtime)
-    || (c.runtime=="claude" || c.runtime=="octos") && (request["sessionAllowed"]!=false || request["managerCanDecide"]!=input.requester_decides)
+    || matches!(c.runtime, "claude" | "octos" | "antigravity") && (request["sessionAllowed"]!=false || request["managerCanDecide"]!=input.requester_decides)
     // The sender may only be given requests the daemon already limits to the
     // Agent's own folder or the sandboxed native tool.
     || input.requester_decides && request["managerCanDecide"]!=true {
@@ -259,7 +260,7 @@ impl DomainStore {
    if let Some(old)=old {let payload:Value=decode(&old.payload)?;if old.work_id!=w.id || old.owner_user_id!=p.user_id || payload["request"]!=input.request || requester_decides(&payload)!=input.requester_decides{return Err(Error::Conflict("approval_request_changed"));}return Ok(json!({"approval":payload,"digest":old.digest}));}
    if sql_query("SELECT count(*)>=16 AS matched FROM hagency_agent_v1.management_shared_approvals WHERE runtime_id=$1 AND NOT consumed AND expires_at_ms>$2").bind::<Text,_>(&r.id).bind::<BigInt,_>(now).get_result::<Flag>(db).await?.matched {return Err(Error::Unavailable("approval_queue_full"));}
    let expires=(now+input.remaining_ms).min(reserve_lifetime(db,&c.reserve_command,now).await?);
-   let mut payload=json!({"id":input.id,"workId":w.id,"agentId":c.reserve_command.proposed_agent_id,"agentName":c.reserve_command.definition.name,"roomId":work.room_id,"eventId":work.event_id,"threadRoot":work.thread_root,"requesterMxid":work.requester_mxid,"ownerMxid":p.mxid,"request":input.request,"expiresAtMs":expires,"sessionScope":match c.runtime {"claude"=>"current_claude_session","octos"=>"current_octos_session",_=>"current_codex_session"}});
+   let mut payload=json!({"id":input.id,"workId":w.id,"agentId":c.reserve_command.proposed_agent_id,"agentName":c.reserve_command.definition.name,"roomId":work.room_id,"eventId":work.event_id,"threadRoot":work.thread_root,"requesterMxid":work.requester_mxid,"ownerMxid":p.mxid,"request":input.request,"expiresAtMs":expires,"sessionScope":match c.runtime {"claude"=>"current_claude_session","octos"=>"current_octos_session","antigravity"=>"current_antigravity_session",_=>"current_codex_session"}});
    if encrypted.is_some(){let m=membership(db,&r).await?;payload["agentMxid"]=json!(m.puppet_mxid);payload["managerMxid"]=json!(c.reserve_command.manager_mxid);}
    if input.requester_decides {payload["deciderMxid"]=json!(work.requester_mxid);}
    let digest=allocation_digest(&payload)?;
@@ -617,5 +618,26 @@ mod claude_tests {
         let mut wrong = request;
         wrong["params"]["extra"] = json!(true);
         assert!(plain_request_runtime(&wrong, false).is_err());
+    }
+    #[test]
+    fn shared_antigravity_permission_uses_a_closed_schema_the_sender_may_decide() {
+        let request = json!({"id":"approval-1","method":"antigravity/can_use_tool",
+            "params":{"sessionId":"session-1","toolName":"run_command","input":{"CommandLine":"ls"}},
+            "sessionAllowed":false,"managerCanDecide":false});
+        assert_eq!(
+            plain_request_runtime(&request, false).unwrap(),
+            "antigravity"
+        );
+        assert!(plain_request_runtime(&request, true).is_err());
+        let mut delegated = request.clone();
+        delegated["managerCanDecide"] = json!(true);
+        assert_eq!(
+            plain_request_runtime(&delegated, true).unwrap(),
+            "antigravity"
+        );
+        assert!(plain_request_runtime(&delegated, false).is_err());
+        let mut session = delegated;
+        session["sessionAllowed"] = json!(true);
+        assert!(plain_request_runtime(&session, true).is_err());
     }
 }
