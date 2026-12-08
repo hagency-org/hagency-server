@@ -6,6 +6,7 @@ license.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+tracing.workspace = true
 horme.workspace = true
 diesel.workspace = true
 diesel-async.workspace = true

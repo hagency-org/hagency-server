@@ -3938,6 +3938,7 @@ dependencies = [
  "horme",
  "tokio",
  "tokio-postgres",
+ "tracing",
 ]
 
 [[package]]
