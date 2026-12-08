@@ -85,23 +85,32 @@ async fn pasion_administrators(
     }
 }
 
-/// Pasion currently infers the caller from X-Forwarded-For. The integrated
-/// listener has no trusted proxies, so only its transport peer may supply it.
-/// Keep this hoop on Pasion routes; never trust a client-provided forwarding
-/// chain for account activity or per-requester rate limiting.
-#[salvo::handler]
-pub async fn transport_peer(req: &mut salvo::Request) {
-    let peer = req.remote_addr().ip().map(|ip| ip.to_canonical());
-    for header in ["x-forwarded-for", "forwarded", "x-real-ip"] {
-        req.headers_mut().remove(header);
+/// Supply one host-verified address to Pasion's header-based IP reader.
+pub struct TransportPeer(Vec<ipnet::IpNet>);
+impl TransportPeer {
+    pub fn from_config(host: &Config) -> anyhow::Result<Self> {
+        Ok(Self(host.trusted_proxy_networks()?))
     }
-    if let Some(peer) = peer {
-        req.headers_mut().insert(
-            "x-forwarded-for",
-            peer.to_string()
-                .parse()
-                .expect("IP addresses are valid header values"),
+}
+#[salvo::handler]
+impl TransportPeer {
+    async fn handle(&self, req: &mut salvo::Request) {
+        let peer = crate::browser_auth::client_ip(
+            req.remote_addr().ip(),
+            req.headers().get_all("x-forwarded-for").iter(),
+            &self.0,
         );
+        for header in ["x-forwarded-for", "forwarded", "x-real-ip"] {
+            req.headers_mut().remove(header);
+        }
+        if let Some(peer) = peer {
+            req.headers_mut().insert(
+                "x-forwarded-for",
+                peer.to_string()
+                    .parse()
+                    .expect("IP addresses are valid header values"),
+            );
+        }
     }
 }
 
@@ -598,8 +607,19 @@ mod tests {
         use salvo::test::{ResponseExt, TestClient};
         let service = salvo::Service::new(
             salvo::Router::with_path("auth/{**path}")
-                .hoop(transport_peer)
+                .hoop(TransportPeer(vec!["10.0.0.7/32".parse().unwrap()]))
                 .goal(echo_transport_peer),
+        );
+        let mut proxied = TestClient::get("http://example.test/auth/api/v1/auth/register")
+            .add_header("x-forwarded-for", "192.0.2.9, 203.0.113.8", true)
+            .build();
+        *proxied.remote_addr_mut() = "10.0.0.7:30000"
+            .parse::<std::net::SocketAddr>()
+            .unwrap()
+            .into();
+        assert_eq!(
+            service.handle(proxied).await.take_string().await.unwrap(),
+            "203.0.113.8"
         );
         for (peer, expected) in [
             (Some("198.51.100.5:30000"), "198.51.100.5"),

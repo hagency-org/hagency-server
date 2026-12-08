@@ -47,7 +47,7 @@ const FRESH_LOGIN_SLOTS: usize = 8;
 /// skipping trusted proxies, and the first other hop is the client. Hops left
 /// of it are client-controlled and never used; an unreadable hop stops the
 /// walk at the last trusted address, so the request shares the proxy's budget.
-fn client_ip<'a>(
+pub(crate) fn client_ip<'a>(
     peer: Option<IpAddr>,
     forwarded_for: impl DoubleEndedIterator<Item = &'a header::HeaderValue>,
     trusted: &[ipnet::IpNet],
