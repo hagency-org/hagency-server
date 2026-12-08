@@ -1,5 +1,7 @@
 # Hagency Agent 归属与消息处理
 
+启动 `hagency-server` 时传入 `--json-logs`，可将每个日志事件输出为一行 JSON。默认输出文本，两种格式均按 `RUST_LOG` 过滤。
+
 ## 资源池 Agent 流程（schema 24）
 
 新版 Desktop 通过 `resource-pool-agents-v1` 发现此流程。新 Agent 直接绑定资源池，不创建项目、项目容量分配或 Matrix Space。旧项目及其原始回执保留，供历史查询和清理使用；管理 API 不再接受新项目申请。

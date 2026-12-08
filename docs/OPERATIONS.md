@@ -1,5 +1,7 @@
 # Hagency Agent ownership and message processing
 
+Pass `--json-logs` to `hagency-server` for one JSON object per log event. The default is text. Both formats use `RUST_LOG` for filtering.
+
 ## Resource-pool Agents (schema 24)
 
 Desktop discovers this workflow through `resource-pool-agents-v1`. New Agents use a selected resource pool directly: no project, intermediate project reservation, or Matrix Space is created. Historical projects and immutable receipts remain available for recovery and cleanup; new management project requests are disabled.

@@ -22,6 +22,9 @@ use tracing_subscriber::util::SubscriberInitExt;
 struct Args {
     #[arg(short, long, default_value = "config/dev/hagency.toml")]
     config: PathBuf,
+    /// Emit one JSON object per log event. RUST_LOG still controls which events are emitted.
+    #[arg(long)]
+    json_logs: bool,
     #[arg(long)]
     check_config: bool,
     #[arg(long)]
@@ -82,8 +85,14 @@ async fn run() -> anyhow::Result<()> {
     }
     let filter =
         tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into());
+    let log_layer = tracing_subscriber::fmt::layer();
+    let log_layer = if args.json_logs {
+        log_layer.json().boxed()
+    } else {
+        log_layer.boxed()
+    };
     tracing_subscriber::registry()
-        .with(tracing_subscriber::fmt::layer().with_filter(filter))
+        .with(log_layer.with_filter(filter))
         .with(palpo::logging::capture_layer())
         .init();
     rustls::crypto::aws_lc_rs::default_provider()
