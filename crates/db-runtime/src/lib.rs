@@ -192,13 +192,13 @@ impl Database {
             let admission =
                 tokio::time::timeout_at(deadline, self.0.admission.clone().acquire_owned())
                     .await
-                    .map_err(|_| failure("database admission capacity exceeded"))?
+                    .map_err(|_| self.timeout_error("database admission capacity exceeded"))?
                     .map_err(|_| failure("database admission capacity exceeded"))?;
             // Acquire through Horme only while the callback runs.
             let mut provider = self.0.pool.clone();
             let connection = tokio::time::timeout_at(deadline, provider.get_mut_conn())
                 .await
-                .map_err(|_| failure("database connection checkout timed out"))?
+                .map_err(|_| self.timeout_error("database connection checkout timed out"))?
                 .map_err(|error| match error {
                     horme::Error::Query(error) => error,
                     horme::Error::Acquire(error) => Error::QueryBuilderError(error),
@@ -228,12 +228,26 @@ impl Database {
                 }),
             )
             .await
-            .map_err(|_| failure("database operation timed out"))?;
+            .map_err(|_| self.timeout_error("database operation timed out"))?;
             // An error can leave a transaction or protocol state behind: discard conservatively.
             checked.completed = result.is_ok();
             drop(checked);
             result
         }
+    }
+
+    fn timeout_error(&self, message: &'static str) -> Error {
+        let pool = self.status();
+        tracing::warn!(
+            pool_size = pool.size,
+            pool_max_size = pool.max_size,
+            pool_available = pool.available,
+            pool_waiting = pool.waiting,
+            admission_available = self.0.admission.available_permits(),
+            checkouts = self.checkout_count(),
+            "{message}"
+        );
+        failure(message)
     }
 
     pub fn status(&self) -> deadpool::managed::Status {
