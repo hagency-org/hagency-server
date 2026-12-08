@@ -575,9 +575,10 @@ impl App {
                 return Ok(json!({"agents":domain.agents(&principal,now).await?}));
             }
             if path == "/hagency/api/v1/projects" && method == salvo::http::Method::GET {
+                let spaces = gateway.project_candidates(&principal.mxid).await;
                 let projects = joined_project_views(
                     gateway,
-                    domain.projects(&principal, now).await?,
+                    domain.projects_in_spaces(&principal, now, spaces).await?,
                     &principal.mxid,
                 )
                 .await?;
@@ -1221,7 +1222,7 @@ fn room_query(req: &Request) -> Result<String> {
     room.ok_or(Error::Invalid("invalid_room_id"))
 }
 /// Projects whose Space the actor has joined, decorated with Space metadata.
-/// The candidate list spans every active project, so one unreadable Space must
+/// Candidates still require a current membership check. One unreadable Space must
 /// not take the endpoint down for everyone. A failed read is treated like a
 /// non-member snapshot: the project is omitted (never shown), keeping the
 /// listing fail-closed. If every candidate read fails, report the outage.
@@ -1414,6 +1415,21 @@ mod project_list_tests {
             }),
             "@_hagency_service:example.test".into(),
         )
+    }
+
+    #[tokio::test]
+    async fn project_list_distinguishes_no_memberships_from_an_unavailable_index() {
+        let empty = gateway().with_joined_rooms(Arc::new(|actor| {
+            Box::pin(async move {
+                assert_eq!(actor, ACTOR);
+                Ok(vec![])
+            })
+        }));
+        assert_eq!(empty.project_candidates(ACTOR).await, Some(vec![]));
+        let failed = gateway().with_joined_rooms(Arc::new(|_| {
+            Box::pin(async { Err(Error::Unavailable("matrix_state_unavailable")) })
+        }));
+        assert_eq!(failed.project_candidates(ACTOR).await, None);
     }
 
     #[tokio::test]
