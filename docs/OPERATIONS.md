@@ -329,7 +329,7 @@ listener from directly. Requests rejected before any upstream call (wrong
 content type or no usable bearer token) count against a separate, larger budget
 so they cannot lock out valid sign-ins. A fresh OAuth sign-in that waits for
 Matrix provisioning holds one of a few dedicated slots instead of the shared
-sign-in pool. Pasion routes still see only the direct socket peer. See [dependency security](DEPENDENCY_SECURITY.md)
+sign-in pool. Pasion receives the same verified client address. See [dependency security](DEPENDENCY_SECURITY.md)
 for the remaining upstream risks and the expiring CI review policy.
 
 BFF reads and writes both require the original CSRF token; `/session` remains

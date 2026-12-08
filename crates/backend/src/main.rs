@@ -330,7 +330,7 @@ async fn run() -> anyhow::Result<()> {
                         &conf.pasion.as_ref().unwrap().resources()?,
                         Some(hagency_server::pasion::MOUNT),
                     )
-                    .hoop(hagency_server::pasion::transport_peer),
+                    .hoop(hagency_server::pasion::TransportPeer::from_config(&conf)?),
             )
             .push(router);
     }
