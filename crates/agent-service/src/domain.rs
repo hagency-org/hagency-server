@@ -1926,29 +1926,17 @@ impl DomainStore {
     /// Host gateway discovery input. Filter this list with fresh Matrix membership
     /// before returning it to clients; authentication alone is not discoverability.
     pub async fn projects(&self, p: &Principal, now: i64) -> Result<Vec<Project>> {
-        self.projects_in_spaces(p, now, None).await
-    }
-
-    pub(crate) async fn projects_in_spaces(
-        &self,
-        p: &Principal,
-        now: i64,
-        spaces: Option<Vec<String>>,
-    ) -> Result<Vec<Project>> {
         self.db
             .transaction(async move |db: &mut AsyncPgConnection| {
                 Self::authorize_identity(db, p, now).await?;
                 Ok({
                     use crate::schema::agent_tables::projects as q;
-                    let mut query = q::table
+                    q::table
                         .select(crate::domain::Project::as_select())
                         .filter(q::active)
-                        .order(q::id.asc())
-                        .into_boxed();
-                    if let Some(spaces) = spaces {
-                        query = query.filter(q::space_id.eq_any(spaces));
-                    }
-                    query.load(db).await
+                        .order((q::id.asc(),))
+                        .load(db)
+                        .await
                 }?)
             })
             .await

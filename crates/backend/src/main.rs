@@ -222,15 +222,10 @@ async fn run() -> anyhow::Result<()> {
             read,
             format!("@_hagency_service:{}", conf.matrix.server_name),
         )
-        .with_joined_rooms(Arc::new(|actor| {
-            Box::pin(async move {
-                let user = palpo::core::OwnedUserId::try_from(actor)
-                    .map_err(|_| hagency_agent_service::Error::Invalid("invalid_matrix_user"))?;
-                let rooms = palpo::data::user::joined_rooms(&user).await.map_err(|_| {
-                    hagency_agent_service::Error::Unavailable("matrix_state_unavailable")
-                })?;
-                Ok(rooms.into_iter().map(|room| room.to_string()).collect())
-            })
+        .with_joined_rooms(Arc::new(|actor, spaces| {
+            Box::pin(hagency_server::matrix_state::joined_project_spaces(
+                actor, spaces,
+            ))
         }));
         if let Some(inbox) = agent_inbox.take() {
             let known_domain = domain.clone();

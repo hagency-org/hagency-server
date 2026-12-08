@@ -39,6 +39,34 @@ fn unavailable() -> Error {
     Error::Unavailable("matrix_state_unavailable")
 }
 
+/// Look up only the latest membership for each active project Space.
+pub async fn joined_project_spaces(
+    actor: String,
+    spaces: Vec<String>,
+) -> Result<std::collections::HashSet<String>> {
+    use diesel::sql_types::{Array, Text};
+    use horme::RunQueryDsl;
+
+    #[derive(diesel::QueryableByName)]
+    struct JoinedSpace {
+        #[diesel(sql_type = Text)]
+        room_id: String,
+    }
+
+    let joined = diesel::sql_query(
+        "SELECT space.room_id FROM unnest($1::text[]) AS space(room_id)
+         WHERE (SELECT membership FROM room_users
+                WHERE user_id = $2 AND room_id = space.room_id
+                ORDER BY id DESC LIMIT 1) = 'join'",
+    )
+    .bind::<Array<Text>, _>(spaces)
+    .bind::<Text, _>(actor)
+    .load::<JoinedSpace>(&mut palpo::data::db())
+    .await
+    .map_err(|_| unavailable())?;
+    Ok(joined.into_iter().map(|space| space.room_id).collect())
+}
+
 // Budget includes JSON allocation estimates and per-key bookkeeping, rather
 // than just the serialized payload length. Returned caller-owned Arcs are not
 // retained by the cache after eviction.

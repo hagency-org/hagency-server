@@ -138,19 +138,6 @@ async fn postgres_domain_ownership_policy_isolation_and_lifecycle() {
             .id,
         project1.id
     );
-    let candidates = store
-        .projects_in_spaces(&p, *NOW, Some(vec![space2.clone()]))
-        .await
-        .unwrap();
-    assert_eq!(candidates.len(), 1);
-    assert_eq!(candidates[0].id, project2.id);
-    assert!(
-        store
-            .projects_in_spaces(&p, *NOW, Some(vec![]))
-            .await
-            .unwrap()
-            .is_empty()
-    );
     store
         .register_room(
             &p,
