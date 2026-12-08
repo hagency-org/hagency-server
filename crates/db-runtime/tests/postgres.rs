@@ -20,6 +20,219 @@ async fn ping(db: &Database) {
     .unwrap();
 }
 
+#[derive(Debug, QueryableByName)]
+struct Backend {
+    #[diesel(sql_type = diesel::sql_types::Integer)]
+    pid: i32,
+}
+
+async fn readonly_backend(db: &Database) -> i32 {
+    db.with_readonly_connection(async |connection| {
+        diesel::sql_query("SELECT pg_backend_pid() AS pid")
+            .get_result::<Backend>(connection)
+            .await
+    })
+    .await
+    .unwrap()
+    .pid
+}
+
+async fn wait_for_backend_exit(observer: &mut AsyncPgConnection, pid: i32) {
+    #[derive(QueryableByName)]
+    struct Present {
+        #[diesel(sql_type = Bool)]
+        present: bool,
+    }
+    tokio::time::timeout(Duration::from_secs(4), async {
+        loop {
+            let present = diesel::sql_query(
+                "SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE pid=$1) AS present",
+            )
+            .bind::<diesel::sql_types::Integer, _>(pid)
+            .get_result::<Present>(observer)
+            .await
+            .unwrap()
+            .present;
+            if !present {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the discarded physical session must close promptly");
+}
+
+#[tokio::test]
+async fn readonly_success_reuses_session_and_releases_completed_future() {
+    let db = Database::connect(&url(), 1).unwrap();
+    let mut completed = Box::pin(db.with_readonly_connection(async |connection| {
+        diesel::sql_query("SELECT pg_backend_pid() AS pid")
+            .get_result::<Backend>(connection)
+            .await
+    }));
+    let original = completed.as_mut().await.unwrap().pid;
+    assert_eq!(db.status().available, 1);
+    // Keep the completed future alive: it must not retain the only connection.
+    for _ in 0..3 {
+        let reused = tokio::time::timeout(Duration::from_secs(3), readonly_backend(&db))
+            .await
+            .expect("a completed read must release the only pool slot");
+        assert_eq!(
+            reused, original,
+            "successful reads reuse the physical session"
+        );
+    }
+    assert_eq!(db.checkout_count(), 4);
+    drop(completed);
+}
+
+#[tokio::test]
+async fn readonly_reads_alternate_with_writes_on_a_clean_session() {
+    #[derive(QueryableByName)]
+    struct Snapshot {
+        #[diesel(sql_type = diesel::sql_types::Integer)]
+        pid: i32,
+        #[diesel(sql_type = diesel::sql_types::Integer)]
+        value: i32,
+        #[diesel(sql_type = diesel::sql_types::Text)]
+        lock_timeout: String,
+        #[diesel(sql_type = Bool)]
+        holds_lock: bool,
+    }
+    let db = Database::connect(&url(), 1).unwrap();
+    db.with_connection(async |connection| {
+        connection
+            .batch_execute(
+                "CREATE TEMP TABLE readonly_write_probe(value integer NOT NULL); \
+                 INSERT INTO readonly_write_probe VALUES (0)",
+            )
+            .await
+    })
+    .await
+    .unwrap();
+    let snapshot = async || {
+        db.with_readonly_connection(async |connection| {
+            diesel::sql_query(
+                "SELECT pg_backend_pid() AS pid, value, \
+                 current_setting('lock_timeout') AS lock_timeout, \
+                 EXISTS(SELECT 1 FROM pg_locks WHERE pid=pg_backend_pid() \
+                        AND locktype='advisory' AND granted) AS holds_lock \
+                 FROM readonly_write_probe",
+            )
+            .get_result::<Snapshot>(connection)
+            .await
+        })
+        .await
+        .unwrap()
+    };
+    let initial = snapshot().await;
+    assert_eq!(initial.value, 0);
+    assert!(!initial.holds_lock);
+    for expected in 1..=3 {
+        db.with_connection(async |connection| {
+            connection
+                .batch_execute(
+                    "BEGIN; UPDATE readonly_write_probe SET value=value+1; COMMIT; \
+                     SET lock_timeout='123ms'; SELECT pg_advisory_lock(5210750088328995)",
+                )
+                .await
+        })
+        .await
+        .unwrap();
+        let current = snapshot().await;
+        assert_eq!(
+            current.pid, initial.pid,
+            "reads and writes share one session"
+        );
+        assert_eq!(
+            current.value, expected,
+            "the read observes the committed write"
+        );
+        assert_eq!(current.lock_timeout, initial.lock_timeout);
+        assert!(
+            !current.holds_lock,
+            "the writer's session lock was released"
+        );
+    }
+    assert_eq!(db.status().available, 1);
+}
+
+#[tokio::test]
+async fn readonly_operation_timeout_discards_session() {
+    let db = Database::with_timeouts(
+        &url(),
+        1,
+        Duration::from_secs(1),
+        Duration::from_millis(250),
+    )
+    .unwrap();
+    let original = readonly_backend(&db).await;
+    let mut observer = AsyncPgConnection::establish(&url()).await.unwrap();
+    let error = db
+        .with_readonly_connection(async |connection| {
+            diesel::sql_query("SELECT 1").execute(connection).await?;
+            // Exceed the callback deadline after SQL completes so this exercises
+            // the runtime timeout, independently of PostgreSQL statement_timeout.
+            std::future::pending::<diesel::QueryResult<()>>().await
+        })
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("database operation timed out"));
+    wait_for_backend_exit(&mut observer, original).await;
+    assert_ne!(readonly_backend(&db).await, original);
+    assert_eq!(db.status().available, 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn readonly_cancelled_running_query_discards_session() {
+    #[derive(QueryableByName)]
+    struct Running {
+        #[diesel(sql_type = Bool)]
+        running: bool,
+    }
+    let db = Database::connect(&url(), 1).unwrap();
+    let original = readonly_backend(&db).await;
+    let mut observer = AsyncPgConnection::establish(&url()).await.unwrap();
+    let task = tokio::spawn({
+        let db = db.clone();
+        async move {
+            db.with_readonly_connection(async |connection| {
+                diesel::sql_query("SELECT pg_sleep(20) /* readonly_cancel_probe */")
+                    .execute(connection)
+                    .await
+            })
+            .await
+        }
+    });
+    // Observe actual SQL execution before aborting, rather than racing checkout.
+    let observed = tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            let running = diesel::sql_query(
+                "SELECT EXISTS(SELECT 1 FROM pg_stat_activity \
+                 WHERE pid=$1 AND state='active' AND wait_event='PgSleep' \
+                 AND query LIKE '%readonly_cancel_probe%') AS running",
+            )
+            .bind::<diesel::sql_types::Integer, _>(original)
+            .get_result::<Running>(&mut observer)
+            .await
+            .unwrap()
+            .running;
+            if running {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    task.abort();
+    assert!(task.await.unwrap_err().is_cancelled());
+    observed.expect("observe the read running before cancelling it");
+    wait_for_backend_exit(&mut observer, original).await;
+    assert_ne!(readonly_backend(&db).await, original);
+    assert_eq!(db.status().available, 1);
+}
+
 #[tokio::test]
 async fn nested_same_pool_fails_before_checkout_and_independent_pools_work() {
     let db = Database::connect(&url(), 1).unwrap();

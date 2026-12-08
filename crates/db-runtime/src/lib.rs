@@ -175,6 +175,52 @@ impl Database {
         R: Send + 'a,
         'a: 'conn,
     {
+        self.with_connection_inner(true, callback)
+    }
+
+    /// Borrow once for a read-only single-statement query that does not open
+    /// transactions, mutate session settings, or acquire session advisory locks.
+    ///
+    /// Skips the post-query `RESET ALL` round trip on success; errors, timeouts,
+    /// cancellations, and panics still cancel and discard the physical connection.
+    #[allow(
+        clippy::manual_async_fn,
+        reason = "Borrowed async callbacks require an explicit Send future bound"
+    )]
+    pub fn with_readonly_connection<'a, 'conn, R, E, F>(
+        &'conn self,
+        callback: F,
+    ) -> impl Future<Output = Result<R, E>> + Send + 'conn
+    where
+        for<'r> F: AsyncFnOnce(&'r mut AsyncPgConnection) -> Result<R, E>
+            + horme::TransactionCallback<&'r mut AsyncPgConnection, Result<R, E>>
+            + Send
+            + 'a,
+        E: From<Error> + Send + 'a,
+        R: Send + 'a,
+        'a: 'conn,
+    {
+        self.with_connection_inner(false, callback)
+    }
+
+    #[allow(
+        clippy::manual_async_fn,
+        reason = "Borrowed async callbacks require an explicit Send future bound"
+    )]
+    fn with_connection_inner<'a, 'conn, R, E, F>(
+        &'conn self,
+        reset_on_success: bool,
+        callback: F,
+    ) -> impl Future<Output = Result<R, E>> + Send + 'conn
+    where
+        for<'r> F: AsyncFnOnce(&'r mut AsyncPgConnection) -> Result<R, E>
+            + horme::TransactionCallback<&'r mut AsyncPgConnection, Result<R, E>>
+            + Send
+            + 'a,
+        E: From<Error> + Send + 'a,
+        R: Send + 'a,
+        'a: 'conn,
+    {
         async move {
             let identity = Arc::as_ptr(&self.0) as usize;
             let mut active = ACTIVE_DATABASES.try_with(Clone::clone).unwrap_or_default();
@@ -218,12 +264,15 @@ impl Database {
                 ACTIVE_DATABASES.scope(active, async {
                     let connection = checked.connection.as_mut().expect("checked out");
                     let output = callback(connection).await?;
-                    // Restore session state and release session locks before publishing the result.
-                    // Cleanup is part of the operation deadline, not delayed until the next borrower.
-                    connection
-                        .batch_execute(&self.0.reset)
-                        .await
-                        .map_err(E::from)?;
+                    if reset_on_success {
+                        // Restore session state and release session locks before publishing the
+                        // result. Cleanup is part of the operation deadline, not delayed until
+                        // the next borrower.
+                        connection
+                            .batch_execute(&self.0.reset)
+                            .await
+                            .map_err(E::from)?;
+                    }
                     Ok::<_, E>(output)
                 }),
             )
@@ -358,5 +407,39 @@ mod tests {
             .await
             .unwrap_err();
         assert!(error.to_string().contains("nested acquisition"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn readonly_connection_enforces_admission_and_nested_guards() {
+        let db = database(Duration::from_millis(150));
+        let _held = exhaust_admission(&db);
+
+        let identity = Arc::as_ptr(&db.0) as usize;
+        let nested_err = ACTIVE_DATABASES
+            .scope(vec![identity], async {
+                db.with_readonly_connection(async |connection| {
+                    connection.batch_execute("SELECT 1").await
+                })
+                .await
+            })
+            .await
+            .unwrap_err();
+        assert!(
+            nested_err.to_string().contains("nested acquisition"),
+            "{nested_err}"
+        );
+
+        let started = std::time::Instant::now();
+        let timeout_err = db
+            .with_readonly_connection(async |connection| connection.batch_execute("SELECT 1").await)
+            .await
+            .unwrap_err();
+        assert!(
+            timeout_err
+                .to_string()
+                .contains("admission capacity exceeded"),
+            "{timeout_err}"
+        );
+        assert!(started.elapsed() >= Duration::from_millis(150));
     }
 }

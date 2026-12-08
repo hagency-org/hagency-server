@@ -22,7 +22,7 @@ does not stop that SQL promptly. Cleanup retains admission and has its own deadl
 
 The embedded server shares one Agent business pool and writer queue across identity,
 inbox, domain, transport and boards. `HAGENCY_AGENT_DB_POOL_SIZE` sets the pool
-size for the whole replica (default 8). Budget separate connections for controller
+size for the whole replica (default 16). Budget separate connections for controller
 leadership, migrations, Palpo and Pasion.
 
 The membership controller intentionally retains a dedicated unpooled session for
