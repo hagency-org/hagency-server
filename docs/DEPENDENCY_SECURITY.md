@@ -55,6 +55,14 @@ server's users also names the room's joined and invited members, up to that
 number. With the default of zero nothing changes. Knocks and invitations of users
 on other servers are not changed. No dependency of the embedded server changed.
 
+The 2026-12-10 update temporarily pins Pasion to `a823a0d0` in the
+ZhangHanDong/pasion fork. It is `e96c5b0f` plus the three upstream sign-in fixes
+proposed in [Pasion #202](https://github.com/meldry-com/pasion/pull/202): a token
+response without `token_type` is read as Bearer, and two upstream sign-in links
+keep the `/auth/` prefix. The fixes change only oauth2-types, the frontend and one
+account handler. The JOSE and keystore source trees are those of `e96c5b0f`, and
+no dependency changed. Return to meldry-com/pasion once #202 is merged.
+
 ## Automated review policy
 
 `python3 scripts/audit-dependencies.py` runs cargo-audit against a fresh RustSec
