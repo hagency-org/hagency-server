@@ -38,6 +38,7 @@ pub struct App {
     transport: Option<crate::transport::TransportStore>,
     management: Option<crate::management_types::ManagementPolicy>,
     board_enabled: bool,
+    pasion_queue_healthy: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
     readiness_checks: Vec<(&'static str, crate::readiness::DependencyCheck)>,
 }
 impl App {
@@ -62,6 +63,7 @@ impl App {
             transport: None,
             management: None,
             board_enabled: true,
+            pasion_queue_healthy: None,
             readiness_checks: vec![(
                 "database",
                 Arc::new(move || {
@@ -139,10 +141,18 @@ impl App {
     pub fn worker_runtime(&self) -> crate::worker_runtime::WorkerRuntime {
         self.workers.clone()
     }
+    pub fn with_pasion_queue_health(
+        mut self,
+        check: impl Fn() -> bool + Send + Sync + 'static,
+    ) -> Self {
+        self.pasion_queue_healthy = Some(Arc::new(check));
+        self
+    }
     pub fn worker_health_router(&self) -> Router {
         Router::with_path("workers-healthz").get(WorkerHealth {
             startup: self.startup_ready.clone(),
             workers: self.workers.clone(),
+            pasion_queue_healthy: self.pasion_queue_healthy.clone(),
         })
     }
     pub fn router(&self) -> Router {
@@ -1299,21 +1309,27 @@ impl App {
 struct WorkerHealth {
     startup: Arc<AtomicBool>,
     workers: crate::worker_runtime::WorkerRuntime,
+    pasion_queue_healthy: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
 }
 #[handler]
 impl WorkerHealth {
     async fn handle(&self, res: &mut Response) {
         let health = self.workers.health();
         let startup = self.startup.load(Ordering::Acquire);
-        res.status_code(if startup && health.healthy {
-            StatusCode::OK
-        } else {
-            StatusCode::SERVICE_UNAVAILABLE
-        });
+        let pasion_queue = self.pasion_queue_healthy.as_ref().map(|check| check());
+        res.status_code(
+            if startup && health.healthy && pasion_queue.unwrap_or(true) {
+                StatusCode::OK
+            } else {
+                StatusCode::SERVICE_UNAVAILABLE
+            },
+        );
         res.add_header("cache-control", "no-store", true).ok();
-        res.render(Json(
-            json!({"startupRoundtripConfirmed":startup,"workers":health}),
-        ));
+        let mut body = json!({"startupRoundtripConfirmed":startup,"workers":health});
+        if let Some(healthy) = pasion_queue {
+            body["pasionQueue"] = json!(if healthy { "ok" } else { "unavailable" });
+        }
+        res.render(Json(body));
     }
 }
 
@@ -1328,9 +1344,14 @@ mod worker_health_tests {
         let startup = Arc::new(AtomicBool::new(false));
         let workers = crate::worker_runtime::WorkerRuntime::default();
         let ctx = workers.queue("fixture");
+        let queue_health = Arc::new(AtomicBool::new(true));
         let service = Service::new(Router::with_path("workers-healthz").get(WorkerHealth {
             startup: startup.clone(),
             workers: workers.clone(),
+            pasion_queue_healthy: Some(Arc::new({
+                let queue_health = queue_health.clone();
+                move || queue_health.load(Ordering::Acquire)
+            })),
         }));
         let mut response = TestClient::get("http://localhost/workers-healthz")
             .send(&service)
@@ -1348,6 +1369,16 @@ mod worker_health_tests {
                 .status_code,
             Some(StatusCode::OK)
         );
+        queue_health.store(false, Ordering::Release);
+        let mut response = TestClient::get("http://localhost/workers-healthz")
+            .send(&service)
+            .await;
+        assert_eq!(response.status_code, Some(StatusCode::SERVICE_UNAVAILABLE));
+        assert_eq!(
+            response.take_json::<Value>().await.unwrap()["pasionQueue"],
+            "unavailable"
+        );
+        queue_health.store(true, Ordering::Release);
         for _ in 0..3 {
             ctx.finish(&Err(Error::Unavailable("fixture_outage")));
         }

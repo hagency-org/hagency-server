@@ -23,13 +23,13 @@ const runAsync=(...args)=>promisify(execFile)('docker',[...composeArgs,...args],
 const configDir=join(dir,'config');await mkdir(configDir,{mode:0o700});
 const hostConfig=`listen = "0.0.0.0:8088"\npublic_origin = "${base}"\ndata_dir = "/app/data"\npublic_dir = "/app/resources/frontend/public"\ndatabase_url = "postgres://hagency:compose_test_only@postgres:5432/hagency"\npalpo_config = "palpo.toml"\npasion_config = "pasion.toml"\n[queue]\nevent_ttl_ms = 86400000\n`;
 const palpoConfig=`server_name = "${name}"\nallow_registration = false\n[db]\nurl = "postgres://hagency:compose_test_only@postgres:5432/palpo"\npool_size = 10\n[well_known]\nclient = "${base}"\nserver = "${name}"\n[storage]\nbackend = "fs"\nroot = "/app/data/media"\n`;
-const pasionConfig=`[database]\nuri = "postgres://hagency:compose_test_only@postgres:5432/pasion"\n[account]\npassword_registration_enabled = true\npassword_registration_contact_required = false\n[hagency]\nresources_dir = "/app/resources/pasion"\ndelegate_matrix_auth = true\n`;
+const pasionConfig=`[database]\nuri = "postgres://hagency:compose_test_only@postgres:5432/pasion"\n[account]\npassword_registration_enabled = true\npassword_registration_contact_required = false\n[email]\nfrom = "auth@hagency.test"\nreply_to = "auth@hagency.test"\n[email.provider]\ntype = "smtp"\nmode = "plain"\nhostname = "mailpit"\nport = 1025\n[hagency]\nresources_dir = "/app/resources/pasion"\ndelegate_matrix_auth = true\n`;
 for(const [component,text] of [['hagency',hostConfig],['palpo',palpoConfig],['pasion',pasionConfig]]) await writeFile(join(configDir,component+'.toml'),text,{mode:0o600});
 await writeFile(join(dir,'init.sql'),await readFile(resolve('deploy/databases.sql'),'utf8'));
 await writeFile(join(dir,'admin-password'),password,{mode:0o600});
-function definition(bootstrap){return `services:\n  postgres:\n    image: postgres:18.6-alpine\n    environment:\n      POSTGRES_USER: hagency\n      POSTGRES_PASSWORD: compose_test_only\n      POSTGRES_DB: hagency\n    volumes: ["database:/var/lib/postgresql", "${dir}/init.sql:/docker-entrypoint-initdb.d/20-components.sql:ro"]\n    healthcheck:\n      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U hagency -d hagency"]\n      interval: 1s\n      timeout: 3s\n      retries: 30\n  server:\n    image: ${image}\n    depends_on:\n      postgres: {condition: service_healthy}\n    ports: ["127.0.0.1:${port}:8088"]\n    volumes:\n      - "${configDir}:/app/config:ro"\n${bootstrap?`      - "${dir}/admin-password:/app/bootstrap-password:ro"\n`:''}      - "server-data:/app/data"\n    command: ${JSON.stringify(['--config','/app/config/hagency.toml',...(bootstrap?['--bootstrap-admin','admin','--bootstrap-password-file','/run/hagency/bootstrap-password']:[])])}\n    stop_grace_period: 75s\nvolumes:\n  database: {}\n  server-data: {}\n`;}
+function definition(bootstrap){return `services:\n  postgres:\n    image: postgres:18.6-alpine\n    environment:\n      POSTGRES_USER: hagency\n      POSTGRES_PASSWORD: compose_test_only\n      POSTGRES_DB: hagency\n    volumes: ["database:/var/lib/postgresql", "${dir}/init.sql:/docker-entrypoint-initdb.d/20-components.sql:ro"]\n    healthcheck:\n      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U hagency -d hagency"]\n      interval: 1s\n      timeout: 3s\n      retries: 30\n  mailpit:\n    image: axllent/mailpit:v1.34.1\n    ports: [{target: 8025, host_ip: "127.0.0.1"}]\n  server:\n    image: ${image}\n    depends_on:\n      postgres: {condition: service_healthy}\n      mailpit: {condition: service_started}\n    ports: ["127.0.0.1:${port}:8088"]\n    volumes:\n      - "${configDir}:/app/config:ro"\n${bootstrap?`      - "${dir}/admin-password:/app/bootstrap-password:ro"\n`:''}      - "server-data:/app/data"\n    command: ${JSON.stringify(['--config','/app/config/hagency.toml',...(bootstrap?['--bootstrap-admin','admin','--bootstrap-password-file','/run/hagency/bootstrap-password']:[])])}\n    stop_grace_period: 75s\nvolumes:\n  database: {}\n  server-data: {}\n`;}
 async function until(check,label,seconds=90){const deadline=Date.now()+seconds*1000;while(Date.now()<deadline){if(await check())return;await new Promise(r=>setTimeout(r,200));}throw new Error(label+' timed out');}
-async function ready(){await until(async()=>{try{const r=await fetch(base+'/workers-healthz',{signal:AbortSignal.timeout(3000)});if(r.status!==200)return false;const health=await r.json();return health.startupRoundtripConfirmed===true&&health.workers.healthy===true;}catch{return false;}},'Startup AS roundtrip and continuous worker health',180);const readiness=await fetch(base+'/readyz');assert.equal(readiness.status,200);assert.deepEqual((await readiness.json()).dependencies,{database:'ok',pasion:'ok'},'Readiness reports current dependency health');}
+async function ready(){await until(async()=>{try{const r=await fetch(base+'/workers-healthz',{signal:AbortSignal.timeout(3000)});if(r.status!==200)return false;const health=await r.json();return health.startupRoundtripConfirmed===true&&health.workers.healthy===true&&health.pasionQueue==='ok';}catch{return false;}},'Startup AS roundtrip and continuous worker health',180);const readiness=await fetch(base+'/readyz');assert.equal(readiness.status,200);assert.deepEqual((await readiness.json()).dependencies,{database:'ok',pasion:'ok'},'Readiness reports current dependency health');}
 async function api(path,{method='GET',token,body,cookie,origin,csrf,status=[200]}={}){
  const headers={};if(token)headers.Authorization='Bearer '+token;if(cookie)headers.Cookie=cookie;if(origin)headers.Origin=origin;if(csrf)headers['x-csrf-token']=csrf;if(body!==undefined)headers['content-type']='application/json';
  const r=await fetch(base+path,{method,headers,body:body===undefined?undefined:JSON.stringify(body),signal:AbortSignal.timeout(15_000)});const v=await r.json();
@@ -37,6 +37,61 @@ async function api(path,{method='GET',token,body,cookie,origin,csrf,status=[200]
 }
 const sql=(db,statement)=>run('exec','-T','postgres','psql','-U','hagency','-d',db,'-Atc',statement).trim();
 const scalar=s=>"'"+s.replaceAll("'","''")+"'";
+async function verifyEmailAfterWorkerFailure() {
+ const mailpit='http://'+run('port','mailpit','8025').trim();
+ const email='queue-recovery@hagency.test';
+ const pendingPassword=randomBytes(24).toString('base64url');
+ const earlierWorker=sql('pasion','SELECT max(registered_at) FROM queue_workers');
+ // Break only the worker's claim of the verification job. Registration can
+ // still commit and the failure rolls back before any email can be sent.
+ const injectQueueFailure = [
+   'CREATE FUNCTION smoke_fail_dispatch() RETURNS trigger LANGUAGE plpgsql AS $$',
+   "BEGIN RAISE EXCEPTION 'isolated smoke: dispatch unavailable'; END; $$;",
+   'CREATE TRIGGER smoke_fail_dispatch BEFORE UPDATE ON queue_jobs FOR EACH ROW',
+   "WHEN (NEW.status = 'running' AND NEW.queue_name = 'dispatch-notification')",
+   'EXECUTE FUNCTION smoke_fail_dispatch();',
+ ].join(' ');
+ sql('pasion',injectQueueFailure);
+ let registration;
+ try {
+   registration=await api('/auth/api/v1/auth/register',{
+     method:'POST',origin:base,
+     body:{username:'queue-recovery',email,password:pendingPassword,password_confirm:pendingPassword},
+   });
+   assert.equal(registration.value.status,'success',JSON.stringify(registration.value));
+   assert.ok(registration.value.id);
+   await until(async()=>{
+     const response=await fetch(base+'/workers-healthz',{signal:AbortSignal.timeout(3000)});
+     return response.status===503&&(await response.json()).pasionQueue==='unavailable';
+   },'Failed Pasion worker is visible',30);
+   assert.equal((await fetch(base+'/readyz')).status,200,'Queue failure leaves database readiness intact');
+   assert.equal(sql('pasion',"SELECT count(*) FROM queue_jobs WHERE queue_name='dispatch-notification' AND status='available'"),'1');
+ } finally {
+   sql('pasion','DROP TRIGGER smoke_fail_dispatch ON queue_jobs; DROP FUNCTION smoke_fail_dispatch();');
+ }
+ await ready();
+ assert.notEqual(sql('pasion','SELECT max(registered_at) FROM queue_workers'),earlierWorker);
+ let messages;
+ await until(async()=>{
+   const response=await fetch(mailpit+'/api/v1/messages',{signal:AbortSignal.timeout(3000)});
+   if (!response.ok) return false;
+   messages=(await response.json()).messages.filter(message=>message.To.some(to=>to.Address===email));
+   return messages.length>0;
+ },'One verification message reaches the SMTP test inbox',120);
+ assert.equal(messages.length,1);
+ const response=await fetch(mailpit+'/api/v1/message/'+messages[0].ID,{signal:AbortSignal.timeout(3000)});
+ assert.equal(response.status,200);
+ const {Text:text}=await response.json();
+ const code=text.match(/verification code[^\n]*:\s*([0-9]{6})\b/)?.[1];
+ assert.ok(code,'SMTP inbox contains the verification code');
+ const cookie=registration.response.headers.getSetCookie().map(c=>c.split(';')[0]).join('; ');
+ const verified=await api('/auth/api/v1/auth/register/'+registration.value.id+'/verify-email',{
+   method:'POST',origin:base,cookie,body:{code},
+ });
+ assert.equal(verified.value.status,'success',JSON.stringify(verified.value));
+ assert.equal(sql('pasion',"SELECT count(*) FROM notification_deliveries WHERE channel='email'"),'1');
+ console.log('PASS Pasion queue recovers from a PostgreSQL job claim failure and delivers one usable email verification code');
+}
 async function browserLogin(username,secret){
  const {value,response}=await api('/auth/api/v1/auth/login',{method:'POST',origin:base,body:{username,password:secret}});assert.equal(value.status,'success');
  return response.headers.getSetCookie().map(c=>c.split(';')[0]).join('; ');
@@ -198,6 +253,7 @@ function persistedIdentity(){return run('exec','-T','server','sha256sum','/app/d
 let success=false;
 try{
  await writeFile(compose,definition(true));run('up','-d');await ready();
+ await verifyEmailAfterWorkerFailure();
  const serverContainer=run('ps','-q','server').trim();
  await until(()=>execFileSync('docker',['inspect','--format','{{.State.Health.Status}}',serverContainer],{encoding:'utf8'}).trim()==='healthy','Container listener healthcheck');
  console.log('PASS fresh mandatory appservice roundtrip and Docker healthy');
