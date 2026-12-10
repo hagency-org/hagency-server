@@ -274,6 +274,9 @@ The server exposes three probes with distinct purposes:
 - `/workers-healthz` is for alerting. It requires the startup roundtrip and
   live queues: three consecutive failed passes, unexpected queue exit or 60
   seconds without activity return 503; successful idle passes remain healthy.
+  When the embedded Pasion worker is configured, `pasionQueue` is `unavailable`
+  during a worker restart or after 30 seconds without a successful polling cycle.
+  This also makes the probe return 503.
   An upstream outage (for example a Matrix rate limit) can fail it for a while
   without the process being broken, so alert on it rather than restart on it. This measures queue operation and observed
 failures, not active probes of every external dependency. Aggregate responses
