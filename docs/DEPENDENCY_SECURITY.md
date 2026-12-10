@@ -55,6 +55,12 @@ server's users also names the room's joined and invited members, up to that
 number. With the default of zero nothing changes. Knocks and invitations of users
 on other servers are not changed. No dependency of the embedded server changed.
 
+The 2026-12-10 update pins [Pasion #202](https://github.com/meldry-com/pasion/pull/202)
+at `e2bf2406`. It includes the GitCode token response fix and the URL prefix
+fixes for upstream sign-in. The reviewed JOSE changes migrate claim checks
+from Jiff to time while retaining integer epoch seconds and the five-minute
+default leeway. The keystore source is unchanged.
+
 ## Automated review policy
 
 `python3 scripts/audit-dependencies.py` runs cargo-audit against a fresh RustSec

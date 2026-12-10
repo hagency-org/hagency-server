@@ -11,8 +11,8 @@ https://github.com/palpo-im/palpo/tree/3f1ad3ba5c80a7206521b3eb4059a4f1f3786700
 
 Pasion is embedded from meldry-com/pasion under AGPL-3.0-only.
 Source and upstream license:
-https://github.com/meldry-com/pasion/tree/03cd9f94c0c0593c3979de68a0b11ee443f23933
-https://github.com/meldry-com/pasion/blob/03cd9f94c0c0593c3979de68a0b11ee443f23933/LICENSE
+https://github.com/meldry-com/pasion/tree/e2bf2406464189a96dff884b8a4271b419939b88
+https://github.com/meldry-com/pasion/blob/e2bf2406464189a96dff884b8a4271b419939b88/LICENSE
 
 The Dioxus frontend in crates/frontend derives from meldry-com/padmin,
 Copyright Meldry Team and contributors, licensed under AGPL-3.0-or-later.
