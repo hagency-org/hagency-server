@@ -55,9 +55,8 @@ pub fn watch(root: &Path, options: &Options, stopping: &AtomicBool) -> Result<()
             source.join("crates/backend/src/embedded.rs").exists(),
             "Pasion checkout must expose PasionServer"
         );
-        // Patch whichever repository Cargo.toml pins, or the patch is unused.
         patches.insert(
-            assets::pasion_repository(root)?,
+            "https://github.com/meldry-com/pasion.git".into(),
             patch(&[
                 ("pasion-backend", source.join("crates/backend")),
                 ("pasion-config", source.join("crates/config")),

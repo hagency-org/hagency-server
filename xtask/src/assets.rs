@@ -189,16 +189,6 @@ fn retain_current_frontend_entrypoint(public: &Path) -> Result<()> {
     Ok(())
 }
 
-/// The git repository Cargo.toml takes Pasion from.
-pub fn pasion_repository(root: &Path) -> Result<String> {
-    let manifest: toml::Value = toml::from_str(&fs::read_to_string(root.join("Cargo.toml"))?)?;
-    manifest["workspace"]["dependencies"]["pasion-backend"]
-        .get("git")
-        .and_then(toml::Value::as_str)
-        .map(str::to_owned)
-        .context("Pasion dependency needs a git repository")
-}
-
 fn pinned_source(root: &Path, stopping: &AtomicBool) -> Result<PathBuf> {
     let manifest: toml::Value = toml::from_str(&fs::read_to_string(root.join("Cargo.toml"))?)?;
     let dependency = &manifest["workspace"]["dependencies"]["pasion-backend"];

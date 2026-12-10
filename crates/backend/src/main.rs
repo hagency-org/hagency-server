@@ -181,7 +181,14 @@ async fn run() -> anyhow::Result<()> {
         // Session creation and renewal introspect through the embedded Pasion.
         Some(match &pasion {
             Some(pasion) => {
-                app.with_readiness_check("pasion", hagency_server::pasion::readiness_check(pasion))
+                let app = app.with_readiness_check(
+                    "pasion",
+                    hagency_server::pasion::readiness_check(pasion),
+                );
+                match pasion.queue_health() {
+                    Some(queue) => app.with_pasion_queue_health(move || queue.is_healthy()),
+                    None => app,
+                }
             }
             None => app,
         })

@@ -9,12 +9,10 @@ from palpo-im/palpo, Copyright Chrislearn Young and Palpo contributors,
 licensed under Apache-2.0. Source snapshot:
 https://github.com/palpo-im/palpo/tree/3f1ad3ba5c80a7206521b3eb4059a4f1f3786700
 
-Pasion is embedded from meldry-com/pasion under AGPL-3.0-only. This build
-uses the ZhangHanDong/pasion fork at a823a0d0: upstream e96c5b0f plus the
-upstream sign-in fixes proposed in meldry-com/pasion#202.
+Pasion is embedded from meldry-com/pasion under AGPL-3.0-only.
 Source and upstream license:
-https://github.com/ZhangHanDong/pasion/tree/a823a0d0b77758e0a457dbe5bacdc24ab396fe75
-https://github.com/meldry-com/pasion/blob/e96c5b0f70a9b77468d2ddb499da81bde485250f/LICENSE
+https://github.com/meldry-com/pasion/tree/e2bf2406464189a96dff884b8a4271b419939b88
+https://github.com/meldry-com/pasion/blob/e2bf2406464189a96dff884b8a4271b419939b88/LICENSE
 
 The Dioxus frontend in crates/frontend derives from meldry-com/padmin,
 Copyright Meldry Team and contributors, licensed under AGPL-3.0-or-later.
