@@ -456,7 +456,14 @@ async fn shared_octos_v5_gates_original_and_successor_from_older_workers() {
 #[tokio::test]
 #[ignore = "requires dedicated PostgreSQL database via HAGENCY_AGENT_TEST_DATABASE_URL"]
 async fn shared_antigravity_v6_gates_original_and_successor_from_v5_workers() {
-    let (f, request, _, matrix) = Box::pin(prepared_pool(false)).await;
+    for successors in [false, true] {
+        Box::pin(antigravity_original_turn(successors)).await;
+    }
+}
+
+async fn antigravity_original_turn(successors: bool) {
+    let (mut f, request, _, matrix) = Box::pin(prepared_pool(false)).await;
+    f.policy = f.policy.with_shared_successors(successors);
     let mut db = AsyncPgConnection::establish(&f.url).await.unwrap();
     sql_query("UPDATE hagency_agent_v1.management_contributions SET runtime='antigravity' WHERE id=(SELECT pool_contribution_id FROM hagency_agent_v1.management_agent_requests WHERE id=$1)")
         .bind::<Text, _>(&request.id)
@@ -480,6 +487,12 @@ async fn shared_antigravity_v6_gates_original_and_successor_from_v5_workers() {
     assert_eq!(root.command.version, 6);
     assert_eq!(root.command.runtime().unwrap(), "antigravity");
     assert_eq!(root.command.policy, SHARED_ANTIGRAVITY_POLICY);
+    let mut mismatched = root.command.clone();
+    mismatched.version = 5;
+    assert!(mismatched.runtime().is_err());
+    mismatched.version = 6;
+    mismatched.policy = SHARED_OCTOS_POLICY.into();
+    assert!(mismatched.runtime().is_err());
     assert!(
         f.domain
             .poll_shared_runtime_v5(&f.owner.p, &f.policy, ExecutorPollInput::default())
@@ -489,11 +502,38 @@ async fn shared_antigravity_v6_gates_original_and_successor_from_v5_workers() {
         "v5 workers must not see an issued Antigravity command"
     );
 
-    save(&f, &root, "qualified", 200)
+    let first = save(&f, &root, "qualified", 200)
         .await
         .unwrap()
         .activity
         .unwrap();
+    let activity = f
+        .domain
+        .renew_shared_activity(
+            &f.owner.p,
+            &f.policy,
+            SharedActivityRenewInput {
+                authority: first.authority,
+                renewal_id: "renew_antigravity".into(),
+            },
+            &matrix.gateway,
+        )
+        .await
+        .unwrap();
+    assert_eq!(activity.authority.epoch, 2);
+    assert!(matches!(
+        f.domain
+            .poll_shared_budget_work(
+                &f.owner.p,
+                &f.policy,
+                activity.authority.clone(),
+                &matrix.gateway
+            )
+            .await,
+        Err(crate::Error::Conflict("shared_execution_version_required"))
+    ));
+    complete_private_pool_turn(&f, &root, &activity, &matrix, 201).await;
+    f.policy = f.policy.with_shared_successors(true);
     let stopped = attempts::stop(&f, &root, 220).await;
     let successor = f
         .domain
@@ -525,10 +565,109 @@ async fn shared_antigravity_v6_gates_original_and_successor_from_v5_workers() {
 
 #[tokio::test]
 #[ignore = "requires dedicated PostgreSQL database via HAGENCY_AGENT_TEST_DATABASE_URL"]
-async fn shared_octos_demand_is_visible_only_to_v5_workers() {
+async fn shared_encryption_discovery_session_and_poll_follow_the_same_host_gates() {
+    use crate::transport::{Limits, RoutedEvent, TransportStore};
+
+    let (f, room, assignment, matrix) = Box::pin(prepared_pool(true)).await;
+    intake_tests::arm(&f, &assignment, &matrix).await;
+    let event = RoutedEvent {
+        event_id: "$encrypted_pool_delivery:test".into(),
+        room_id: room.room_id.clone(),
+        sender_mxid: f.outsider.p.mxid.clone(),
+        body: String::new(),
+        mentioned_mxids: Default::default(),
+        thread_root: None,
+        encrypted: true,
+        is_edit: false,
+    };
+    f.domain
+        .retain_shared_encrypted(&event, now_ms())
+        .await
+        .unwrap();
+    let policy = f.policy.clone().with_shared_budget_execution(true);
+    let base = management_app(&f, matrix.gateway.clone()).with_management(policy.clone());
+    let transport = TransportStore::open(&f.url, Limits::default())
+        .await
+        .unwrap();
+    let ready = base
+        .clone()
+        .with_matrix_client(matrix.matrix.clone())
+        .with_transport(transport.clone());
+    let mut cases = vec![
+        (base.clone().with_transport(transport), false),
+        (base.with_matrix_client(matrix.matrix.clone()), false),
+    ];
+    for disabled in [
+        policy.clone().with_project_reservations(false),
+        policy.clone().with_agent_admission(false),
+        policy.clone().with_agent_executor(false),
+        policy.clone().with_agent_matrix_provisioning(false),
+        policy.clone().with_shared_execution(false),
+        policy.clone().with_shared_successors(false),
+        policy.clone().with_shared_durable_intake(false),
+        policy.clone().with_shared_demands(false),
+        policy.with_shared_budget_execution(false),
+    ] {
+        cases.push((ready.clone().with_management(disabled), false));
+    }
+    // A held reference is still available when delivery is enabled.
+    cases.push((ready, true));
+    for (app, enabled) in cases {
+        let service = Service::new(app.router());
+        let mut public = TestClient::get("https://example.test/hagency/api/v1/discovery")
+            .add_header("host", "example.test", true)
+            .send(&service)
+            .await;
+        assert_eq!(public.status_code, Some(StatusCode::OK));
+        let discovery: Value = public.take_json().await.unwrap();
+        let caps = discovery["capabilities"].as_array().unwrap();
+        assert!(caps.iter().any(|c| c == "agent-e2ee-device-v1"));
+        assert_eq!(caps.iter().any(|c| c == SHARED_AGENT_E2EE), enabled);
+        let mut private = TestClient::get("https://example.test/hagency/api/v1/management/session")
+            .add_header("host", "example.test", true)
+            .bearer_auth(&f.owner.token)
+            .send(&service)
+            .await;
+        assert_eq!(private.status_code, Some(StatusCode::OK));
+        let session: Value = private.take_json().await.unwrap();
+        assert_eq!(session["encryptedDeliveryEnabled"], enabled);
+        let status = if enabled {
+            StatusCode::OK
+        } else {
+            StatusCode::SERVICE_UNAVAILABLE
+        };
+        let reply = post(
+            &service,
+            "shared-execution/crypto/poll",
+            &f.owner.token,
+            json!({}),
+            status,
+        )
+        .await;
+        if enabled {
+            let scopes = reply["scopes"].as_array().unwrap();
+            assert_eq!(scopes.len(), 1);
+            assert_eq!(scopes[0]["assignmentId"], assignment.id);
+            assert_eq!(scopes[0]["roomId"], room.room_id);
+            assert_eq!(scopes[0]["events"], json!([event]));
+        } else {
+            assert_eq!(reply["code"], "shared_encryption_unavailable");
+            let grant = post(
+                &service,
+                "shared-execution/crypto/device",
+                &f.owner.token,
+                json!({"assignmentId":assignment.id}),
+                StatusCode::SERVICE_UNAVAILABLE,
+            )
+            .await;
+            assert_eq!(grant["code"], "shared_encryption_unavailable");
+        }
+    }
+}
+
+async fn pending_pool_demand(provider: &str) -> (Fixture, SharedRuntimeDelivery, String) {
     use std::collections::BTreeSet;
 
-    use crate::management_shared_demand_types::SharedDemandPollInput;
     use crate::transport::RoutedEvent;
     #[derive(QueryableByName)]
     struct Puppet {
@@ -537,19 +676,28 @@ async fn shared_octos_demand_is_visible_only_to_v5_workers() {
     }
     let (f, request, assignment, matrix) = Box::pin(prepared_pool(true)).await;
     let mut db = AsyncPgConnection::establish(&f.url).await.unwrap();
-    sql_query("UPDATE hagency_agent_v1.management_contributions SET runtime='octos' WHERE id=(SELECT pool_contribution_id FROM hagency_agent_v1.management_agent_requests WHERE id=$1)")
-        .bind::<Text,_>(&request.id).execute(&mut db).await.unwrap();
+    sql_query("UPDATE hagency_agent_v1.management_contributions SET runtime=$2 WHERE id=(SELECT pool_contribution_id FROM hagency_agent_v1.management_agent_requests WHERE id=$1)")
+        .bind::<Text,_>(&request.id).bind::<Text,_>(provider).execute(&mut db).await.unwrap();
     intake_tests::arm(&f, &assignment, &matrix).await;
-    let root = f
-        .domain
-        .poll_shared_runtime_v5(&f.owner.p, &f.policy, ExecutorPollInput::default())
-        .await
-        .unwrap()
-        .unwrap();
+    let root = match provider {
+        "octos" => {
+            f.domain
+                .poll_shared_runtime_v5(&f.owner.p, &f.policy, ExecutorPollInput::default())
+                .await
+        }
+        "antigravity" => {
+            f.domain
+                .poll_shared_runtime_v6(&f.owner.p, &f.policy, ExecutorPollInput::default())
+                .await
+        }
+        _ => unreachable!(),
+    }
+    .unwrap()
+    .unwrap();
     let puppet = sql_query("SELECT puppet_mxid AS id FROM hagency_agent_v1.management_agent_matrix WHERE assignment_id=$1")
         .bind::<Text,_>(&assignment.id).get_result::<Puppet>(&mut db).await.unwrap().id;
     let event = RoutedEvent {
-        event_id: "$octos_demand:test".into(),
+        event_id: format!("${provider}_demand:test"),
         room_id: request.room_id.clone(),
         sender_mxid: f.outsider.p.mxid.clone(),
         body: "Please inspect the workspace".into(),
@@ -568,6 +716,14 @@ async fn shared_octos_demand_is_visible_only_to_v5_workers() {
         .route_shared_event(&f.policy, &event, received, &matrix.gateway)
         .await
         .unwrap();
+    (f, root, event.event_id)
+}
+
+#[tokio::test]
+#[ignore = "requires dedicated PostgreSQL database via HAGENCY_AGENT_TEST_DATABASE_URL"]
+async fn shared_octos_demand_is_visible_only_to_v5_workers() {
+    use crate::management_shared_demand_types::SharedDemandPollInput;
+    let (f, root, event_id) = Box::pin(pending_pool_demand("octos")).await;
     assert!(
         f.domain
             .poll_shared_demand(&f.owner.p, &f.policy, SharedDemandPollInput::default())
@@ -601,7 +757,39 @@ async fn shared_octos_demand_is_visible_only_to_v5_workers() {
         .unwrap()
         .demand
         .unwrap();
-    assert_eq!(offered.offer.event_id, event.event_id);
+    assert_eq!(offered.offer.event_id, event_id);
+}
+
+#[tokio::test]
+#[ignore = "requires dedicated PostgreSQL database via HAGENCY_AGENT_TEST_DATABASE_URL"]
+async fn shared_antigravity_v6_holds_first_event_until_the_original_process_starts() {
+    use crate::management_shared_demand_types::SharedDemandPollInput;
+    let (f, root, event_id) = Box::pin(pending_pool_demand("antigravity")).await;
+    assert!(
+        f.domain
+            .poll_shared_demand_v6(&f.owner.p, &f.policy, SharedDemandPollInput::default())
+            .await
+            .unwrap()
+            .demand
+            .is_none()
+    );
+    save(&f, &root, "qualified", 200).await.unwrap();
+    assert!(
+        f.domain
+            .poll_shared_demand_v5(&f.owner.p, &f.policy, SharedDemandPollInput::default())
+            .await
+            .unwrap()
+            .demand
+            .is_none()
+    );
+    let offered = f
+        .domain
+        .poll_shared_demand_v6(&f.owner.p, &f.policy, SharedDemandPollInput::default())
+        .await
+        .unwrap()
+        .demand
+        .unwrap();
+    assert_eq!(offered.offer.event_id, event_id);
 }
 
 /// A carried pool Agent's activity lease follows its pool's capacity chain:
@@ -732,23 +920,16 @@ async fn carried_pool_agent_activity_lease_follows_the_capacity_chain() {
     assert!(activity.expires_at_ms <= renewal.period_end_ms);
 }
 
-#[tokio::test]
-#[ignore = "requires dedicated PostgreSQL database via HAGENCY_AGENT_TEST_DATABASE_URL"]
-async fn pool_agent_reaches_private_room_and_runtime_without_any_project() {
-    let (f, request, _assignment, matrix) = Box::pin(prepared_pool(false)).await;
-    let runtime = shared_poll(&f).await;
-    assert!(runtime.execution_allowed);
-    assert_eq!(runtime.command.reserve_command.room_id, request.room_id);
-    assert!(runtime.command.reserve_command.pool_grant.is_some());
-    assert!(runtime.command.reserve_command.project_id.is_empty());
-    let activity = save(&f, &runtime, "qualified", 101)
-        .await
-        .unwrap()
-        .activity
-        .unwrap();
+async fn complete_private_pool_turn(
+    f: &Fixture,
+    runtime: &SharedRuntimeDelivery,
+    activity: &SharedActivityLease,
+    matrix: &MatrixFixture,
+    revision: i64,
+) {
     let event = crate::transport::RoutedEvent {
         event_id: "$pool_text".into(),
-        room_id: request.room_id.clone(),
+        room_id: runtime.command.reserve_command.room_id.clone(),
         sender_mxid: f.outsider.p.mxid.clone(),
         body: "Hello pool Agent".into(),
         mentioned_mxids: Default::default(),
@@ -787,16 +968,35 @@ async fn pool_agent_reaches_private_room_and_runtime_without_any_project() {
             .unwrap()
             .newly_started
     );
-    let ticket = work::ticket(&f, &runtime, &work).await;
-    f.domain
+    let ticket = work::ticket(f, runtime, &work).await;
+    let saved = f
+        .domain
         .record_shared_work_result(
             &f.owner.p,
             &f.policy,
             &work.id,
-            work::outcome(&runtime, &work, &ticket, 102, "completed"),
+            work::outcome(runtime, &work, &ticket, revision, "completed"),
         )
         .await
         .unwrap();
+    assert_eq!(saved.state, "completed");
+}
+
+#[tokio::test]
+#[ignore = "requires dedicated PostgreSQL database via HAGENCY_AGENT_TEST_DATABASE_URL"]
+async fn pool_agent_reaches_private_room_and_runtime_without_any_project() {
+    let (f, request, _assignment, matrix) = Box::pin(prepared_pool(false)).await;
+    let runtime = shared_poll(&f).await;
+    assert!(runtime.execution_allowed);
+    assert_eq!(runtime.command.reserve_command.room_id, request.room_id);
+    assert!(runtime.command.reserve_command.pool_grant.is_some());
+    assert!(runtime.command.reserve_command.project_id.is_empty());
+    let activity = save(&f, &runtime, "qualified", 101)
+        .await
+        .unwrap()
+        .activity
+        .unwrap();
+    complete_private_pool_turn(&f, &runtime, &activity, &matrix, 102).await;
     assert!(
         f.domain
             .shared_execution_status(&f.outsider.p, &f.policy, &request.id)

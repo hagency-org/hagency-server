@@ -429,7 +429,7 @@ async fn authorize(
 /// An event that has no demand yet therefore waits until the first command has
 /// started or has been replaced. An existing demand is left to its own course.
 async fn awaits_first_start(db: &mut AsyncPgConnection, q: &Queued, h: &Runtime) -> Result<bool> {
-    if !matches!(runtime_version(h)?, 1 | 4 | 5)
+    if !is_original_runtime(runtime_version(h)?)
         || !matches!(h.state.as_str(), "pending" | "issued")
         || h.activity_epoch != 0
         || h.process_digest.is_some()

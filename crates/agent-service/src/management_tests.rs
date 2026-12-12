@@ -693,6 +693,17 @@ fn service_with_gateway(f: &Fixture, enabled: bool, gateway: Gateway) -> Service
     service_with_policy(f, enabled.then(|| f.policy.clone()), gateway)
 }
 fn service_with_policy(f: &Fixture, policy: Option<ManagementPolicy>, gateway: Gateway) -> Service {
+    let app = management_app(f, gateway);
+    Service::new(
+        if let Some(policy) = policy {
+            app.with_management(policy)
+        } else {
+            app
+        }
+        .router(),
+    )
+}
+fn management_app(f: &Fixture, gateway: Gateway) -> App {
     let issuer = Url::parse("https://example.test/auth/").unwrap();
     let origin = Url::parse("https://example.test/").unwrap();
     let verifier = Verifier::new(
@@ -703,22 +714,14 @@ fn service_with_policy(f: &Fixture, policy: Option<ManagementPolicy>, gateway: G
         "example.test".into(),
     )
     .unwrap();
-    let app = App::new(
+    App::new(
         f.auth.clone(),
         verifier,
         origin,
         issuer,
         "example.test".into(),
     )
-    .with_domain(f.domain.clone(), gateway);
-    Service::new(
-        if let Some(policy) = policy {
-            app.with_management(policy)
-        } else {
-            app
-        }
-        .router(),
-    )
+    .with_domain(f.domain.clone(), gateway)
 }
 async fn post(s: &Service, path: &str, token: &str, body: Value, status: StatusCode) -> Value {
     let mut r = Box::pin(

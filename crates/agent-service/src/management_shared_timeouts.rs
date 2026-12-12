@@ -65,7 +65,7 @@ pub(super) async fn due(db: &mut AsyncPgConnection, id: &str, now: i64) -> Resul
 /// Stopped by the time bound and still waiting for the executor's explicit
 /// evidence. Such an attempt gets a cleanup ticket so evidence can arrive.
 pub(super) async fn awaiting_evidence(db: &mut AsyncPgConnection, r: &Runtime) -> Result<bool> {
-    if r.state != "stopped" || runtime_version(r)? == 1 {
+    if r.state != "stopped" || is_original_runtime(runtime_version(r)?) {
         return Ok(false);
     }
     Ok(!sql_query("SELECT EXISTS(SELECT 1 FROM hagency_agent_v1.management_shared_process_receipts WHERE runtime_id=$1 AND payload::jsonb->>'state' IN ('stopped','not_started')) AS matched")

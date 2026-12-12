@@ -305,6 +305,17 @@ impl App {
             _ => Err(Error::Invalid("unsupported_operation")),
         }
     }
+    // Desktop uses this capability before creating an encrypted pool room.
+    // The executor obtains device keys through the budget-demand worker.
+    fn shared_encryption_available(&self) -> bool {
+        self.domain.is_some()
+            && self.transport.is_some()
+            && self.matrix_client.is_some()
+            && self.management.as_ref().is_some_and(|policy| {
+                policy.shared_automatic_delivery() && policy.shared_budget_execution()
+            })
+    }
+
     async fn call(&self, req: &mut Request) -> Result<Value> {
         validate_native_request(req, &self.public)?;
         // Proxies may add X-Forwarded-Host. Ignore it: only the actual Host
@@ -325,26 +336,21 @@ impl App {
                 "execution-device-v1",
                 "owner-direct-v1",
                 "agent-e2ee-device-v1",
-                "shared-agent-e2ee-v1",
+            ];
+            if self.shared_encryption_available() {
+                capabilities.push(crate::management_types::SHARED_AGENT_E2EE);
+            }
+            capabilities.extend([
                 "processing-reaction-v1",
                 "execution-configuration-v1",
                 "shared-durable-demand-v1",
-                "shared-native-context-v3",
-                "managed-agent-budget-delta-v1",
-                "shared-budget-execution-v1",
-                "shared-claude-execution-v1",
-                "shared-octos-execution-v1",
-                "shared-antigravity-execution-v1",
-                "agent-settlement-v1",
-                // An offer may name its provider account (`accountKey`).
-                "contribution-account-v1",
-            ];
+            ]);
             if self
                 .management
                 .as_ref()
                 .is_some_and(|p| p.shared_demand_retries())
             {
-                capabilities.insert(13, "shared-demand-retry-v1");
+                capabilities.push("shared-demand-retry-v1");
             }
             // A retry may also be asked for with the evidence that a process
             // stopped before a turn began for the event. Its own switch: off,
@@ -354,8 +360,19 @@ impl App {
                 .as_ref()
                 .is_some_and(|p| p.shared_demand_reoffers())
             {
-                capabilities.insert(14, "shared-demand-retry-v2");
+                capabilities.push("shared-demand-retry-v2");
             }
+            capabilities.extend([
+                "shared-native-context-v3",
+                "managed-agent-budget-delta-v1",
+                "shared-budget-execution-v1",
+                "shared-claude-execution-v1",
+                "shared-octos-execution-v1",
+                "shared-antigravity-execution-v1",
+                "agent-settlement-v1",
+                // An offer may name its provider account (`accountKey`).
+                "contribution-account-v1",
+            ]);
             capabilities.extend(
                 (self.board_enabled && self.domain.is_some())
                     .then_some(crate::project_board::CAPABILITY)
@@ -520,15 +537,15 @@ impl App {
             }
             return crate::api_transport::call(transport, gateway, &principal, req).await;
         }
-        if let Some((domain, gateway)) = &self.domain
+        if let Some(domain) = &self.domain
             && let Some(value) = Box::pin(crate::api_management::call(
                 req,
                 &self.store,
                 domain,
                 self.management.as_ref(),
                 &credential,
-                gateway,
                 self.matrix_client.as_ref(),
+                self.shared_encryption_available(),
             ))
             .await?
         {
