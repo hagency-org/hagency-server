@@ -105,23 +105,18 @@ fn enabled(p: &ManagementPolicy) -> Result<()> {
     }
 }
 fn issuing(p: &ManagementPolicy) -> bool {
-    p.shared_execution()
-        && p.agent_matrix_provisioning()
-        && p.agent_executor()
-        && p.agent_admission()
-        && p.project_reservations()
+    p.shared_issuance()
 }
 async fn runtime_issuing(
     db: &mut AsyncPgConnection,
     policy: &ManagementPolicy,
     r: &Runtime,
 ) -> Result<bool> {
-    Ok(
-        (runtime_version(r)? != 3 || policy.shared_budget_execution())
-            && demands::allowed(db, policy, r).await?
-            && issuing(policy)
-            && (policy.shared_successors() || matches!(runtime_version(r)?, 1 | 4 | 5)),
-    )
+    let version = runtime_version(r)?;
+    Ok((version != 3 || policy.shared_budget_execution())
+        && demands::allowed(db, policy, r).await?
+        && issuing(policy)
+        && (policy.shared_successors() || is_original_runtime(version)))
 }
 fn runtime_version(r: &Runtime) -> Result<u64> {
     let raw: serde_json::Value = decode(&r.payload)?;
@@ -137,10 +132,11 @@ enum WorkProtocol {
 impl WorkProtocol {
     fn check(self, r: &Runtime) -> Result<()> {
         let version = runtime_version(r)?;
-        if !matches!(
-            (self, version),
-            (Self::Assignment, 1 | 2 | 4 | 5) | (Self::Budget, 3)
-        ) {
+        let accepted = match self {
+            Self::Assignment => version == 2 || is_original_runtime(version),
+            Self::Budget => version == 3,
+        };
+        if !accepted {
             return Err(Error::Conflict("shared_execution_version_required"));
         }
         Ok(())
@@ -579,13 +575,17 @@ impl DomainStore {
                 if let Err(e)=reserve.validate(&self.server) {tracing::warn!(assignment_id=%id.assignment_id,error=%e,"The reserve command of an Agent cannot be validated: the runtime poll issues no process for it");continue;}
                 if !live(db,&w,&reserve,now).await? {continue;}
                 let provider=sql_query("SELECT c.runtime AS id FROM hagency_agent_v1.management_agent_requests ar LEFT JOIN hagency_agent_v1.management_projects p ON p.id=ar.plan_id JOIN hagency_agent_v1.management_contributions c ON c.id=COALESCE(ar.pool_contribution_id,p.contribution_id) WHERE ar.id=$1").bind::<Text,_>(&reserve.request_id).get_result::<Id>(db).await?;
-                let (version,capability,execution_policy)=match provider.id.as_str() {
-                    "codex" => (1,SHARED_EXECUTION_CAPABILITY,SHARED_TEXT_POLICY),
-                    "claude" if allow_claude => (4,SHARED_CLAUDE_CAPABILITY,SHARED_CLAUDE_POLICY),
-                    "octos" if allow_octos => (5,SHARED_OCTOS_CAPABILITY,SHARED_OCTOS_POLICY),
-                    "antigravity" if allow_antigravity => (6,SHARED_ANTIGRAVITY_CAPABILITY,SHARED_ANTIGRAVITY_POLICY),
-                    _ => continue,
+                let supported = match provider.id.as_str() {
+                    "codex" => true,
+                    "claude" => allow_claude,
+                    "octos" => allow_octos,
+                    "antigravity" => allow_antigravity,
+                    _ => false,
                 };
+                if !supported { continue; }
+                let Some(&OriginalRuntime { version, capability, policy: execution_policy, .. }) =
+                    ORIGINAL_RUNTIMES.iter().find(|r| r.name == provider.id)
+                else { continue; };
                 let receipt:ManagedAgentReservationReceipt=decode(w.receipt.as_deref().ok_or(Error::Conflict("agent_reservation_required"))?)?;
                 let lifetime=reserve_lifetime(db,&reserve,now).await?;
                 let c=SharedRuntimeCommand {version,capability:capability.into(),operation:"agent.execution.provision".into(),command_id:format!("sex_{}",entity_id()?),assignment_id:id.assignment_id,assignment_generation:1,agent_reservation_id:receipt.agent_reservation_id.ok_or(Error::Conflict("agent_reservation_required"))?,reserve_command_digest:w.digest,reserve_receipt_digest:w.receipt_digest.ok_or(Error::Conflict("agent_reservation_required"))?,policy:execution_policy.into(),issued_at_ms:now,expires_at_ms:(now+crate::identity::CLAIM_WINDOW_MS).min(lifetime),reserve_command:reserve};c.validate(&self.server)?;

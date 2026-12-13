@@ -130,15 +130,15 @@ limit of 10,000 waiting records per Agent. Pooled Agents always
 use this executor-device design, so the resource provider can access plaintext
 and the Agent device token. Revocation prevents future authorized access but
 cannot recover keys or plaintext already received. Compatible execution clients
-and the corresponding management feature gates are required; these gates default
-to off. Server-side tests do not by themselves qualify a live model run.
+and the management options in [the host example](../config/examples/hagency.toml)
+are required. Check for `shared-agent-e2ee-v1` in discovery before creating
+an encrypted pool room. The authenticated management session reports the same
+host setting in `encryptedDeliveryEnabled`. Pool visibility
+alone does not enable encrypted delivery. Each turn still requires a current
+executor, room membership, run control, keys and capacity.
 
-Personal Agents use the executor-device design by default. To retain the
-server-brokered personal-Agent protocol, set
-`personal_encrypted_delivery = "ciphertext_inbox"` in the Hagency host config.
-It does not change pooled-Agent routing. Before changing modes, drain existing
-personal encrypted work and update all server instances consistently; an event
-is routed to only one personal-Agent delivery path.
+Personal Agents also use an executor-held Matrix device. Leave
+`personal_encrypted_delivery` unset or set it to `"executor_device"`.
 
 One Agent has one active device execution lease. Epoch, device generation,
 session expiry and revocation fence old authority. ACK records durable client

@@ -17,6 +17,49 @@ pub const SHARED_OCTOS_POLICY: &str = "octos_text_v1";
 /// a Codex, Claude, or Octos command. Issuance remains separately capability-gated.
 pub const SHARED_ANTIGRAVITY_CAPABILITY: &str = "hagency.managed_agents.execution.v6";
 pub const SHARED_ANTIGRAVITY_POLICY: &str = "antigravity_text_v1";
+
+/// The same signed provider definitions govern issuance, validation and work
+/// eligibility. Versions 2 and 3 are successor envelopes, never providers.
+#[derive(Clone, Copy)]
+pub(crate) struct OriginalRuntime {
+    pub name: &'static str,
+    pub version: u16,
+    pub capability: &'static str,
+    pub policy: &'static str,
+}
+pub(crate) const ORIGINAL_RUNTIMES: &[OriginalRuntime] = &[
+    OriginalRuntime {
+        name: "codex",
+        version: 1,
+        capability: SHARED_EXECUTION_CAPABILITY,
+        policy: SHARED_TEXT_POLICY,
+    },
+    OriginalRuntime {
+        name: "claude",
+        version: 4,
+        capability: SHARED_CLAUDE_CAPABILITY,
+        policy: SHARED_CLAUDE_POLICY,
+    },
+    OriginalRuntime {
+        name: "octos",
+        version: 5,
+        capability: SHARED_OCTOS_CAPABILITY,
+        policy: SHARED_OCTOS_POLICY,
+    },
+    OriginalRuntime {
+        name: "antigravity",
+        version: 6,
+        capability: SHARED_ANTIGRAVITY_CAPABILITY,
+        policy: SHARED_ANTIGRAVITY_POLICY,
+    },
+];
+
+pub(crate) fn is_original_runtime(version: u64) -> bool {
+    ORIGINAL_RUNTIMES
+        .iter()
+        .any(|r| u64::from(r.version) == version)
+}
+
 pub const MAX_SHARED_TEXT: usize = 4096;
 pub const MAX_SHARED_REPLY: usize = 32 * 1024;
 fn exact(n: i64) -> bool {
@@ -47,13 +90,15 @@ impl SharedRuntimeCommand {
     /// V1 is permanently Codex. Claude uses a distinct signed root command;
     /// existing command IDs, payload bytes and retry digests remain unchanged.
     pub fn runtime(&self) -> Result<&'static str> {
-        match (self.version, self.capability.as_str(), self.policy.as_str()) {
-            (1, SHARED_EXECUTION_CAPABILITY, SHARED_TEXT_POLICY) => Ok("codex"),
-            (4, SHARED_CLAUDE_CAPABILITY, SHARED_CLAUDE_POLICY) => Ok("claude"),
-            (5, SHARED_OCTOS_CAPABILITY, SHARED_OCTOS_POLICY) => Ok("octos"),
-            (6, SHARED_ANTIGRAVITY_CAPABILITY, SHARED_ANTIGRAVITY_POLICY) => Ok("antigravity"),
-            _ => Err(invalid()),
-        }
+        ORIGINAL_RUNTIMES
+            .iter()
+            .find(|r| {
+                r.version == self.version
+                    && r.capability == self.capability
+                    && r.policy == self.policy
+            })
+            .map(|r| r.name)
+            .ok_or_else(invalid)
     }
     pub fn execution_policy(&self, web: bool, mode: Option<&str>) -> Result<&'static str> {
         match (self.runtime()?, mode, web) {

@@ -964,9 +964,10 @@ fn allowed_operation(method: &str, path: &str) -> bool {
         ["devices"] => method == "GET",
         ["agents", "discover"] => method == "GET",
         ["agents", _, "visibility"] => method == "PUT",
-        ["agents", _, "execution-device"] => method == "PUT",
         ["agents", _, "owner-direct"] => method == "GET" || method == "POST",
-        ["agents"] => method == "GET" || method == "POST",
+        // The browser has a user session. Creating an Agent and assigning
+        // its execution device require a native device session.
+        ["agents"] => method == "GET",
         ["agents", _] => method == "GET" || method == "DELETE",
         ["agents", _, "bindings"] => method == "GET" || method == "POST",
         ["agents", _, "pause" | "resume"] => method == "POST",
@@ -1017,18 +1018,25 @@ mod tests {
                 "projects/p_1/rooms/%21r%3Aserver/clear-service-pause",
             ),
             ("GET", "devices"),
-            ("PUT", "agents/a_1/execution-device"),
             ("PUT", "agents/a_1/visibility"),
             ("GET", "agents/discover"),
             ("GET", "agents/a_1/owner-direct"),
             ("POST", "agents/a_1/owner-direct"),
             ("GET", "agents"),
-            ("POST", "agents"),
             ("PUT", "projects/p_1/creation-policy"),
             ("DELETE", "bindings/b_1"),
             ("POST", "projects/p_1/rooms/adopt"),
         ] {
             assert!(allowed_operation(method, path));
+        }
+        for (method, path) in [("POST", "agents"), ("PUT", "agents/a_1/execution-device")] {
+            assert!(!allowed_operation(method, path));
+            assert_eq!(
+                browser_operation_path(method, path, None)
+                    .unwrap_err()
+                    .status,
+                404
+            );
         }
         for path in [
             "projects/p_1/rooms/%21r%2Fdevices%3As/pause-service",
@@ -2043,21 +2051,29 @@ mod tests {
             .await;
         let listing_body = listing.take_json::<Value>().await.unwrap();
         assert_eq!(listing.status_code, Some(StatusCode::OK), "{listing_body}");
-        let csrf = TestClient::post("http://example.test/hagency/api/browser/v1/agents")
+        let csrf = TestClient::post("http://example.test/hagency/api/browser/v1/agents/a_1/pause")
             .add_header("host", "example.test", true)
             .add_header("cookie", &cookie, true)
             .json(&json!({}))
             .send(&service)
             .await;
         assert_eq!(csrf.status_code, Some(StatusCode::FORBIDDEN));
-        let hidden = TestClient::post("http://example.test/hagency/api/browser/v1/devices")
-            .add_header("host", "example.test", true)
-            .add_header("cookie", &cookie, true)
-            .add_header("x-csrf-token", session["csrf"].as_str().unwrap(), true)
-            .json(&json!({}))
-            .send(&service)
-            .await;
-        assert_eq!(hidden.status_code, Some(StatusCode::NOT_FOUND));
+        for request in [
+            TestClient::post("http://example.test/hagency/api/browser/v1/devices"),
+            TestClient::post("http://example.test/hagency/api/browser/v1/agents"),
+            TestClient::put(
+                "http://example.test/hagency/api/browser/v1/agents/a_1/execution-device",
+            ),
+        ] {
+            let hidden = request
+                .add_header("host", "example.test", true)
+                .add_header("cookie", &cookie, true)
+                .add_header("x-csrf-token", session["csrf"].as_str().unwrap(), true)
+                .json(&json!({}))
+                .send(&service)
+                .await;
+            assert_eq!(hidden.status_code, Some(StatusCode::NOT_FOUND));
+        }
         let cross = TestClient::post("http://example.test/hagency/api/login/token")
             .add_header("host", "example.test", true)
             .add_header("origin", "https://evil.test", true)

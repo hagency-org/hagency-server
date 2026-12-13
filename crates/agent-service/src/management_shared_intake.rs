@@ -399,10 +399,7 @@ impl DomainStore {
                         requires_local_stop: owner(&w, p).is_ok(),
                         run_blocking_reason: reason.map(str::to_owned),
                         intake_enabled: policy.shared_durable_intake(),
-                        automatic_delivery_enabled: policy.shared_durable_intake()
-                            && policy.shared_demands()
-                            && policy.shared_successors()
-                            && issuing(policy),
+                        automatic_delivery_enabled: policy.shared_automatic_delivery(),
                     },
                 )
             })

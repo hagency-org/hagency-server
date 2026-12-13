@@ -8,6 +8,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 
 pub const PROTOCOL: &str = "hagency-management-v1";
+pub(crate) const SHARED_AGENT_E2EE: &str = "shared-agent-e2ee-v1";
 pub const MAX_BYTES: usize = 16 * 1024;
 pub const MAX_PAGE: i64 = 32;
 
@@ -247,11 +248,17 @@ impl ManagementPolicy {
     /// Every gate of the shared demand retry route (ADR-193 amendment): the
     /// route and the advertised capability use this one predicate.
     pub fn shared_demand_retries(&self) -> bool {
+        self.shared_automatic_delivery()
+    }
+    pub(crate) fn shared_issuance(&self) -> bool {
         self.shared_execution()
             && self.agent_matrix_provisioning()
             && self.agent_executor()
             && self.agent_admission()
             && self.project_reservations()
+    }
+    pub(crate) fn shared_automatic_delivery(&self) -> bool {
+        self.shared_issuance()
             && self.shared_successors()
             && self.shared_durable_intake()
             && self.shared_demands()
