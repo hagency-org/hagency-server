@@ -83,6 +83,23 @@ impl TransportStore {
         cursor: &str,
         now: i64,
     ) -> Result<Vec<RequestNotice>> {
+        const STALE: &str = "WHERE n.state IN ('pending','sending','unknown') AND NOT EXISTS(SELECT 1 FROM hagency_agent_v1.request_notice_needed v JOIN hagency_agent_v1.bindings b ON b.id=v.binding_id WHERE v.owner_event_id=n.owner_event_id AND v.kind=n.kind AND b.state='active' AND b.generation=v.binding_generation AND NOT b.admin_project_paused AND NOT b.admin_room_paused)";
+        let load = async |db: &mut AsyncPgConnection, now| {
+            Ok(sql_query(format!("{SELECT} WHERE n.state IN ('pending','unknown','sending') AND n.worker_until_ms<=$1 ORDER BY (n.id<=$2),n.id LIMIT 20"))
+                .bind::<BigInt,_>(now).bind::<Text,_>(cursor).load(db).await?)
+        };
+        let ready = self.db.read_transaction(async |db| {
+            let due = sql_query(format!("SELECT EXISTS(SELECT 1 FROM hagency_agent_v1.request_notice_candidates
+                WHERE next_check_ms<=(extract(epoch FROM clock_timestamp())*1000)::bigint)
+                OR EXISTS(SELECT 1 FROM hagency_agent_v1.request_notice_outbox n {STALE}) AS matched"))
+                .get_result::<Flag>(db).await?;
+            if due.matched { return Ok(None); }
+            let now = Self::clock(db, now).await?;
+            load(db, now).await.map(Some)
+        }).await?;
+        if let Some(page) = ready {
+            return Ok(page);
+        }
         self.db.write_transaction(async |db:&mut AsyncPgConnection| {
 
             let now=Self::clock(db,now).await?;
@@ -93,15 +110,17 @@ impl TransportStore {
             struct Candidate {#[diesel(sql_type=Text)] id:String}
             let due=sql_query("SELECT owner_event_id AS id FROM hagency_agent_v1.request_notice_candidates WHERE next_check_ms<=$1 ORDER BY next_check_ms,owner_event_id LIMIT 64 FOR UPDATE").bind::<BigInt,_>(schedule_now).load::<Candidate>(db).await?;
             for candidate in due {
-                sql_query("INSERT INTO hagency_agent_v1.request_notice_outbox(id,owner_event_id,kind,matrix_txn_id,state) SELECT 'status_'||v.owner_event_id||'_'||v.kind,v.owner_event_id,v.kind,'hg-status-'||v.owner_event_id||'-'||v.kind,'pending' FROM hagency_agent_v1.request_notice_needed v WHERE v.owner_event_id=$1 AND v.kind IS NOT NULL ON CONFLICT DO NOTHING").bind::<Text,_>(&candidate.id).execute(db).await?;
+                let inserted = sql_query("INSERT INTO hagency_agent_v1.request_notice_outbox(id,owner_event_id,kind,matrix_txn_id,state) SELECT 'status_'||v.owner_event_id||'_'||v.kind,v.owner_event_id,v.kind,'hg-status-'||v.owner_event_id||'-'||v.kind,'pending' FROM hagency_agent_v1.request_notice_needed v WHERE v.owner_event_id=$1 AND v.kind IS NOT NULL ON CONFLICT DO NOTHING").bind::<Text,_>(&candidate.id).execute(db).await?;
+                if inserted > 0 {
+                    crate::database::wake_after_commit(&self.wakeups.request_notices);
+                }
                 sql_query("DELETE FROM hagency_agent_v1.request_notice_candidates WHERE owner_event_id=$1").bind::<Text,_>(&candidate.id).execute(db).await?;
                 // A state transition can happen before its age threshold. Keep
                 // that one future deadline, without rescanning terminal history.
                 sql_query("INSERT INTO hagency_agent_v1.request_notice_candidates SELECT $1,hagency_agent_v1.request_notice_next_check($1) WHERE hagency_agent_v1.request_notice_next_check($1)>$2 ON CONFLICT DO NOTHING").bind::<Text,_>(&candidate.id).bind::<BigInt,_>(schedule_now).execute(db).await?;
             }
-            sql_query("UPDATE hagency_agent_v1.request_notice_outbox n SET state='cancelled' WHERE n.state IN ('pending','sending','unknown') AND NOT EXISTS(SELECT 1 FROM hagency_agent_v1.request_notice_needed v JOIN hagency_agent_v1.bindings b ON b.id=v.binding_id WHERE v.owner_event_id=n.owner_event_id AND v.kind=n.kind AND b.state='active' AND b.generation=v.binding_generation AND NOT b.admin_project_paused AND NOT b.admin_room_paused)").execute(db).await?;
-            Ok(sql_query(format!("{SELECT} WHERE n.state IN ('pending','unknown','sending') AND n.worker_until_ms<=$1 ORDER BY (n.id<=$2),n.id LIMIT 20"))
-                .bind::<BigInt,_>(now).bind::<Text,_>(cursor).load(db).await?)
+            sql_query(format!("UPDATE hagency_agent_v1.request_notice_outbox n SET state='cancelled' {STALE}")).execute(db).await?;
+            load(db, now).await
         }).await
     }
     #[cfg(test)]

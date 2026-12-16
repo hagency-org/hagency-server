@@ -47,8 +47,8 @@ pub(crate) async fn require_assigned(
 impl DomainStore {
     pub async fn owner_devices(&self, p: &Principal, now: i64) -> Result<Vec<OwnerDevice>> {
         self.db
-            .write_transaction(async |db: &mut AsyncPgConnection| {
-                Self::authorize(db, p, now).await?;
+            .read_transaction(async |db: &mut AsyncPgConnection| {
+                Self::authorize_identity(db, p, now).await?;
                 Ok({
                     use crate::schema::agent_tables::devices as q;
                     let params = (&p.user_id,);

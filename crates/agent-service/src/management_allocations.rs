@@ -767,8 +767,8 @@ impl DomainStore {
         if !policy.project_reservations() {
             return Ok(false);
         }
-        self.db.write_transaction(async |db:&mut AsyncPgConnection| {
-            Self::authorize(db,p,crate::api::now_ms()).await?;let now=clock(db).await?;
+        self.db.read_transaction(async |db:&mut AsyncPgConnection| {
+            Self::authorize_identity(db,p,crate::api::now_ms()).await?;let now=clock(db).await?;
             // Keep recovery/history discoverable after revocation. This is protocol
             // support, not permission to make a new reservation.
             if sql_query("SELECT EXISTS(SELECT 1 FROM hagency_agent_v1.management_allocations a JOIN hagency_agent_v1.management_resource_grants g ON g.id=a.grant_id JOIN hagency_agent_v1.management_projects m ON m.id=a.project_id WHERE g.owner_user_id=$1 OR m.manager_user_id=$1 OR g.receipt::jsonb->>'ownerMxid'=$2 OR $3) AS matched").bind::<Text,_>(&p.user_id).bind::<Text,_>(&p.mxid).bind::<Bool,_>(policy.can_administer(p)).get_result::<Flag>(db).await?.matched{return Ok(true);}
@@ -787,8 +787,8 @@ impl DomainStore {
         enabled(policy)?;
         key(id)?;
         self.db
-            .write_transaction(async |db: &mut AsyncPgConnection| {
-                Self::authorize(db, p, crate::api::now_ms()).await?;
+            .read_transaction(async |db: &mut AsyncPgConnection| {
+                Self::authorize_identity(db, p, crate::api::now_ms()).await?;
                 let now = clock(db).await?;
                 let g = grant(db, id).await?;
                 let r: NativeGrantReceipt = decode(&g.receipt)?;
@@ -822,8 +822,8 @@ impl DomainStore {
         ) {
             return Err(Error::Invalid("invalid_management_operation"));
         }
-        self.db.write_transaction(async |db:&mut AsyncPgConnection| {
-            Self::authorize(db,p,crate::api::now_ms()).await?;let now=clock(db).await?;
+        self.db.read_transaction(async |db:&mut AsyncPgConnection| {
+            Self::authorize_identity(db,p,crate::api::now_ms()).await?;let now=clock(db).await?;
             let rows=sql_query("SELECT operation,digest,result FROM hagency_agent_v1.management_commands WHERE actor_user_id=$1 AND device_id=$2 AND command_id=$3 ORDER BY device_generation LIMIT 2")
                 .bind::<Text,_>(&p.user_id).bind::<Text,_>(executor).bind::<Text,_>(id).load::<Receipt>(db).await?;
             if rows.len()>1{return Err(Error::Conflict("management_command_conflict"));}
@@ -1033,8 +1033,8 @@ impl DomainStore {
     ) -> Result<Option<ProjectAllocation>> {
         enabled(policy)?;
         key(id)?;
-        self.db.write_transaction(async |db:&mut AsyncPgConnection| {
-            Self::authorize(db,p,crate::api::now_ms()).await?;let now=clock(db).await?;
+        self.db.read_transaction(async |db:&mut AsyncPgConnection| {
+            Self::authorize_identity(db,p,crate::api::now_ms()).await?;let now=clock(db).await?;
             // Validate project visibility even when no grant/allocation exists.
             super::projects::project(db,id,p,policy,now).await?;
             let a=sql_query("SELECT * FROM hagency_agent_v1.management_allocations WHERE project_id=$1 ORDER BY id DESC LIMIT 1").bind::<Text,_>(id).get_result::<AllocationRow>(db).await.optional()?;
@@ -1257,11 +1257,30 @@ impl DomainStore {
         if let Some(after) = &input.after {
             key(after)?;
         }
-        self.db.write_transaction(async |db:&mut AsyncPgConnection| {
-            Self::authorize(db,p,crate::api::now_ms()).await?;let now=clock(db).await?;
-            let w=sql_query("SELECT w.* FROM hagency_agent_v1.management_executor_commands w JOIN hagency_agent_v1.management_allocations a ON a.id=w.allocation_id WHERE w.owner_user_id=$1 AND w.executor_device_id=$2 AND w.state<>'recorded' AND w.lease_until_ms<=$3 AND NOT hagency_agent_v1.executor_ledger_replaced_grant(a.grant_id) ORDER BY (w.id<=$4),w.id LIMIT 1").bind::<Text,_>(&p.user_id).bind::<Text,_>(executor).bind::<BigInt,_>(now).bind::<Text,_>(input.after.as_deref().unwrap_or("")).get_result::<WorkRow>(db).await.optional()?;
-            match w {Some(w)=>Ok(Some(delivery(db,p,&w,now,false).await?)),None=>Ok(None)}
-        }).await
+        let next = async |db: &mut AsyncPgConnection, now| {
+            Ok::<_,Error>(sql_query("SELECT w.* FROM hagency_agent_v1.management_executor_commands w JOIN hagency_agent_v1.management_allocations a ON a.id=w.allocation_id WHERE w.owner_user_id=$1 AND w.executor_device_id=$2 AND w.state<>'recorded' AND w.lease_until_ms<=$3 AND NOT hagency_agent_v1.executor_ledger_replaced_grant(a.grant_id) ORDER BY (w.id<=$4),w.id LIMIT 1").bind::<Text,_>(&p.user_id).bind::<Text,_>(executor).bind::<BigInt,_>(now).bind::<Text,_>(input.after.as_deref().unwrap_or("")).get_result::<WorkRow>(db).await.optional()?)
+        };
+        let pending = self
+            .db
+            .read_transaction(async |db| {
+                Self::authorize_identity(db, p, crate::api::now_ms()).await?;
+                let now = clock(db).await?;
+                Ok(next(db, now).await?.is_some())
+            })
+            .await?;
+        if !pending {
+            return Ok(None);
+        }
+        self.db
+            .write_transaction(async |db| {
+                Self::authorize(db, p, crate::api::now_ms()).await?;
+                let now = clock(db).await?;
+                match next(db, now).await? {
+                    Some(w) => Ok(Some(delivery(db, p, &w, now, false).await?)),
+                    None => Ok(None),
+                }
+            })
+            .await
     }
     pub async fn recover_management_executor(
         &self,

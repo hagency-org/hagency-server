@@ -728,13 +728,18 @@ pub(crate) fn start_shared_controlled(
         // These futures are owned by the parent task, so aborting it drops all
         // in-flight work together rather than leaking detached workers.
         macro_rules! worker_loop {
-            ($name:literal, $ctx:ident, $pass:expr) => {
+            ($name:literal, $wake:expr, $ctx:ident, $pass:expr) => {
                 async {
                     let $ctx = control.queue($name);
                     let mut interval = tokio::time::interval(std::time::Duration::from_secs(1));
                     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
                     loop {
-                        tokio::select! { biased; _=control.stopped()=>break, _=interval.tick()=>{} }
+                        tokio::select! {
+                            biased;
+                            _ = control.stopped() => break,
+                            _ = $wake => {},
+                            _ = interval.tick() => {},
+                        }
                         if $ctx.stopping() {
                             break;
                         }
@@ -745,36 +750,45 @@ pub(crate) fn start_shared_controlled(
             };
         }
         tokio::join!(
-            worker_loop!("dispatch_expiry", ctx, async {
-                t.invalidate_stale_dispatches(now_ms()).await.map(|_| ())
-            }),
+            worker_loop!(
+                "dispatch_expiry",
+                std::future::pending::<()>(),
+                ctx,
+                async { t.invalidate_stale_dispatches(now_ms()).await.map(|_| ()) }
+            ),
             worker_loop!(
                 "matrix_device_expiry",
+                std::future::pending::<()>(),
                 ctx,
                 t.revoke_stale_matrix_devices(&m)
             ),
             worker_loop!(
                 "routing",
+                inbox.routing_wakeup.notified(),
                 ctx,
                 route_controlled(&inbox, &t, &g, &mut route_cursor, shared.as_ref(), &ctx)
             ),
             worker_loop!(
                 "replies",
+                t.wakeups.replies.notified(),
                 ctx,
                 send_controlled(&t, &g, &m, &mut reply_cursor, &ctx)
             ),
             worker_loop!(
                 "processing",
+                t.wakeups.processing.notified(),
                 ctx,
                 send_processing_controlled(&t, &g, &m, &mut processing_cursor, &ctx)
             ),
             worker_loop!(
                 "pause_notices",
+                t.wakeups.pause_notices.notified(),
                 ctx,
                 send_pause_notices_controlled(&t, &g, &m, &mut pause_cursor, &ctx)
             ),
             worker_loop!(
                 "request_notices",
+                t.wakeups.request_notices.notified(),
                 ctx,
                 send_request_notices_controlled(&t, &g, &m, &mut request_cursor, &ctx)
             ),
@@ -782,6 +796,7 @@ pub(crate) fn start_shared_controlled(
                 if let Some((domain, policy)) = &shared {
                     worker_loop!(
                         "shared_replies",
+                        domain.shared_reply_wakeup.notified(),
                         ctx,
                         domain.send_shared_replies(policy, &g, &m, &mut shared_reply_cursor)
                     )

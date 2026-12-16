@@ -243,8 +243,8 @@ impl DomainStore {
         }
         let (m, requester) = {
             self.db
-                .write_transaction(async |db: &mut AsyncPgConnection| {
-                    Self::authorize(db, p, 0).await?;
+                .read_transaction(async |db: &mut AsyncPgConnection| {
+                    Self::authorize_identity(db, p, 0).await?;
                     let r = runtime(db, &a.runtime_command_id).await?;
                     protocol.check(&r)?;
                     require_budget_head(db, &r, &self.server).await?;
@@ -651,7 +651,10 @@ impl DomainStore {
                     if latest.state=="completed" {
                         let body=latest.body.as_ref().unwrap();let content=crate::workers::reply_content(false,&v.room_id,&v.thread_root,body);let content=wire_with_limit(&content,64*1024)?;
                         let sendable=runtime_issuing(db,policy,&r).await?&&r.state=="qualified"&&r.activity_until_ms>now&&p.device_generation==Some(original.executor_generation)&&current(db,&r,&original,&c,now).await?;
-                        sql_query("INSERT INTO hagency_agent_v1.management_shared_replies(work_id,content,content_digest,matrix_txn_id,created_at_ms,state) VALUES($1,$2,$3,$4,$5,$6) ON CONFLICT(work_id) DO NOTHING").bind::<Text,_>(id).bind::<Text,_>(&content).bind::<Text,_>(hash(&content)).bind::<Text,_>(format!("hagency_shared_{id}")).bind::<BigInt,_>(now).bind::<Text,_>(if v.encrypted {if e2ee::receipt(body,&v.room_id)?.is_some(){"sent"}else{"unknown"}} else if sendable {"pending"} else {"blocked"}).execute(db).await?;
+                        let inserted = sql_query("INSERT INTO hagency_agent_v1.management_shared_replies(work_id,content,content_digest,matrix_txn_id,created_at_ms,state) VALUES($1,$2,$3,$4,$5,$6) ON CONFLICT(work_id) DO NOTHING").bind::<Text,_>(id).bind::<Text,_>(&content).bind::<Text,_>(hash(&content)).bind::<Text,_>(format!("hagency_shared_{id}")).bind::<BigInt,_>(now).bind::<Text,_>(if v.encrypted {if e2ee::receipt(body,&v.room_id)?.is_some(){"sent"}else{"unknown"}} else if sendable {"pending"} else {"blocked"}).execute(db).await?;
+                        if inserted > 0 && !v.encrypted && sendable {
+                            crate::database::wake_after_commit(&self.shared_reply_wakeup);
+                        }
                         if v.encrypted && let Some(event)=e2ee::receipt(body,&v.room_id)? {sql_query("UPDATE hagency_agent_v1.management_shared_replies SET matrix_event_id=$2,sent_at_ms=$3 WHERE work_id=$1 AND state='sent'").bind::<Text,_>(id).bind::<Text,_>(event).bind::<BigInt,_>(now).execute(db).await?;}
                     }
                 }
@@ -674,8 +677,8 @@ impl DomainStore {
         if !(1..=16).contains(&limit) {
             return Err(Error::Invalid("invalid_shared_work_query"));
         }
-        self.db.write_transaction(async|db:&mut AsyncPgConnection| {
-            Self::authorize(db,p,0).await?;
+        self.db.read_transaction(async|db:&mut AsyncPgConnection| {
+            Self::authorize_identity(db,p,0).await?;
             // Pool requests deliberately have no project. Keep legacy queries
             // project-only; opted-in readers receive explicit pool metadata.
             let mut rows = sql_query(
@@ -722,7 +725,7 @@ impl DomainStore {
         if !(1..=16).contains(&limit) {
             return Err(Error::Invalid("invalid_shared_work_query"));
         }
-        self.db.write_transaction(async|db:&mut AsyncPgConnection| {Self::authorize(db,p,0).await?;let request=super::super::super::row(db,request).await?;super::super::super::visible(db,&request,p).await?;
+        self.db.read_transaction(async|db:&mut AsyncPgConnection| {Self::authorize_identity(db,p,0).await?;let request=super::super::super::row(db,request).await?;super::super::super::visible(db,&request,p).await?;
             let mut rows=sql_query("SELECT w.* FROM hagency_agent_v1.management_shared_work w JOIN hagency_agent_v1.management_shared_runtimes r ON r.id=w.runtime_id JOIN hagency_agent_v1.management_shared_assignments a ON a.id=r.assignment_id WHERE a.request_id=$1 AND w.id>$2 ORDER BY w.id LIMIT $3").bind::<Text,_>(&request.id).bind::<Text,_>(input.after.as_deref().unwrap_or("")).bind::<BigInt,_>(i64::from(limit)+1).load::<WorkRow>(db).await?;
             let more=rows.len()>usize::from(limit);rows.truncate(usize::from(limit));let next_after=more.then(||rows.last().unwrap().id.clone());let mut items=Vec::new();
             for w in rows {let r=runtime(db,&w.runtime_id).await?;let c=command(&r,&self.server)?;let v=item(&w,&r)?;let reply=sql_query("SELECT state AS payload FROM hagency_agent_v1.management_shared_replies WHERE work_id=$1").bind::<Text,_>(&w.id).get_result::<Json>(db).await.optional()?;

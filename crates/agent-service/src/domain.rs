@@ -450,6 +450,7 @@ struct Flag {
 
 #[derive(Clone)]
 pub struct DomainStore {
+    pub(crate) shared_reply_wakeup: Arc<tokio::sync::Notify>,
     pub(crate) board: project_board::BoardStore,
     db: Arc<crate::database::Database>,
     controller_db: Arc<crate::database::DedicatedDatabase>,
@@ -520,6 +521,7 @@ impl DomainStore {
         let db = crate::migrations::domain(db, server, namespace).await?;
 
         Ok(Self {
+            shared_reply_wakeup: database.wakeups.shared_replies.clone(),
             controller_db: Arc::new(crate::database::DedicatedDatabase::new(db, url)),
             board: project_board::BoardStore::open_with_pool(url, database.store_pool()).await?,
             db: Arc::new(database.store_pool()),
@@ -940,8 +942,8 @@ impl DomainStore {
         }
         key(command_key)?;
         self.db
-            .write_transaction(async |db: &mut AsyncPgConnection| {
-                Self::authorize(db, p, now).await?;
+            .read_transaction(async |db: &mut AsyncPgConnection| {
+                Self::authorize_identity(db, p, now).await?;
                 if operation == "agent.bind"
                     && let Some(saved) = Self::shared_room_command(db, p, command_key).await?
                 {
@@ -1322,7 +1324,7 @@ impl DomainStore {
         if limit == 0 || limit > 1000 {
             return Err(Error::Invalid("invalid_cleanup_limit"));
         }
-        self.db.write_transaction(async |db:&mut AsyncPgConnection| {
+        self.db.with_readonly_connection(async |db:&mut AsyncPgConnection| {
 
             Ok(sql_query("SELECT a.id AS agent_id,a.owner_user_id,u.mxid AS owner_mxid,a.puppet_mxid,a.state AS agent_state,a.generation AS agent_generation,b.id AS binding_id,b.state AS binding_state,b.generation AS binding_generation,b.room_id,coalesce(p.space_id,'') AS space_id FROM hagency_agent_v1.agents a JOIN hagency_agent_v1.users u ON u.id=a.owner_user_id LEFT JOIN hagency_agent_v1.bindings b ON b.agent_id=a.id AND b.state IN ('leaving','revoked') LEFT JOIN hagency_agent_v1.projects p ON p.id=b.project_id WHERE (b.id IS NOT NULL OR (a.state='retiring' AND NOT EXISTS(SELECT 1 FROM hagency_agent_v1.bindings pending WHERE pending.agent_id=a.id AND pending.state<>'left'))) AND (a.id,coalesce(b.id,''))>($2,$3) ORDER BY a.id,coalesce(b.id,'') LIMIT $1").bind::<BigInt,_>(limit as i64).bind::<Text,_>(agent_cursor).bind::<Text,_>(binding_cursor).load(db).await?)
         }).await
@@ -2300,8 +2302,8 @@ impl DomainStore {
         room_id: Option<&str>,
         now: i64,
     ) -> Result<serde_json::Value> {
-        self.db.write_transaction(async |db:&mut AsyncPgConnection| {
-            Self::authorize(db,p,now).await?;
+        self.db.read_transaction(async |db:&mut AsyncPgConnection| {
+            Self::authorize_identity(db,p,now).await?;
             let project=Self::project_db(db,project_id).await?;
             let mut revision=project.revision;
             let mut creation_policy=project.creation_policy;

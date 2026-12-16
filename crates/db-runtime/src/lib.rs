@@ -103,6 +103,17 @@ impl Database {
         checkout_timeout: Duration,
         operation_timeout: Duration,
     ) -> QueryResult<Self> {
+        Self::with_session_setup(url, pool_size, checkout_timeout, operation_timeout, "")
+    }
+
+    /// Additional trusted, fixed session defaults, applied on creation and after RESET ALL.
+    pub fn with_session_setup(
+        url: &str,
+        pool_size: usize,
+        checkout_timeout: Duration,
+        operation_timeout: Duration,
+        session_setup: &'static str,
+    ) -> QueryResult<Self> {
         if pool_size == 0 {
             return Err(failure("database pool size must be positive"));
         }
@@ -112,7 +123,7 @@ impl Database {
         let manager = AsyncDieselConnectionManager::<AsyncPgConnection>::new(url);
         let statement_ms = operation_timeout.as_millis().max(1);
         let setup = format!(
-            "SET TIME ZONE 'UTC'; SET CLIENT_ENCODING TO 'UTF8'; SET statement_timeout = {statement_ms}; SET lock_timeout = {statement_ms}; SET idle_in_transaction_session_timeout = {statement_ms};"
+            "SET TIME ZONE 'UTC'; SET CLIENT_ENCODING TO 'UTF8'; SET statement_timeout = {statement_ms}; SET lock_timeout = {statement_ms}; SET idle_in_transaction_session_timeout = {statement_ms}; {session_setup}"
         );
         let reset = format!("ROLLBACK; SELECT pg_advisory_unlock_all(); RESET ALL; {setup}");
         let pool = Pool::builder(manager)

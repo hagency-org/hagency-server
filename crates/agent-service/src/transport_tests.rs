@@ -2888,6 +2888,114 @@ async fn postgres_delivery_feedback_uses_reply_age_and_suppresses_sent_answers()
     .await;
 }
 
+#[tokio::test]
+#[ignore = "requires dedicated PostgreSQL database via HAGENCY_AGENT_TEST_DATABASE_URL"]
+async fn committed_inbox_and_reply_wake_idle_workers() {
+    use crate::{
+        appservice::Inbox, gateway::Gateway, matrix_client::MatrixClient,
+        worker_runtime::WorkerRuntime,
+    };
+    use std::time::Duration;
+    use tokio::time::timeout;
+
+    isolated_notice_fixture("wakeup", |url| async move {
+        let f = fixture_at(&url).await;
+        let inbox = Inbox::open(&url, "h".repeat(64)).await.unwrap();
+        let now = crate::api::now_ms();
+        let lease = LeaseRef {
+            agent_id: f.agent.clone(),
+            epoch: f
+                .transport
+                .acquire_for_test(&f.p, &f.agent, 60_000, false, now)
+                .await
+                .unwrap()
+                .epoch,
+        };
+        let id = enqueue(&f, "wake-replies").await;
+        running(&f, &lease, &id, "run").await;
+        let observed = Arc::new(tokio::sync::Notify::new());
+        let signal = observed.clone();
+        let gateway = Gateway::new(
+            Arc::new(move |_| {
+                signal.notify_one();
+                Box::pin(async { Err(Error::Unavailable("test_gateway")) })
+            }),
+            "@service:example.test".into(),
+        );
+        let matrix = MatrixClient::new(
+            "http://127.0.0.1:1".parse().unwrap(),
+            "fixture-token".into(),
+            "example.test".into(),
+        )
+        .unwrap();
+        let control = WorkerRuntime::default();
+        let worker = crate::workers::start_shared_controlled(
+            inbox.clone(),
+            f.transport.clone(),
+            gateway,
+            matrix,
+            None,
+            control.clone(),
+        );
+
+        // Consume the immediate startup ticks before enqueueing either job.
+        timeout(Duration::from_secs(5), async {
+            loop {
+                let health = serde_json::to_value(control.health()).unwrap();
+                if ["routing", "replies"].iter().all(|name| {
+                    health["queues"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .any(|q| q["name"] == *name && q["lastSuccessAgeMs"].is_number())
+                }) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .unwrap();
+        inbox
+            .accept("wake-routing", serde_json::json!({"events":[]}), now)
+            .await
+            .unwrap();
+        timeout(Duration::from_millis(75), async {
+            while inbox
+                .pending()
+                .await
+                .unwrap()
+                .iter()
+                .any(|row| row.id == "wake-routing")
+            {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("routing should consume the committed row before the next tick");
+        f.transport
+            .submit_reply(
+                &f.p,
+                &lease,
+                SubmitReply {
+                    dispatch_id: id,
+                    execution_id: "run".into(),
+                    body: "reply".into(),
+                },
+                &f.facts,
+                now,
+            )
+            .await
+            .unwrap();
+        timeout(Duration::from_millis(75), observed.notified())
+            .await
+            .expect("reply worker should reach the gateway before the next tick");
+        control.begin_shutdown();
+        worker.await.unwrap();
+    })
+    .await;
+}
+
 /// Any scenario asserting a particular request-notice page owns a database.
 /// This keeps bounded scheduler batches independent of unrelated test history;
 /// watermark/backdated-row cases also cannot change another case's eligibility.

@@ -249,8 +249,11 @@ async fn fence(db: &mut AsyncPgConnection, intent: &str, source: &str) -> Result
     sql_query(fence_source(source)+"UPDATE hagency_agent_v1.management_agent_intents SET state='fenced' FROM fence_source WHERE id=$1 AND state<>'fenced'").bind::<Text,_>(intent).execute(db).await?;
     Ok(())
 }
-/// Read after `fence_source("pool_sweep")`.
-const POOL_SWEEP: &str = "UPDATE hagency_agent_v1.management_agent_intents SET state='fenced' FROM fence_source WHERE id IN (SELECT i.id FROM hagency_agent_v1.management_agent_intents i JOIN hagency_agent_v1.management_agent_requests r ON r.id=i.request_id AND r.pool_grant_id IS NOT NULL JOIN hagency_agent_v1.management_resource_grants c ON c.id=i.payload::jsonb->'poolGrant'->>'grantId' JOIN hagency_agent_v1.devices d ON d.id=i.executor_device_id JOIN hagency_agent_v1.sessions ds ON ds.id=d.session_id LEFT JOIN LATERAL (SELECT g.id FROM hagency_agent_v1.management_resource_grants g WHERE g.contribution_id=r.pool_contribution_id AND g.state='active' AND g.period_start_ms<=$3 AND g.expires_at_ms>$3 ORDER BY g.id LIMIT 1) e ON true WHERE i.executor_owner_user_id=$1 AND i.executor_device_id=$2 AND i.state<>'fenced' AND (r.state<>'approved_waiting_executor' OR ((i.payload::jsonb->>'allocationGeneration')::bigint>1 AND EXISTS(SELECT 1 FROM hagency_agent_v1.management_agent_executor_commands rejected WHERE rejected.intent_id=i.id AND rejected.operation='agent.reserve' AND rejected.receipt::jsonb->>'state'='refused')) OR (((i.payload::jsonb->>'expiresAtMs')::bigint<=$3 OR e.id IS NULL) AND NOT EXISTS(SELECT 1 FROM hagency_agent_v1.management_agent_executor_commands x WHERE x.intent_id=i.id AND x.operation='agent.reserve' AND x.receipt::jsonb->>'state'='reserved')) OR d.generation<>i.executor_generation OR d.revoked OR ds.revoked OR (e.id<>c.id AND NOT (EXISTS(SELECT 1 FROM hagency_agent_v1.management_agent_executor_commands w WHERE w.intent_id=i.id AND w.operation='agent.reserve' AND w.receipt::jsonb->>'state'='reserved') AND EXISTS(WITH RECURSIVE up(id,predecessor,depth) AS (SELECT u.id,u.predecessor_grant_id,0 FROM hagency_agent_v1.management_resource_grants u WHERE u.id=e.id UNION ALL SELECT u.id,u.predecessor_grant_id,up.depth+1 FROM hagency_agent_v1.management_resource_grants u JOIN up ON u.id=up.predecessor WHERE up.depth<4096) SELECT 1 FROM up WHERE up.id=c.id)))) ORDER BY i.id LIMIT 64)";
+// The runtime poll uses the same candidates to discover whether a fence needs persisting.
+// Both selects bind the clock, owner and device in that order.
+const FENCE_CANDIDATES: &str = "UPDATE hagency_agent_v1.management_agent_intents SET state='fenced' FROM fence_source WHERE id IN";
+const POOL_SWEEP_CANDIDATES: &str = "SELECT i.id FROM hagency_agent_v1.management_agent_intents i JOIN hagency_agent_v1.management_agent_requests r ON r.id=i.request_id AND r.pool_grant_id IS NOT NULL JOIN hagency_agent_v1.management_resource_grants c ON c.id=i.payload::jsonb->'poolGrant'->>'grantId' JOIN hagency_agent_v1.devices d ON d.id=i.executor_device_id JOIN hagency_agent_v1.sessions ds ON ds.id=d.session_id LEFT JOIN LATERAL (SELECT g.id FROM hagency_agent_v1.management_resource_grants g WHERE g.contribution_id=r.pool_contribution_id AND g.state='active' AND g.period_start_ms<=$1 AND g.expires_at_ms>$1 ORDER BY g.id LIMIT 1) e ON true WHERE i.executor_owner_user_id=$2 AND i.executor_device_id=$3 AND i.state<>'fenced' AND (r.state<>'approved_waiting_executor' OR ((i.payload::jsonb->>'allocationGeneration')::bigint>1 AND EXISTS(SELECT 1 FROM hagency_agent_v1.management_agent_executor_commands rejected WHERE rejected.intent_id=i.id AND rejected.operation='agent.reserve' AND rejected.receipt::jsonb->>'state'='refused')) OR (((i.payload::jsonb->>'expiresAtMs')::bigint<=$1 OR e.id IS NULL) AND NOT EXISTS(SELECT 1 FROM hagency_agent_v1.management_agent_executor_commands x WHERE x.intent_id=i.id AND x.operation='agent.reserve' AND x.receipt::jsonb->>'state'='reserved')) OR d.generation<>i.executor_generation OR d.revoked OR ds.revoked OR (e.id<>c.id AND NOT (EXISTS(SELECT 1 FROM hagency_agent_v1.management_agent_executor_commands w WHERE w.intent_id=i.id AND w.operation='agent.reserve' AND w.receipt::jsonb->>'state'='reserved') AND EXISTS(WITH RECURSIVE up(id,predecessor,depth) AS (SELECT u.id,u.predecessor_grant_id,0 FROM hagency_agent_v1.management_resource_grants u WHERE u.id=e.id UNION ALL SELECT u.id,u.predecessor_grant_id,up.depth+1 FROM hagency_agent_v1.management_resource_grants u JOIN up ON u.id=up.predecessor WHERE up.depth<4096) SELECT 1 FROM up WHERE up.id=c.id)))) ORDER BY i.id LIMIT 64";
+const PROJECT_SWEEP_CANDIDATES: &str = "SELECT i.id FROM hagency_agent_v1.management_agent_intents i JOIN hagency_agent_v1.management_agent_requests r ON r.id=i.request_id JOIN hagency_agent_v1.management_allocations a ON a.id=r.allocation_id JOIN hagency_agent_v1.management_resource_grants g ON g.id=a.grant_id JOIN hagency_agent_v1.management_project_setups s ON s.id=r.setup_id JOIN hagency_agent_v1.management_project_authorities pa ON pa.plan_id=r.plan_id JOIN hagency_agent_v1.devices d ON d.id=i.executor_device_id JOIN hagency_agent_v1.sessions ds ON ds.id=d.session_id WHERE i.executor_owner_user_id=$2 AND i.executor_device_id=$3 AND i.state<>'fenced' AND (r.state<>'approved_waiting_executor' OR (i.payload::jsonb->>'expiresAtMs')::bigint<=$1 OR a.state<>'reserved' OR a.expires_at_ms<=$1 OR a.release_command_id IS NOT NULL OR g.state<>'active' OR g.expires_at_ms<=$1 OR s.state<>'ready' OR s.current_binding_revision<>(i.payload::jsonb->>'setupBindingRevision')::bigint OR pa.revision<>(i.payload::jsonb->>'authorityRevision')::bigint OR d.generation<>i.executor_generation OR d.revoked OR ds.revoked) ORDER BY i.id LIMIT 64";
 async fn sweep(db: &mut AsyncPgConnection, p: &Principal, now: i64) -> Result<()> {
     // All callers hold the domain writer. With no live intent for this
     // executor, neither fencing update can match before this transaction ends.
@@ -272,16 +275,27 @@ async fn sweep(db: &mut AsyncPgConnection, p: &Principal, now: i64) -> Result<()
     // A refused successor has no reusable reserve command. Fence that attempt
     // (including historical refusals) so native absence proof can unlock the
     // next owner-approved generation without retiring the Agent identity.
-    sql_query(fence_source("pool_sweep") + POOL_SWEEP)
-        .bind::<Text, _>(&p.user_id)
-        .bind::<Nullable<Text>, _>(p.device_id.as_deref())
-        .bind::<BigInt, _>(now)
-        .execute(db)
-        .await?;
+    sql_query(format!(
+        "{}{FENCE_CANDIDATES} ({POOL_SWEEP_CANDIDATES})",
+        fence_source("pool_sweep")
+    ))
+    .bind::<BigInt, _>(now)
+    .bind::<Text, _>(&p.user_id)
+    .bind::<Nullable<Text>, _>(p.device_id.as_deref())
+    .execute(db)
+    .await?;
 
     // Bounded expired/stale candidates only: a page of live assignments cannot
     // starve cleanup for a later expired one. No network observation is invented.
-    sql_query(fence_source("project_sweep")+"UPDATE hagency_agent_v1.management_agent_intents SET state='fenced' FROM fence_source WHERE id IN (SELECT i.id FROM hagency_agent_v1.management_agent_intents i JOIN hagency_agent_v1.management_agent_requests r ON r.id=i.request_id JOIN hagency_agent_v1.management_allocations a ON a.id=r.allocation_id JOIN hagency_agent_v1.management_resource_grants g ON g.id=a.grant_id JOIN hagency_agent_v1.management_project_setups s ON s.id=r.setup_id JOIN hagency_agent_v1.management_project_authorities pa ON pa.plan_id=r.plan_id JOIN hagency_agent_v1.devices d ON d.id=i.executor_device_id JOIN hagency_agent_v1.sessions ds ON ds.id=d.session_id WHERE i.executor_owner_user_id=$1 AND i.executor_device_id=$2 AND i.state<>'fenced' AND (r.state<>'approved_waiting_executor' OR (i.payload::jsonb->>'expiresAtMs')::bigint<=$3 OR a.state<>'reserved' OR a.expires_at_ms<=$3 OR a.release_command_id IS NOT NULL OR g.state<>'active' OR g.expires_at_ms<=$3 OR s.state<>'ready' OR s.current_binding_revision<>(i.payload::jsonb->>'setupBindingRevision')::bigint OR pa.revision<>(i.payload::jsonb->>'authorityRevision')::bigint OR d.generation<>i.executor_generation OR d.revoked OR ds.revoked) ORDER BY i.id LIMIT 64)").bind::<Text,_>(&p.user_id).bind::<Nullable<Text>,_>(p.device_id.as_deref()).bind::<BigInt,_>(now).execute(db).await?;
+    sql_query(format!(
+        "{}{FENCE_CANDIDATES} ({PROJECT_SWEEP_CANDIDATES})",
+        fence_source("project_sweep")
+    ))
+    .bind::<BigInt, _>(now)
+    .bind::<Text, _>(&p.user_id)
+    .bind::<Nullable<Text>, _>(p.device_id.as_deref())
+    .execute(db)
+    .await?;
     Ok(())
 }
 async fn projection(
