@@ -30,6 +30,7 @@ impl Default for Limits {
 }
 #[derive(Clone)]
 pub struct Inbox {
+    pub(crate) routing_wakeup: Arc<tokio::sync::Notify>,
     db: Arc<crate::database::Database>,
     hs_token: String,
     limits: Limits,
@@ -138,6 +139,7 @@ impl Inbox {
             .map_err(|_| Error::Unavailable("database_unavailable"))?;
         crate::migrations::inbox(db).await?;
         Ok(Self {
+            routing_wakeup: database.wakeups.routing.clone(),
             db: Arc::new(database.store_pool()),
             hs_token,
             limits: Limits::default(),
@@ -263,6 +265,7 @@ impl Inbox {
             if capacity.records > limits.max_pending.min(limits.max_records) || capacity.bytes > limits.max_bytes {
                 return Err(Error::Unavailable("appservice_queue_full"));
             }
+            crate::database::wake_after_commit(&self.routing_wakeup);
             Ok(())
         }).await
     }

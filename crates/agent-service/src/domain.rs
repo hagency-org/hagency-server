@@ -450,6 +450,7 @@ struct Flag {
 
 #[derive(Clone)]
 pub struct DomainStore {
+    pub(crate) shared_reply_wakeup: Arc<tokio::sync::Notify>,
     pub(crate) board: project_board::BoardStore,
     db: Arc<crate::database::Database>,
     controller_db: Arc<crate::database::DedicatedDatabase>,
@@ -520,6 +521,7 @@ impl DomainStore {
         let db = crate::migrations::domain(db, server, namespace).await?;
 
         Ok(Self {
+            shared_reply_wakeup: database.wakeups.shared_replies.clone(),
             controller_db: Arc::new(crate::database::DedicatedDatabase::new(db, url)),
             board: project_board::BoardStore::open_with_pool(url, database.store_pool()).await?,
             db: Arc::new(database.store_pool()),

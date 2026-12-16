@@ -32,6 +32,7 @@ pub(crate) async fn require_domain_writer(db: &mut AsyncPgConnection) -> Result<
 /// Pool and local writer queue for one embedded Agent service deployment.
 pub struct AgentDatabase {
     pub(crate) url: String,
+    pub(crate) wakeups: crate::worker_runtime::WorkerWakeups,
     pool: Database,
 }
 
@@ -39,6 +40,7 @@ impl AgentDatabase {
     pub fn connect(url: &str) -> Result<Self> {
         Ok(Self {
             url: url.into(),
+            wakeups: Default::default(),
             pool: Database::business(url)?,
         })
     }
@@ -320,12 +322,30 @@ impl ReofferNote {
     }
 }
 tokio::task_local! {
-    static AFTER_COMMIT: RefCell<Vec<ReofferNote>>;
+    static AFTER_COMMIT: RefCell<Vec<AfterCommit>>;
+}
+enum AfterCommit {
+    Note(ReofferNote),
+    Wake(Arc<tokio::sync::Notify>),
+}
+impl AfterCommit {
+    fn emit(self) {
+        match self {
+            Self::Note(note) => note.emit(),
+            Self::Wake(wakeup) => wakeup.notify_one(),
+        }
+    }
+}
+pub(crate) fn wake_after_commit(wakeup: &Arc<tokio::sync::Notify>) {
+    enqueue_after_commit(AfterCommit::Wake(wakeup.clone()));
 }
 /// Write `note` to the service log once the transaction it belongs to has
 /// committed, and never if it rolls back. Outside a transaction (a statement
 /// that commits by itself) it is written now.
 pub(crate) fn after_commit(note: ReofferNote) {
+    enqueue_after_commit(AfterCommit::Note(note));
+}
+fn enqueue_after_commit(note: AfterCommit) {
     let mut note = Some(note);
     let _ = AFTER_COMMIT.try_with(|notes| notes.borrow_mut().extend(note.take()));
     if let Some(note) = note {
@@ -467,6 +487,7 @@ mod tests {
         use diesel_async::RunQueryDsl;
         let url = std::env::var("HAGENCY_AGENT_TEST_DATABASE_URL").unwrap();
         let deployment = AgentDatabase {
+            wakeups: Default::default(),
             pool: Database::connect(&url, 1).unwrap(),
             url: url.clone(),
         };

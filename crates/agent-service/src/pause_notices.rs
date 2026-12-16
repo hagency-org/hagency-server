@@ -124,6 +124,7 @@ impl TransportStore {
                 .await
         }?;
         if !throttled {
+            crate::database::wake_after_commit(&self.wakeups.pause_notices);
             {
                 use crate::schema::agent_tables::agent_threads as q;
                 let params = (&scope.binding_id, root);

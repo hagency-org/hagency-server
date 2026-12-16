@@ -651,7 +651,10 @@ impl DomainStore {
                     if latest.state=="completed" {
                         let body=latest.body.as_ref().unwrap();let content=crate::workers::reply_content(false,&v.room_id,&v.thread_root,body);let content=wire_with_limit(&content,64*1024)?;
                         let sendable=runtime_issuing(db,policy,&r).await?&&r.state=="qualified"&&r.activity_until_ms>now&&p.device_generation==Some(original.executor_generation)&&current(db,&r,&original,&c,now).await?;
-                        sql_query("INSERT INTO hagency_agent_v1.management_shared_replies(work_id,content,content_digest,matrix_txn_id,created_at_ms,state) VALUES($1,$2,$3,$4,$5,$6) ON CONFLICT(work_id) DO NOTHING").bind::<Text,_>(id).bind::<Text,_>(&content).bind::<Text,_>(hash(&content)).bind::<Text,_>(format!("hagency_shared_{id}")).bind::<BigInt,_>(now).bind::<Text,_>(if v.encrypted {if e2ee::receipt(body,&v.room_id)?.is_some(){"sent"}else{"unknown"}} else if sendable {"pending"} else {"blocked"}).execute(db).await?;
+                        let inserted = sql_query("INSERT INTO hagency_agent_v1.management_shared_replies(work_id,content,content_digest,matrix_txn_id,created_at_ms,state) VALUES($1,$2,$3,$4,$5,$6) ON CONFLICT(work_id) DO NOTHING").bind::<Text,_>(id).bind::<Text,_>(&content).bind::<Text,_>(hash(&content)).bind::<Text,_>(format!("hagency_shared_{id}")).bind::<BigInt,_>(now).bind::<Text,_>(if v.encrypted {if e2ee::receipt(body,&v.room_id)?.is_some(){"sent"}else{"unknown"}} else if sendable {"pending"} else {"blocked"}).execute(db).await?;
+                        if inserted > 0 && !v.encrypted && sendable {
+                            crate::database::wake_after_commit(&self.shared_reply_wakeup);
+                        }
                         if v.encrypted && let Some(event)=e2ee::receipt(body,&v.room_id)? {sql_query("UPDATE hagency_agent_v1.management_shared_replies SET matrix_event_id=$2,sent_at_ms=$3 WHERE work_id=$1 AND state='sent'").bind::<Text,_>(id).bind::<Text,_>(event).bind::<BigInt,_>(now).execute(db).await?;}
                     }
                 }

@@ -338,6 +338,7 @@ pub enum EncryptedDelivery {
 }
 #[derive(Clone)]
 pub struct TransportStore {
+    pub(crate) wakeups: crate::worker_runtime::WorkerWakeups,
     db: Arc<crate::database::Database>,
     limits: Limits,
 }
@@ -354,6 +355,7 @@ impl TransportStore {
             .map_err(|_| Error::Unavailable("database_unavailable"))?;
         crate::migrations::transport(db).await?;
         Ok(Self {
+            wakeups: database.wakeups.clone(),
             db: Arc::new(database.store_pool()),
             limits,
         })
@@ -480,10 +482,10 @@ impl TransportStore {
         .map_err(unauthorized)?;
         Ok(())
     }
-    async fn invalidate_epoch(db: &mut AsyncPgConnection, agent: &str) -> Result<()> {
+    async fn invalidate_epoch(&self, db: &mut AsyncPgConnection, agent: &str) -> Result<()> {
         // Re-executing an in-flight tool after failover is unsafe. Retain unknown
         // state for explicit operator reconciliation; ACK alone is not execution.
-        sql_query("UPDATE hagency_agent_v1.owner_events SET state=CASE WHEN state='running' THEN 'unknown' ELSE 'pending' END WHERE agent_id=$1 AND state IN ('offered','acknowledged','running')").bind::<Text,_>(agent).execute(db).await?;
+        let changed = sql_query("UPDATE hagency_agent_v1.owner_events SET state=CASE WHEN state='running' THEN 'unknown' ELSE 'pending' END WHERE agent_id=$1 AND state IN ('offered','acknowledged','running')").bind::<Text,_>(agent).execute(db).await?;
         sql_query("UPDATE hagency_agent_v1.owner_events SET state=CASE WHEN state='encrypted_running' THEN 'encrypted_unknown' ELSE 'encrypted_pending' END WHERE agent_id=$1 AND state IN ('encrypted_offered','encrypted_acknowledged','encrypted_running')").bind::<Text,_>(agent).execute(db).await?;
         {
             use crate::schema::agent_tables::reply_outbox as q;
@@ -494,6 +496,9 @@ impl TransportStore {
                 .execute(db)
                 .await
         }?;
+        if changed > 0 {
+            crate::database::wake_after_commit(&self.wakeups.request_notices);
+        }
         Ok(())
     }
     /// `takeover` must be an explicit same-owner user action, never automatic
@@ -535,7 +540,7 @@ impl TransportStore {
             let epoch=match previous {
                 None=>1,
                 Some(old) if old.device_id==device && old.device_generation==generation && old.expires_at_ms>now=>old.epoch,
-                Some(old)=>{if old.expires_at_ms>now && !takeover {return Err(Error::Conflict("agent_leased_to_another_device"));}Self::invalidate_epoch(db,agent).await?;old.epoch.checked_add(1).ok_or(Error::Conflict("lease_epoch_exhausted"))?}
+                Some(old)=>{if old.expires_at_ms>now && !takeover {return Err(Error::Conflict("agent_leased_to_another_device"));}self.invalidate_epoch(db,agent).await?;old.epoch.checked_add(1).ok_or(Error::Conflict("lease_epoch_exhausted"))?}
             };
             let expires=now.checked_add(ttl_ms).ok_or(Error::Invalid("invalid_lease_ttl"))?.min(until);
             Ok(sql_query("INSERT INTO hagency_agent_v1.execution_leases(agent_id,owner_user_id,device_id,device_generation,epoch,expires_at_ms) VALUES($1,$2,$3,$4,$5,$6) ON CONFLICT(agent_id) DO UPDATE SET device_id=EXCLUDED.device_id,device_generation=EXCLUDED.device_generation,epoch=EXCLUDED.epoch,expires_at_ms=EXCLUDED.expires_at_ms RETURNING agent_id,owner_user_id,device_id,device_generation,epoch,expires_at_ms")
@@ -724,7 +729,7 @@ impl TransportStore {
             .write_transaction(async |db: &mut AsyncPgConnection| {
                 let (now, _) = Self::authenticate(db, p, now).await?;
                 Self::lease(db, p, reference, now).await?;
-                Self::invalidate_epoch(db, &reference.agent_id).await?;
+                self.invalidate_epoch(db, &reference.agent_id).await?;
                 sql_query(
                 "UPDATE hagency_agent_v1.execution_leases SET expires_at_ms=$1 WHERE agent_id=$2",
             )
@@ -986,6 +991,7 @@ impl TransportStore {
                     .execute(db)
                     .await
             }?;
+            crate::database::wake_after_commit(&self.wakeups.request_notices);
             Ok(RouteResult::Queued{dispatch_id:id})
         }).await
     }
@@ -1248,6 +1254,7 @@ impl TransportStore {
                             .execute(db)
                             .await
                     }?;
+                    crate::database::wake_after_commit(&self.wakeups.request_notices);
                     return Ok(());
                 }
                 if matches!(e.state.as_str(), "completed" | "unknown")
@@ -1276,6 +1283,7 @@ impl TransportStore {
                         .execute(db)
                         .await
                 }?;
+                crate::database::wake_after_commit(&self.wakeups.request_notices);
                 Ok(())
             })
             .await
@@ -1372,6 +1380,7 @@ impl TransportStore {
                         .execute(db)
                         .await
                 }?;
+                crate::database::wake_after_commit(&self.wakeups.replies);
                 Self::reply(db, &id).await
             })
             .await
@@ -1463,6 +1472,7 @@ impl TransportStore {
                         .await
                 }?;
                 let checked_now=Self::clock(db,now).await?;Self::lease(db,p,reference,checked_now).await?;
+                crate::database::wake_after_commit(&self.wakeups.replies);
                 return Self::reply(db,&old.id).await;
             }
             if event.state!="unknown" {return Err(Error::Conflict("execution_not_reconcilable"));}
@@ -1534,6 +1544,7 @@ impl TransportStore {
                     .await
             }?;
             let checked_now=Self::clock(db,now).await?;Self::lease(db,p,reference,checked_now).await?;
+            crate::database::wake_after_commit(&self.wakeups.replies);
             Self::reply(db,&id).await
         }).await
     }
@@ -1583,7 +1594,9 @@ impl TransportStore {
             let scope=Self::scope(db,&e.binding_id).await?;observation(&scope,&e.requester_mxid,f,now)?;
             let denied=scope.binding_generation!=e.binding_generation||facts_in_room(&scope,&e.requester_mxid,f,now).is_err();
             if !denied||!matches!(e.state.as_str(),"pending"|"offered"|"acknowledged"|"running") {return Ok(false);}
-            sql_query("UPDATE hagency_agent_v1.owner_events SET state=CASE WHEN state='running' THEN 'unknown' ELSE 'cancelled' END WHERE id=$1").bind::<Text,_>(id).execute(db).await?;Ok(true)
+            sql_query("UPDATE hagency_agent_v1.owner_events SET state=CASE WHEN state='running' THEN 'unknown' ELSE 'cancelled' END WHERE id=$1").bind::<Text,_>(id).execute(db).await?;
+            crate::database::wake_after_commit(&self.wakeups.request_notices);
+            Ok(true)
         }).await
     }
     /// Trusted sender only. Preserve unknown/sending network evidence, fixed txn,
@@ -1671,6 +1684,10 @@ impl TransportStore {
             })
             .await;
         match result {
+            Ok(count) if count > 0 => {
+                self.wakeups.request_notices.notify_one();
+                Ok(count)
+            }
             Err(Error::Unavailable("domain_writer_busy")) => Ok(0),
             outcome => outcome,
         }

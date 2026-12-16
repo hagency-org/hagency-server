@@ -93,7 +93,10 @@ impl TransportStore {
             struct Candidate {#[diesel(sql_type=Text)] id:String}
             let due=sql_query("SELECT owner_event_id AS id FROM hagency_agent_v1.request_notice_candidates WHERE next_check_ms<=$1 ORDER BY next_check_ms,owner_event_id LIMIT 64 FOR UPDATE").bind::<BigInt,_>(schedule_now).load::<Candidate>(db).await?;
             for candidate in due {
-                sql_query("INSERT INTO hagency_agent_v1.request_notice_outbox(id,owner_event_id,kind,matrix_txn_id,state) SELECT 'status_'||v.owner_event_id||'_'||v.kind,v.owner_event_id,v.kind,'hg-status-'||v.owner_event_id||'-'||v.kind,'pending' FROM hagency_agent_v1.request_notice_needed v WHERE v.owner_event_id=$1 AND v.kind IS NOT NULL ON CONFLICT DO NOTHING").bind::<Text,_>(&candidate.id).execute(db).await?;
+                let inserted = sql_query("INSERT INTO hagency_agent_v1.request_notice_outbox(id,owner_event_id,kind,matrix_txn_id,state) SELECT 'status_'||v.owner_event_id||'_'||v.kind,v.owner_event_id,v.kind,'hg-status-'||v.owner_event_id||'-'||v.kind,'pending' FROM hagency_agent_v1.request_notice_needed v WHERE v.owner_event_id=$1 AND v.kind IS NOT NULL ON CONFLICT DO NOTHING").bind::<Text,_>(&candidate.id).execute(db).await?;
+                if inserted > 0 {
+                    crate::database::wake_after_commit(&self.wakeups.request_notices);
+                }
                 sql_query("DELETE FROM hagency_agent_v1.request_notice_candidates WHERE owner_event_id=$1").bind::<Text,_>(&candidate.id).execute(db).await?;
                 // A state transition can happen before its age threshold. Keep
                 // that one future deadline, without rescanning terminal history.
