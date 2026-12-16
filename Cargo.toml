@@ -74,5 +74,7 @@ web-sys = "0.3.95"
 zeroize = "1"
 
 [profile.release.package.palpo]
-opt-level = 1
+# Optimize the embedded homeserver's request paths while retaining small
+# codegen units to limit compiler memory in the single-job Docker build.
+opt-level = 2
 codegen-units = 256
