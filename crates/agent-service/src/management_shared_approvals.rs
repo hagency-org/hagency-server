@@ -193,12 +193,15 @@ fn may_decide(a: &Row, payload: &Value, p: &Principal) -> bool {
     a.owner_user_id == p.user_id
         || (a.requester_mxid == p.mxid && payload["request"]["managerCanDecide"] == true)
 }
-async fn row(db: &mut AsyncPgConnection, id: &str) -> Result<Row> {
-    sql_query("SELECT * FROM hagency_agent_v1.management_shared_approvals WHERE id=$1 FOR UPDATE")
-        .bind::<Text, _>(id)
-        .get_result(db)
-        .await
-        .map_err(hidden)
+async fn row(db: &mut AsyncPgConnection, id: &str, lock: bool) -> Result<Row> {
+    let locking = if lock { " FOR UPDATE" } else { "" };
+    sql_query(format!(
+        "SELECT * FROM hagency_agent_v1.management_shared_approvals WHERE id=$1{locking}"
+    ))
+    .bind::<Text, _>(id)
+    .get_result(db)
+    .await
+    .map_err(hidden)
 }
 async fn live_request(db: &mut AsyncPgConnection, a: &Row, server: &str, now: i64) -> Result<bool> {
     let r = runtime(db, &a.runtime_id).await?;
@@ -451,8 +454,8 @@ impl DomainStore {
     }
     pub async fn shared_approval(&self, p: &Principal, id: &str) -> Result<Value> {
         key(id)?;
-        self.db.transaction(async |db| {
-            let a = row(db, id).await?;
+        self.db.read_transaction(async |db| {
+            let a = row(db, id, false).await?;
             let payload: Value = decode(&a.payload)?;
             if !may_read(&a, &payload, p) {
                 return Err(Error::Unauthorized("approval_reader_required"));
@@ -478,7 +481,7 @@ impl DomainStore {
             return Err(Error::Invalid("invalid_permission_decision"));
         }
         self.db.write_transaction(async|db:&mut AsyncPgConnection|{
-   let a=row(db,&input.id).await?;
+   let a=row(db, &input.id, true).await?;
    let reviewed:Value=decode(&a.payload)?;
    if !may_decide(&a,&reviewed,p) {return Err(Error::Unauthorized(if requester_decides(&reviewed) {"approval_requester_required"} else {"resource_owner_required"}));}
    if a.digest!=input.digest {return Err(Error::Conflict("approval_request_changed"));}
@@ -492,14 +495,34 @@ impl DomainStore {
     }
     pub async fn take_shared_approval(&self, p: &Principal, input: TakeApproval) -> Result<Value> {
         key(&input.id)?;
-        self.db.write_transaction(async|db:&mut AsyncPgConnection|{
-   let a=row(db,&input.id).await?;let r=runtime(db,&a.runtime_id).await?;let now=clock(db).await?;
-   require_activity(db,p,&r,&input.authority,&self.server,now).await?;
-   if a.digest!=input.digest || a.owner_user_id!=p.user_id {return Err(Error::Unauthorized("approval_request_changed"));}
-   if !live_request(db,&a,&self.server,now).await? {return Err(Error::Conflict("approval_expired"));}
-   if a.decision.is_some() {sql_query("UPDATE hagency_agent_v1.management_shared_approvals SET consumed=true WHERE id=$1 AND NOT consumed").bind::<Text,_>(&a.id).execute(db).await?;}
-   Ok(json!({"id":a.id,"digest":a.digest,"decision":a.decision,"ownerApproved":a.decision_by_owner,"decidedByMxid":a.decided_by_mxid}))
-  }).await
+        let checked = async |db: &mut AsyncPgConnection, lock| {
+            let a = row(db, &input.id, lock).await?;
+            let r = runtime(db, &a.runtime_id).await?;
+            let now = clock(db).await?;
+            require_activity(db, p, &r, &input.authority, &self.server, now).await?;
+            if a.digest != input.digest || a.owner_user_id != p.user_id {
+                return Err(Error::Unauthorized("approval_request_changed"));
+            }
+            if !live_request(db, &a, &self.server, now).await? {
+                return Err(Error::Conflict("approval_expired"));
+            }
+            Ok(a)
+        };
+        let mut a = self
+            .db
+            .read_transaction(async |db| checked(db, false).await)
+            .await?;
+        if a.decision.is_some() {
+            a = self.db.write_transaction(async |db| {
+                let a = checked(db, true).await?;
+                sql_query("UPDATE hagency_agent_v1.management_shared_approvals SET consumed=true WHERE id=$1 AND decision IS NOT NULL AND NOT consumed")
+                    .bind::<Text,_>(&a.id).execute(db).await?;
+                Ok(a)
+            }).await?;
+        }
+        Ok(
+            json!({"id":a.id,"digest":a.digest,"decision":a.decision,"ownerApproved":a.decision_by_owner,"decidedByMxid":a.decided_by_mxid}),
+        )
     }
 }
 

@@ -171,23 +171,8 @@ pub(super) async fn worked_out_end(
         .await?
         .reason)
 }
-/// Ends, as the budget poll ends them (`head_changed`), the messages of
-/// assignment `id` that v2 started and no work was given for, now that a
-/// budget applied to their Agent has retired v2: the end the chat status
-/// works out for them before the poll comes (read with the `endReason`
-/// `budget_applied`), one given back to the queue included, whose end is
-/// then logged as the poll logs it (`terminal`). Only where the status reads
-/// that end: none of the ends it reads first holds (its room binding gone,
-/// its 24 hours or its period over, from `period_start` on; its Agent
-/// stopped; its reservation fenced for good), and it still waits, or waits
-/// for allowance. `intake::expire` calls it after recording those ends.
-pub(in super::super) async fn end_retired_starts(
-    db: &mut AsyncPgConnection,
-    id: &str,
-    now: i64,
-    period_start: i64,
-) -> Result<()> {
-    let retired = sql_query("SELECT d.* FROM hagency_agent_v1.management_shared_intake q \
+
+pub(in super::super) const RETIRED_STARTS: &str = "SELECT d.* FROM hagency_agent_v1.management_shared_intake q \
         JOIN hagency_agent_v1.management_shared_demands d ON d.intake_id=q.id \
         JOIN hagency_agent_v1.management_shared_assignments a ON a.id=q.assignment_id \
         JOIN hagency_agent_v1.management_shared_controls c ON c.assignment_id=a.id \
@@ -204,7 +189,25 @@ pub(in super::super) async fn end_retired_starts(
             JOIN hagency_agent_v1.management_shared_work w ON w.id=p.work_id \
             WHERE p.assignment_id=q.assignment_id AND p.event_id=q.event_id) \
           AND NOT EXISTS(SELECT 1 FROM hagency_agent_v1.management_shared_budget_demand_terminals t WHERE t.demand_id=d.id) \
-        ORDER BY q.received_at_ms,q.id")
+        ORDER BY q.received_at_ms,q.id";
+
+/// Ends, as the budget poll ends them (`head_changed`), the messages of
+/// assignment `id` that v2 started and no work was given for, now that a
+/// budget applied to their Agent has retired v2: the end the chat status
+/// works out for them before the poll comes (read with the `endReason`
+/// `budget_applied`), one given back to the queue included, whose end is
+/// then logged as the poll logs it (`terminal`). Only where the status reads
+/// that end: none of the ends it reads first holds (its room binding gone,
+/// its 24 hours or its period over, from `period_start` on; its Agent
+/// stopped; its reservation fenced for good), and it still waits, or waits
+/// for allowance. `intake::expire` calls it after recording those ends.
+pub(in super::super) async fn end_retired_starts(
+    db: &mut AsyncPgConnection,
+    id: &str,
+    now: i64,
+    period_start: i64,
+) -> Result<()> {
+    let retired = sql_query(RETIRED_STARTS)
         .bind::<Text, _>(id)
         .bind::<BigInt, _>(now)
         .bind::<BigInt, _>(period_start)
@@ -477,8 +480,8 @@ impl DomainStore {
     ) -> Result<SharedBudgetDemandStatus> {
         key(id)?;
         self.db
-            .write_transaction(async |db: &mut AsyncPgConnection| {
-                Self::authorize(db, p, 0).await?;
+            .read_transaction(async |db: &mut AsyncPgConnection| {
+                Self::authorize_identity(db, p, 0).await?;
                 let d = load(db, id).await?;
                 let q = queued(db, &d.intake_id).await?;
                 let now = clock(db).await?;
@@ -497,8 +500,8 @@ impl DomainStore {
         input: SharedDemandWorkInput,
     ) -> Result<Option<SharedDemandWorkBinding>> {
         key(id)?;
-        self.db.write_transaction(async|db:&mut AsyncPgConnection|{
-            Self::authorize(db,p,0).await?;let row=sql_query("SELECT runtime_id,payload,digest FROM hagency_agent_v1.management_shared_work WHERE id=$1").bind::<Text,_>(id).get_result::<Started>(db).await.map_err(hidden)?;let r=runtime(db,&row.runtime_id).await?;owner(&original(db,&r).await?,p)?;WorkProtocol::Budget.check(&r)?;
+        self.db.read_transaction(async|db:&mut AsyncPgConnection|{
+            Self::authorize_identity(db,p,0).await?;let row=sql_query("SELECT runtime_id,payload,digest FROM hagency_agent_v1.management_shared_work WHERE id=$1").bind::<Text,_>(id).get_result::<Started>(db).await.map_err(hidden)?;let r=runtime(db,&row.runtime_id).await?;owner(&original(db,&r).await?,p)?;WorkProtocol::Budget.check(&r)?;
             if row.digest!=input.work_digest||r.digest!=input.runtime_command_digest{return Err(Error::Conflict("shared_work_changed"));}
             let did=sql_query("SELECT demand_id AS id FROM hagency_agent_v1.management_shared_budget_demand_bindings WHERE work_id=$1").bind::<Text,_>(id).get_result::<Id>(db).await.optional()?;let Some(did)=did else{return Ok(None)};let d=load(db,&did.id).await?;let q=queued(db,&d.intake_id).await?;
             Ok(Some(SharedDemandWorkBinding{offer:offer(&d,&q)?,demand_digest:d.digest.clone(),binding:binding(db,&d.id).await?.ok_or(Error::Conflict("shared_binding_missing"))?}))

@@ -83,7 +83,15 @@ impl Database {
 
     pub(crate) fn connect(url: &str, size: usize) -> diesel::QueryResult<Self> {
         Ok(Self {
-            runtime: hagency_db_runtime::Database::connect(url, size)?,
+            // Store policy must override even role/database defaults. Establish the
+            // ordinary values once per session, including after each pool reset.
+            runtime: hagency_db_runtime::Database::with_session_setup(
+                url,
+                size,
+                std::time::Duration::from_secs(5),
+                hagency_db_runtime::OPERATION_TIMEOUT,
+                "SET hagency.pool_chain_lifetime = 'off'; SET hagency.shared_demand_reoffers = 'off'; SET hagency.shared_release = ''",
+            )?,
             writer: Default::default(),
             pool_chain_lifetime: Arc::new(AtomicBool::new(false)),
             shared_demand_reoffers: Arc::new(AtomicBool::new(false)),
@@ -111,24 +119,17 @@ impl Database {
                 .with_connection(async move |db| {
                     let result =
                         horme::transaction(db, async move |conn: &mut AsyncPgConnection| {
-                            let on = |flag: &AtomicBool| {
-                                if flag.load(Ordering::Acquire) {
-                                    "on"
-                                } else {
-                                    "off"
-                                }
-                            };
-                            // The terms of a release are set by the
-                            // service for one fence it makes, and by
-                            // nothing else (migration 2026-12-01-000169).
-                            conn.batch_execute(&format!(
-                                "SET LOCAL hagency.pool_chain_lifetime = '{}';\
-                                 SET LOCAL hagency.shared_demand_reoffers = '{}';\
-                                 SET LOCAL hagency.shared_release = ''",
-                                on(&self.pool_chain_lifetime),
-                                on(&self.shared_demand_reoffers)
-                            ))
-                            .await?;
+                            let chain = self.pool_chain_lifetime.load(Ordering::Acquire);
+                            let reoffers = self.shared_demand_reoffers.load(Ordering::Acquire);
+                            if chain || reoffers {
+                                conn.batch_execute(&format!(
+                                    "SET LOCAL hagency.pool_chain_lifetime = '{}';\
+                                     SET LOCAL hagency.shared_demand_reoffers = '{}'",
+                                    if chain { "on" } else { "off" },
+                                    if reoffers { "on" } else { "off" },
+                                ))
+                                .await?;
+                            }
                             #[cfg(test)]
                             if let now @ 1.. = self.test_clock.load(Ordering::Acquire) {
                                 conn.batch_execute(&format!(
@@ -140,7 +141,7 @@ impl Database {
                             // What the database gave back to the queue, or
                             // could not, it notes only while the re-offer is
                             // on (migration 2026-12-01-000169).
-                            if self.shared_demand_reoffers.load(Ordering::Acquire) {
+                            if reoffers {
                                 for note in database_notes(conn).await? {
                                     after_commit(note);
                                 }
@@ -163,6 +164,24 @@ impl Database {
             outcome
         }))
     }
+    /// Multi-statement reads see identity, authority and data at one snapshot.
+    /// Identity helpers still take their usual row locks against revocation.
+    pub(crate) fn read_transaction<'a, 'conn, T, F>(
+        &'conn self,
+        callback: F,
+    ) -> std::pin::Pin<Box<dyn Future<Output = Result<T>> + Send + 'conn>>
+    where
+        for<'r> F: horme::TransactionCallback<&'r mut AsyncPgConnection, Result<T>> + Send + 'a,
+        T: Send + 'a,
+        'a: 'conn,
+    {
+        self.transaction(async move |db| {
+            db.batch_execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+                .await?;
+            callback(db).await
+        })
+    }
+
     /// Wait for the domain writer without occupying a PostgreSQL connection.
     /// Only the successful attempt consumes the callback, so writes are never replayed.
     pub(crate) fn write_transaction<'a, 'conn, T, F>(
@@ -695,25 +714,31 @@ mod tests {
         }
 
         let url = std::env::var("HAGENCY_AGENT_TEST_DATABASE_URL").unwrap();
-        let db = Database::connect(&url, 1).unwrap();
+        let mut url = url::Url::parse(&url).unwrap();
+        // PostgreSQL connection URIs use percent-encoded spaces in startup options.
+        let options = "options=-chagency.pool_chain_lifetime%3Don%20-chagency.shared_demand_reoffers%3Don%20-chagency.shared_release%3Dforeign";
+        let query = url
+            .query()
+            .map_or_else(|| options.to_owned(), |q| format!("{q}&{options}"));
+        url.set_query(Some(&query));
+        let db = Database::connect(url.as_str(), 1).unwrap();
         let clone = db.clone();
-        for (enabled, expected) in [(true, "on"), (false, "off"), (true, "on")] {
+        for (enabled, reoffers) in [(false, false), (true, false), (false, true), (false, false)] {
             db.set_pool_chain_lifetime(enabled);
-            // The re-offer has its own switch, set the other way here.
-            db.set_shared_demand_reoffers(!enabled);
+            db.set_shared_demand_reoffers(reoffers);
             let current = clone
                 .transaction(async |conn| {
                     Ok(diesel::sql_query(
                         "SELECT current_setting('hagency.pool_chain_lifetime', true)||'/'||\
-                         current_setting('hagency.shared_demand_reoffers', true) AS value",
+                         current_setting('hagency.shared_demand_reoffers', true)||'/'||current_setting('hagency.shared_release',true) AS value",
                     )
                     .get_result::<Setting>(conn)
                     .await?)
                 })
                 .await
                 .unwrap();
-            let other = if enabled { "off" } else { "on" };
-            assert_eq!(current.value, format!("{expected}/{other}"));
+            let on = |enabled| if enabled { "on" } else { "off" };
+            assert_eq!(current.value, format!("{}/{}/", on(enabled), on(reoffers)));
         }
     }
 

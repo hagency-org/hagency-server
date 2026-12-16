@@ -768,8 +768,8 @@ impl DomainStore {
     ) -> Result<Option<SharedExecutionStatus>> {
         enabled(policy)?;
         key(request)?;
-        self.db.write_transaction(async|db:&mut AsyncPgConnection| {
-            Self::authorize(db,p,0).await?;let request=super::super::row(db,request).await?;
+        self.db.read_transaction(async|db:&mut AsyncPgConnection| {
+            Self::authorize_identity(db,p,0).await?;let request=super::super::row(db,request).await?;
             super::super::visible(db,&request,p).await?;
             let id=sql_query("SELECT r.id FROM hagency_agent_v1.management_shared_runtimes r JOIN hagency_agent_v1.management_shared_assignments a ON a.id=r.assignment_id WHERE a.request_id=$1 AND NOT r.issuance_void ORDER BY coalesce((r.payload::jsonb->>'processAttempt')::bigint,1) DESC LIMIT 1").bind::<Text,_>(&request.id).get_result::<Id>(db).await.optional()?;
             let Some(id)=id else{return Ok(None)};let r=runtime(db,&id.id).await?;let now=clock(db).await?;

@@ -243,8 +243,8 @@ impl DomainStore {
         }
         let (m, requester) = {
             self.db
-                .write_transaction(async |db: &mut AsyncPgConnection| {
-                    Self::authorize(db, p, 0).await?;
+                .read_transaction(async |db: &mut AsyncPgConnection| {
+                    Self::authorize_identity(db, p, 0).await?;
                     let r = runtime(db, &a.runtime_command_id).await?;
                     protocol.check(&r)?;
                     require_budget_head(db, &r, &self.server).await?;
@@ -677,8 +677,8 @@ impl DomainStore {
         if !(1..=16).contains(&limit) {
             return Err(Error::Invalid("invalid_shared_work_query"));
         }
-        self.db.write_transaction(async|db:&mut AsyncPgConnection| {
-            Self::authorize(db,p,0).await?;
+        self.db.read_transaction(async|db:&mut AsyncPgConnection| {
+            Self::authorize_identity(db,p,0).await?;
             // Pool requests deliberately have no project. Keep legacy queries
             // project-only; opted-in readers receive explicit pool metadata.
             let mut rows = sql_query(
@@ -725,7 +725,7 @@ impl DomainStore {
         if !(1..=16).contains(&limit) {
             return Err(Error::Invalid("invalid_shared_work_query"));
         }
-        self.db.write_transaction(async|db:&mut AsyncPgConnection| {Self::authorize(db,p,0).await?;let request=super::super::super::row(db,request).await?;super::super::super::visible(db,&request,p).await?;
+        self.db.read_transaction(async|db:&mut AsyncPgConnection| {Self::authorize_identity(db,p,0).await?;let request=super::super::super::row(db,request).await?;super::super::super::visible(db,&request,p).await?;
             let mut rows=sql_query("SELECT w.* FROM hagency_agent_v1.management_shared_work w JOIN hagency_agent_v1.management_shared_runtimes r ON r.id=w.runtime_id JOIN hagency_agent_v1.management_shared_assignments a ON a.id=r.assignment_id WHERE a.request_id=$1 AND w.id>$2 ORDER BY w.id LIMIT $3").bind::<Text,_>(&request.id).bind::<Text,_>(input.after.as_deref().unwrap_or("")).bind::<BigInt,_>(i64::from(limit)+1).load::<WorkRow>(db).await?;
             let more=rows.len()>usize::from(limit);rows.truncate(usize::from(limit));let next_after=more.then(||rows.last().unwrap().id.clone());let mut items=Vec::new();
             for w in rows {let r=runtime(db,&w.runtime_id).await?;let c=command(&r,&self.server)?;let v=item(&w,&r)?;let reply=sql_query("SELECT state AS payload FROM hagency_agent_v1.management_shared_replies WHERE work_id=$1").bind::<Text,_>(&w.id).get_result::<Json>(db).await.optional()?;

@@ -76,7 +76,15 @@ async fn shared_intake_retains_without_process_after_natural_stop_and_exact_repl
             .await
             .unwrap();
     }
-    let page = rows(&f, &a).await;
+    let mut writer = AsyncPgConnection::establish(&f.url).await.unwrap();
+    writer
+        .batch_execute("BEGIN; SELECT pg_advisory_xact_lock(5210750088328904)")
+        .await
+        .unwrap();
+    let page = tokio::time::timeout(std::time::Duration::from_millis(500), rows(&f, &a))
+        .await
+        .expect("fresh intake history must not wait for the domain writer");
+    writer.batch_execute("ROLLBACK").await.unwrap();
     assert_eq!(page.items.len(), 1);
     assert_eq!(page.items[0].state, "pending");
     assert_eq!(page.items[0].received_at_ms, received);

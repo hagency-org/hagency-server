@@ -309,6 +309,25 @@ pub(super) async fn expire(db: &mut AsyncPgConnection, id: &str, now: i64) -> Re
     super::demands::budget::end_retired_starts(db, id, now, start.unwrap_or(0)).await?;
     Ok(start)
 }
+// Match the updates in expire, including budget ends and retired starts.
+async fn needs_expiry(db: &mut AsyncPgConnection, id: &str, now: i64) -> Result<bool> {
+    let start = readable_period_start(db, id, now).await?;
+    let retired = super::demands::budget::RETIRED_STARTS;
+    Ok(sql_query(format!("SELECT EXISTS(
+        SELECT 1 FROM hagency_agent_v1.management_shared_intake q
+        WHERE q.assignment_id=$1 AND q.state='pending' AND (
+            q.expires_at_ms<=$2 OR q.received_at_ms<$4
+            OR (q.room_binding_id IS NOT NULL AND NOT EXISTS(
+                SELECT 1 FROM hagency_agent_v1.shared_room_memberships m
+                WHERE m.binding_id=q.room_binding_id AND m.binding_generation=q.room_binding_generation))
+            OR EXISTS(SELECT 1 FROM hagency_agent_v1.management_shared_demands d
+                JOIN hagency_agent_v1.management_shared_budget_demand_terminals t ON t.demand_id=d.id
+                WHERE d.intake_id=q.id AND t.reason IN ('expired','head_changed'))
+        )) OR EXISTS({retired}) AS matched"))
+        .bind::<Text,_>(id).bind::<BigInt,_>(now).bind::<BigInt,_>(start.unwrap_or(0))
+        .bind::<Nullable<BigInt>,_>(start).get_result::<Flag>(db).await?.matched)
+}
+
 /// Names in a warning each message of assignment `id` that a stop ends
 /// although its Agent's calendar cannot be read: its period may have been
 /// over already, and the stop ends it as `explicit_stop`. Each is named by
@@ -374,8 +393,8 @@ impl DomainStore {
     ) -> Result<crate::management_shared_demand_types::SharedRunControlReadiness> {
         key(id)?;
         self.db
-            .write_transaction(async |db: &mut AsyncPgConnection| {
-                Self::authorize(db, p, 0).await?;
+            .read_transaction(async |db: &mut AsyncPgConnection| {
+                Self::authorize_identity(db, p, 0).await?;
                 let w = assignment(db, id).await?;
                 let (run, stop, _) = rights(db, p, &w).await?;
                 let control = control(db, id).await?.view();
@@ -408,8 +427,8 @@ impl DomainStore {
     pub async fn shared_run_control(&self, p: &Principal, id: &str) -> Result<SharedRunControl> {
         key(id)?;
         self.db
-            .write_transaction(async |db: &mut AsyncPgConnection| {
-                Self::authorize(db, p, 0).await?;
+            .read_transaction(async |db: &mut AsyncPgConnection| {
+                Self::authorize_identity(db, p, 0).await?;
                 let w = assignment(db, id).await?;
                 rights(db, p, &w).await?;
                 Ok(control(db, id).await?.view())
@@ -431,8 +450,8 @@ impl DomainStore {
             let m = {
                 let prepared = self
                     .db
-                    .write_transaction(async |db: &mut AsyncPgConnection| {
-                        Self::authorize(db, p, 0).await?;
+                    .read_transaction(async |db: &mut AsyncPgConnection| {
+                        Self::authorize_identity(db, p, 0).await?;
                         let w = assignment(db, id).await?;
                         let (start, ..) = rights(db, p, &w).await?;
                         if let Some(saved) = replay(db, p, id, &input, &digest).await? {
@@ -506,7 +525,52 @@ impl DomainStore {
         if let Some(after) = &q.after {
             key(after)?;
         }
-        self.db.write_transaction(async|db:&mut AsyncPgConnection|{Self::authorize(db,p,0).await?;let w=assignment(db,id).await?;rights(db,p,&w).await?;let now=clock(db).await?;expire(db,id,now).await?;let mut rows=sql_query("SELECT * FROM hagency_agent_v1.management_shared_intake WHERE assignment_id=$1 AND ($2::text IS NULL OR id>$2) ORDER BY id LIMIT 17").bind::<Text,_>(id).bind::<Nullable<Text>,_>(q.after.as_deref()).load::<Intake>(db).await?;let more=rows.len()>16;rows.truncate(16);let next_after=more.then(||rows.last().unwrap().id.clone());let reason=worker_protocol::assignment_reason(db,id,now).await?;Ok(SharedIntakePage{items:rows.into_iter().map(|row| {let mut item=row.view();if item.state=="pending" && reason.is_some(){item.state="blocked".into();item.reason=reason.clone();}item}).collect(),next_after})}).await
+        let authorize = async |db: &mut AsyncPgConnection| {
+            Self::authorize_identity(db, p, 0).await?;
+            let work = assignment(db, id).await?;
+            rights(db, p, &work).await?;
+            clock(db).await
+        };
+        let page = async |db: &mut AsyncPgConnection, now| {
+            let mut rows = sql_query("SELECT * FROM hagency_agent_v1.management_shared_intake WHERE assignment_id=$1 AND ($2::text IS NULL OR id>$2) ORDER BY id LIMIT 17")
+                .bind::<Text,_>(id).bind::<Nullable<Text>,_>(q.after.as_deref()).load::<Intake>(db).await?;
+            let more = rows.len() > 16;
+            rows.truncate(16);
+            let next_after = more.then(|| rows.last().unwrap().id.clone());
+            let reason = worker_protocol::assignment_reason(db, id, now).await?;
+            let items = rows
+                .into_iter()
+                .map(|row| {
+                    let mut item = row.view();
+                    if item.state == "pending" && reason.is_some() {
+                        item.state = "blocked".into();
+                        item.reason = reason.clone();
+                    }
+                    item
+                })
+                .collect();
+            Ok(SharedIntakePage { items, next_after })
+        };
+        let fresh = self
+            .db
+            .read_transaction(async |db| {
+                let now = authorize(db).await?;
+                if needs_expiry(db, id, now).await? {
+                    return Ok(None);
+                }
+                page(db, now).await.map(Some)
+            })
+            .await?;
+        if let Some(page) = fresh {
+            return Ok(page);
+        }
+        self.db
+            .write_transaction(async |db| {
+                let now = authorize(db).await?;
+                expire(db, id, now).await?;
+                page(db, now).await
+            })
+            .await
     }
     pub(crate) async fn retain_shared_event(
         &self,
