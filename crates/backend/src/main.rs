@@ -22,6 +22,9 @@ use tracing_subscriber::util::SubscriberInitExt;
 struct Args {
     #[arg(short, long, default_value = "config/dev/hagency.toml")]
     config: PathBuf,
+    /// Emit one JSON object per log event. RUST_LOG still controls which events are emitted.
+    #[arg(long)]
+    json_logs: bool,
     #[arg(long)]
     check_config: bool,
     #[arg(long)]
@@ -44,6 +47,36 @@ fn main() -> anyhow::Result<()> {
         .build()?
         .block_on(run())
 }
+// An explicit MXID stays authoritative even when its account has not been
+// provisioned yet. A failed diagnostic must never change the policy.
+async fn check_management_account(pasion: &hagency_server::PasionServer, administrator: &str) {
+    use pasion_data::{RepositoryAccess, RepositoryFactory};
+
+    // ManagementPolicy has already validated this as a local MXID.
+    let Some((username, _)) = administrator
+        .strip_prefix('@')
+        .and_then(|id| id.split_once(':'))
+    else {
+        return;
+    };
+    let lookup = async {
+        let mut repo = pasion.state().repository_factory.create().await?;
+        let user = repo.user().find_by_username(username).await?;
+        Ok::<_, anyhow::Error>(user.is_some_and(|u| u.username == username))
+    };
+    match tokio::time::timeout(Duration::from_secs(5), lookup).await {
+        Ok(Ok(true)) => {}
+        Ok(Ok(false)) => tracing::warn!(
+            administrator,
+            "configured management administrator has no matching Pasion account"
+        ),
+        Ok(Err(_)) | Err(_) => tracing::warn!(
+            administrator,
+            "could not verify the management administrator in Pasion"
+        ),
+    }
+}
+
 async fn run() -> anyhow::Result<()> {
     let args = Args::parse();
     if args.list_config_files {
@@ -82,8 +115,14 @@ async fn run() -> anyhow::Result<()> {
     }
     let filter =
         tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into());
+    let log_layer = tracing_subscriber::fmt::layer();
+    let log_layer = if args.json_logs {
+        log_layer.json().boxed()
+    } else {
+        log_layer.boxed()
+    };
     tracing_subscriber::registry()
-        .with(tracing_subscriber::fmt::layer().with_filter(filter))
+        .with(log_layer.with_filter(filter))
         .with(palpo::logging::capture_layer())
         .init();
     rustls::crypto::aws_lc_rs::default_provider()
@@ -136,10 +175,16 @@ async fn run() -> anyhow::Result<()> {
         }
     }
     // The new user/device domain uses its own schema and never imports Fleet state.
-    let mut agent_service = if conf.pasion.as_ref().is_some_and(|p| p.delegate_matrix_auth) {
+    let database = conf
+        .pasion
+        .as_ref()
+        .filter(|p| p.delegate_matrix_auth)
+        .map(|_| hagency_agent_service::AgentDatabase::connect(&conf.database_url))
+        .transpose()?;
+    let mut agent_service = if let Some(database) = &database {
         let issuer = conf.public_origin.join("auth/")?;
-        let agent_store = hagency_agent_service::store::Store::open(
-            &conf.database_url,
+        let agent_store = hagency_agent_service::store::Store::open_shared(
+            database,
             conf.matrix.server_name.as_str(),
             issuer.as_str(),
         )
@@ -154,18 +199,33 @@ async fn run() -> anyhow::Result<()> {
                 .clone()
                 .ok_or_else(|| anyhow::anyhow!("missing Pasion introspection credential"))?,
             conf.matrix.server_name.to_string(),
-        )?;
-        Some(hagency_agent_service::api::App::new(
+        )?
+        .with_authorization_window(conf.identity_window_ms()?)?;
+        let app = hagency_agent_service::api::App::new(
             agent_store,
             verifier,
             conf.public_origin.clone(),
             issuer,
             conf.matrix.server_name.to_string(),
-        ))
+        );
+        // Session creation and renewal introspect through the embedded Pasion.
+        Some(match &pasion {
+            Some(pasion) => {
+                let app = app.with_readiness_check(
+                    "pasion",
+                    hagency_server::pasion::readiness_check(pasion),
+                );
+                match pasion.queue_health() {
+                    Some(queue) => app.with_pasion_queue_health(move || queue.is_healthy()),
+                    None => app,
+                }
+            }
+            None => app,
+        })
     } else {
         None
     };
-    let mut agent_inbox = if agent_service.is_some() {
+    let mut agent_inbox = if let Some(database) = &database {
         let registration = hagency_server::agent_appservice::prepare(&conf).await?;
         if let Some(app) = agent_service.take() {
             agent_service = Some(app.with_matrix_client(
@@ -177,8 +237,8 @@ async fn run() -> anyhow::Result<()> {
             ));
         }
         Some(
-            hagency_agent_service::appservice::Inbox::open(
-                &conf.database_url,
+            hagency_agent_service::appservice::Inbox::open_shared(
+                database,
                 registration.hs_token.clone(),
             )
             .await?
@@ -191,18 +251,28 @@ async fn run() -> anyhow::Result<()> {
     } else {
         None
     };
-    if let Some(app) = agent_service.take() {
-        let domain = hagency_agent_service::domain::DomainStore::open(
-            &conf.database_url,
+    let mut space_kind = None;
+    if let (Some(app), Some(database)) = (agent_service.take(), &database) {
+        let domain = hagency_agent_service::domain::DomainStore::open_shared(
+            database,
             conf.matrix.server_name.as_str(),
             "_hagency_",
         )
         .await?;
+        space_kind = Some(hagency_server::space_kind::router(
+            domain.clone(),
+            conf.public_origin.clone(),
+        ));
         let read = hagency_server::matrix_state::shared_reader();
         let gateway = hagency_agent_service::gateway::Gateway::new_shared(
             read,
             format!("@_hagency_service:{}", conf.matrix.server_name),
-        );
+        )
+        .with_joined_rooms(Arc::new(|actor, spaces| {
+            Box::pin(hagency_server::matrix_state::joined_project_spaces(
+                actor, spaces,
+            ))
+        }));
         if let Some(inbox) = agent_inbox.take() {
             let known_domain = domain.clone();
             let service_mxid = format!("@_hagency_service:{}", conf.matrix.server_name);
@@ -218,35 +288,45 @@ async fn run() -> anyhow::Result<()> {
                 })
             })));
         }
-        let transport = hagency_agent_service::transport::TransportStore::open(
-            &conf.database_url,
+        let transport = hagency_agent_service::transport::TransportStore::open_shared(
+            database,
             hagency_agent_service::transport::Limits {
                 event_ttl_ms: conf.queue.event_ttl_ms,
                 worker_lease_ms: conf.queue.lease_ms,
                 ..Default::default()
             },
         )
-        .await?
-        .with_encrypted_delivery(conf.personal_encrypted_delivery);
+        .await?;
         let mut app = app
             .with_domain(domain, gateway)
             .with_transport(transport)
             .with_project_board_enabled(conf.project_board_enabled);
         let management = &conf.management;
         if management.enabled.unwrap_or(true) {
+            let pasion = pasion
+                .as_ref()
+                .ok_or_else(|| anyhow::anyhow!("agent service requires Pasion"))?;
             let policy = match &management.administrator {
                 Some(administrator) => {
-                    hagency_agent_service::management_types::ManagementPolicy::new(
+                    let policy = hagency_agent_service::management_types::ManagementPolicy::new(
                         administrator.clone(),
                         conf.matrix.server_name.as_str(),
-                    )?
+                    )?;
+                    check_management_account(pasion, administrator).await;
+                    policy
                 }
-                None => hagency_server::pasion::management_policy(
-                    pasion
-                        .as_ref()
-                        .ok_or_else(|| anyhow::anyhow!("agent service requires Pasion"))?,
-                    conf.matrix.server_name.to_string(),
-                ),
+                None => {
+                    if let Some(username) = &args.bootstrap_admin {
+                        tracing::info!(
+                            username,
+                            "bootstrap account has Hagency management access through its Pasion administrator role"
+                        );
+                    }
+                    hagency_server::pasion::management_policy(
+                        pasion,
+                        conf.matrix.server_name.to_string(),
+                    )
+                }
             };
             app = app.with_management(
                 policy
@@ -266,7 +346,8 @@ async fn run() -> anyhow::Result<()> {
                     .with_shared_thread_context(management.enable_shared_thread_context)
                     .with_agent_budget_deltas(management.enable_agent_budget_deltas)
                     .with_shared_budget_execution(management.enable_shared_budget_execution)
-                    .with_pool_grant_succession(management.enable_pool_grant_succession),
+                    .with_pool_grant_succession(management.enable_pool_grant_succession)
+                    .with_shared_demand_reoffers(management.enable_shared_demand_reoffers),
             );
         }
         if let Some(gitfab) = &conf.gitfab
@@ -345,6 +426,10 @@ async fn run() -> anyhow::Result<()> {
     }
     matrix_router = matrix_router.push(matrix.router());
     let mut router = Router::new();
+    // The agent service below handles all other /hagency/api/v1 paths.
+    if let Some(kind) = space_kind {
+        router = router.push(kind);
+    }
     if let Some(service) = &agent_service {
         router = router.push(service.router());
         if let Some(board) = service.gitfab_board_router() {
@@ -381,16 +466,13 @@ async fn run() -> anyhow::Result<()> {
                         &conf.pasion.as_ref().unwrap().resources()?,
                         Some(hagency_server::pasion::MOUNT),
                     )
-                    .hoop(hagency_server::pasion::transport_peer),
+                    .hoop(hagency_server::pasion::TransportPeer::from_config(&conf)?),
             )
             .push(router);
     }
-    let mut service = matrix.service(router);
-    // Append would run inside embedded CORS; merge Vary after CORS completes.
-    service.hoops.insert(
-        0,
-        std::sync::Arc::new(hagency_server::frontend::frontend_vary),
-    );
+    // The outer middleware merges Vary after embedded CORS completes.
+    let service = matrix
+        .configure_service(Service::new(router).hoop(hagency_server::frontend::frontend_vary));
     let identity_worker = agent_service
         .as_ref()
         .zip(agent_inbox.as_ref())

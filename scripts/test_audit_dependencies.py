@@ -32,6 +32,13 @@ class DependencyPolicyTests(unittest.TestCase):
         report["warnings"]["unsound"] = [{"advisory": {"id": "RUSTSEC-2026-NEW"}, "package": {"name": "other", "version": "1.0.0"}}]
         self.assertTrue(self.check(report=report))
 
+    def test_yanked_package_without_advisory_names_the_blocked_version(self):
+        self.report["warnings"]["yanked"] = [{
+            "advisory": None, "package": {"name": "pin-project-lite", "version": "0.2.17"}
+        }]
+        with self.assertRaisesRegex(ValueError, r"yanked dependency: pin-project-lite 0\.2\.17"):
+            self.check()
+
     def test_same_id_on_new_version_requires_review(self):
         report = copy.deepcopy(self.report)
         report["vulnerabilities"]["list"][0]["package"]["version"] = "0.5.6"

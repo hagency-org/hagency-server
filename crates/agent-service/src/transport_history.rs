@@ -130,25 +130,8 @@ pub(super) async fn snapshot(
     .get_result::<Flag>(db)
     .await
     .map_err(unauthorized)?;
-    #[derive(diesel::QueryableByName)]
-    struct Cached {
-        #[diesel(sql_type=BigInt)]
-        count: i64,
-        #[diesel(sql_type=Text)]
-        digest: String,
-    }
-    if let Some(cached) = sql_query(
-        "SELECT count,digest FROM hagency_agent_v1.execution_history_snapshots WHERE agent_id=$1",
-    )
-    .bind::<Text, _>(agent)
-    .get_result::<Cached>(db)
-    .await
-    .optional()?
-    {
-        return Ok(ExecutionHistorySnapshot {
-            count: cached.count as u64,
-            digest: cached.digest,
-        });
+    if let Some(cached) = cached_snapshot(db, p, agent).await? {
+        return Ok(cached);
     }
     let mut digest = Sha256::new();
     digest.update(b"hagency-started-executions-v1\n");
@@ -180,6 +163,33 @@ pub(super) async fn snapshot(
     sql_query("INSERT INTO hagency_agent_v1.execution_history_snapshots VALUES($1,$2,$3) ON CONFLICT(agent_id) DO UPDATE SET count=excluded.count,digest=excluded.digest").bind::<Text,_>(agent).bind::<BigInt,_>(count as i64).bind::<Text,_>(&snapshot.digest).execute(db).await?;
     Ok(snapshot)
 }
+// Hold the cache row through pagination. Execution starts invalidate this row
+// in the same transaction, so the page and digest describe the same history.
+async fn cached_snapshot(
+    db: &mut AsyncPgConnection,
+    p: &Principal,
+    agent: &str,
+) -> Result<Option<ExecutionHistorySnapshot>> {
+    #[derive(diesel::QueryableByName)]
+    struct Cached {
+        #[diesel(sql_type=BigInt)]
+        count: i64,
+        #[diesel(sql_type=Text)]
+        digest: String,
+    }
+    let cached = sql_query(
+        "SELECT c.count,c.digest FROM hagency_agent_v1.execution_history_snapshots c JOIN hagency_agent_v1.agents a ON a.id=c.agent_id WHERE c.agent_id=$1 AND a.owner_user_id=$2 FOR SHARE OF c",
+    )
+    .bind::<Text, _>(agent)
+    .bind::<Text, _>(&p.user_id)
+    .get_result::<Cached>(db)
+    .await
+    .optional()?;
+    Ok(cached.map(|row| ExecutionHistorySnapshot {
+        count: row.count as u64,
+        digest: row.digest,
+    }))
+}
 impl TransportStore {
     /// Owner/device-authenticated history across ALL bindings, including retired
     /// Rooms. Cursor pages require the original immutable snapshot witness.
@@ -201,18 +211,64 @@ impl TransportStore {
         if let Some(expected) = expected {
             expected.validate()?;
         }
-        self.db.write_transaction(async |db:&mut AsyncPgConnection| {
-            Self::authenticate(db,p,now).await?;
-            let current=snapshot(db,p,agent).await?;
-            if expected.is_some_and(|value|value!=&current){return Err(Error::Conflict("execution_history_changed"));}
-            let mut rows=sql_query("SELECT id,execution_id,binding_id,agent_id,event_id,room_id,requester_mxid,thread_root,binding_generation,dispatch_epoch,dispatch_device_id,body FROM hagency_agent_v1.owner_events WHERE agent_id=$1 AND owner_user_id=$2 AND execution_id IS NOT NULL AND id COLLATE \"C\">$3 COLLATE \"C\" ORDER BY id COLLATE \"C\" LIMIT 129")
+        let cached = self
+            .db
+            .transaction(async |db: &mut AsyncPgConnection| {
+                Self::authenticate_device(db, p, now).await?;
+                let Some(current) = cached_snapshot(db, p, agent).await? else {
+                    return Ok(None);
+                };
+                Self::history_page(db, p, agent, cursor, expected, current, now)
+                    .await
+                    .map(Some)
+            })
+            .await?;
+        if let Some(page) = cached {
+            return Ok(page);
+        }
+        self.db
+            .write_transaction(async |db: &mut AsyncPgConnection| {
+                Self::authenticate(db, p, now).await?;
+                let current = snapshot(db, p, agent).await?;
+                Self::history_page(db, p, agent, cursor, expected, current, now).await
+            })
+            .await
+    }
+
+    async fn history_page(
+        db: &mut AsyncPgConnection,
+        p: &Principal,
+        agent: &str,
+        cursor: Option<&str>,
+        expected: Option<&ExecutionHistorySnapshot>,
+        current: ExecutionHistorySnapshot,
+        now: i64,
+    ) -> Result<ExecutionHistoryPage> {
+        if expected.is_some_and(|value| value != &current) {
+            return Err(Error::Conflict("execution_history_changed"));
+        }
+        let mut rows=sql_query("SELECT id,execution_id,binding_id,agent_id,event_id,room_id,requester_mxid,thread_root,binding_generation,dispatch_epoch,dispatch_device_id,body FROM hagency_agent_v1.owner_events WHERE agent_id=$1 AND owner_user_id=$2 AND execution_id IS NOT NULL AND id COLLATE \"C\">$3 COLLATE \"C\" ORDER BY id COLLATE \"C\" LIMIT 129")
                 .bind::<Text,_>(agent).bind::<Text,_>(&p.user_id).bind::<Text,_>(cursor.unwrap_or("")).load::<HistoryRow>(db).await?;
-            let more=rows.len()>128;if more {rows.pop();}
-            let next_cursor=if more {rows.last().map(|row|row.id.clone())}else{None};
-            let executions=rows.into_iter().map(HistoryRow::metadata).collect::<Result<Vec<_>>>()?;
-            Self::authenticate(db,p,now).await?;
-            Ok(ExecutionHistoryPage{agent_id:agent.into(),snapshot:current,executions,next_cursor})
-        }).await
+        let more = rows.len() > 128;
+        if more {
+            rows.pop();
+        }
+        let next_cursor = if more {
+            rows.last().map(|row| row.id.clone())
+        } else {
+            None
+        };
+        let executions = rows
+            .into_iter()
+            .map(HistoryRow::metadata)
+            .collect::<Result<Vec<_>>>()?;
+        Self::authenticate_device(db, p, now).await?;
+        Ok(ExecutionHistoryPage {
+            agent_id: agent.into(),
+            snapshot: current,
+            executions,
+            next_cursor,
+        })
     }
     #[cfg(test)]
     pub(crate) async fn acquire_for_test(

@@ -52,3 +52,27 @@ fn App() -> Element {
         router::AppRouter {}
     }
 }
+
+#[test]
+fn provider_dialog_layout_utilities_are_in_the_embedded_stylesheet() {
+    // RSX class names are not compiled into CSS. Check whole selectors so
+    // e.g. the negative offset .-right-1 cannot satisfy .right-1.
+    let css = include_str!("style.css");
+    for selector in [
+        r".max-h-\[90vh\]",
+        ".overflow-y-auto",
+        ".shrink-0",
+        ".grid-cols-1",
+        r".sm\:grid-cols-2",
+        r".sm\:col-span-2",
+        ".right-1",
+        ".top-1",
+        ".pr-11",
+    ] {
+        let rule = format!("{selector} {{");
+        assert!(
+            css.lines().any(|line| line.trim_start().starts_with(&rule)),
+            "missing provider dialog rule {selector}"
+        );
+    }
+}

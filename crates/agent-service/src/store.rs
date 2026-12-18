@@ -1,3 +1,4 @@
+use crate::identity::{DEFAULT_AUTHORIZATION_WINDOW_MS, MAX_AUTHORIZATION_WINDOW_MS};
 use crate::{Error, Result, entity_id, hash, identity::Identity, key, secret_token};
 use diesel::{BoolExpressionMethods, ExpressionMethods, QueryDsl, SelectableHelper};
 use diesel::{
@@ -54,6 +55,10 @@ pub struct SessionGrant {
     pub user_id: String,
     pub mxid: String,
     pub valid_until_ms: i64,
+    /// The server's time, read on the process clock that counted
+    /// `valid_until_ms` and after it, so that a host can count the end from
+    /// its request without the `Date` header (design rule 5).
+    pub observed_at_ms: i64,
 }
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -77,6 +82,13 @@ struct Device {
     id: String,
     #[diesel(sql_type=BigInt)]
     generation: i64,
+}
+/// The window a session follows for the activity leases issued to its
+/// device, if its client follows one: never under the default, and never
+/// over the longest window a server grants. `None` is a client that checks
+/// each lease against thirty seconds.
+fn activity_window(ms: Option<i64>) -> Option<i64> {
+    ms.map(|ms| ms.clamp(DEFAULT_AUTHORIZATION_WINDOW_MS, MAX_AUTHORIZATION_WINDOW_MS))
 }
 impl Store {
     /// Explicit, one-way rename of this deployment's embedded auth mount.
@@ -151,16 +163,42 @@ impl Store {
     }
 
     pub async fn open(url: &str, server: &str, issuer: &str) -> Result<Self> {
+        Self::open_shared(&crate::AgentDatabase::connect(url)?, server, issuer).await
+    }
+    pub async fn open_shared(
+        database: &crate::AgentDatabase,
+        server: &str,
+        issuer: &str,
+    ) -> Result<Self> {
+        let url = database.url.as_str();
         let db = AsyncPgConnection::establish(url)
             .await
             .map_err(|_| Error::Unavailable("database_unavailable"))?;
         crate::migrations::identity(db, server, issuer).await?;
         Ok(Self {
-            db: Arc::new(crate::database::Database::business(url)?),
+            db: Arc::new(database.store_pool()),
             issuer: issuer.into(),
         })
     }
+    /// One pooled `SELECT 1` for readiness; reads no table.
+    pub async fn ping(&self) -> Result<()> {
+        self.db
+            .with_readonly_connection(async |db| Ok(db.batch_execute("SELECT 1").await?))
+            .await
+    }
     pub async fn sign_in(&self, identity: Identity, now: i64) -> Result<SessionGrant> {
+        self.sign_in_with_window(identity, None, now).await
+    }
+    /// `sign_in` for a client that follows its authorization window:
+    /// `activity_window_ms` is the window it was granted, and an activity
+    /// lease issued to its device lasts that long instead of thirty seconds.
+    pub async fn sign_in_with_window(
+        &self,
+        identity: Identity,
+        activity_window_ms: Option<i64>,
+        now: i64,
+    ) -> Result<SessionGrant> {
+        let activity_window_ms = activity_window(activity_window_ms);
         if identity.issuer != self.issuer || identity.valid_until_ms <= now {
             return Err(Error::Unauthorized("authentication_required"));
         }
@@ -244,6 +282,7 @@ impl Store {
                             q::token_hash.eq(&params.2),
                             q::client_id.eq(&params.3),
                             q::valid_until_ms.eq(&params.4),
+                            q::activity_window_ms.eq(activity_window_ms),
                         ))
                         .execute(db)
                         .await
@@ -253,6 +292,7 @@ impl Store {
                     user_id,
                     mxid: identity.mxid,
                     valid_until_ms: identity.valid_until_ms,
+                    observed_at_ms: crate::api::now_ms(),
                 })
             })
             .await
@@ -303,16 +343,38 @@ impl Store {
         now: i64,
         device: bool,
     ) -> Result<Principal> {
+        if credential.len() != 64 {
+            return Err(Error::Unauthorized("authentication_required"));
+        }
+        // The identity snapshot is one SELECT. Operations that mutate state still
+        // revalidate it in their own transaction before making a change.
         self.db
-            .transaction(async |db| {
-                // Read-only identity snapshot: every operational Domain/Transport call
-                // revalidates it under its own transaction lock. Autocommit row locks here
-                // can invert owner/session ordering against configuration publication.
-                Self::principal(&mut *db, credential, now, device, false).await
+            .with_readonly_connection(async |db| {
+                match Self::principal(db, credential, now, device, false).await {
+                    // A completed credential rejection can reuse the connection.
+                    Err(Error::Database(error)) => Err(error),
+                    outcome => Ok(outcome),
+                }
             })
-            .await
+            .await?
     }
     pub async fn renew(&self, credential: &str, identity: Identity, now: i64) -> Result<i64> {
+        self.renew_with_window(credential, identity, None, now)
+            .await
+    }
+    /// `renew` for a client that follows its authorization window. Each
+    /// renewal says so again, so a session keeps the longer window only while
+    /// the client that holds it checks against it: an older client that takes
+    /// the session over is back at thirty seconds at its first renewal. A
+    /// lease already issued is not cut by that (`activity_until`).
+    pub async fn renew_with_window(
+        &self,
+        credential: &str,
+        identity: Identity,
+        activity_window_ms: Option<i64>,
+        now: i64,
+    ) -> Result<i64> {
+        let activity_window_ms = activity_window(activity_window_ms);
         if identity.issuer != self.issuer || identity.valid_until_ms <= now {
             return Err(Error::Unauthorized("authentication_required"));
         }
@@ -321,7 +383,7 @@ impl Store {
             stage = "session_renew_lock",
             "Waiting for owner renewal connection"
         );
-        crate::database::retry_crypto_write(|| self.db.write_transaction(async |db| {
+        self.db.write_transaction(async |db| {
 
         tracing::debug!(
             stage = "session_renew_lock",
@@ -350,17 +412,41 @@ impl Store {
                 if identity.valid_until_ms <= crate::api::now_ms() {
                     return Err(Error::Unauthorized("authorization_expired"));
                 }
-                {
-                    use crate::schema::agent_tables::sessions as q;
-                    let params = (identity.valid_until_ms, &p.session_id);
-                    diesel::update(q::table)
-                        .filter((q::id).eq(&params.1))
-                        .set((q::valid_until_ms.eq(&params.0),))
-                        .execute(db)
-                        .await
-                }?;
-                Ok(identity.valid_until_ms)
-        })).await
+                // A renewal only ever lengthens a session. A proof that ends
+                // sooner than one already accepted (an older access token
+                // arriving late, a window the host lowered, a clock set back)
+                // withdraws nothing: the session keeps the end it has and runs
+                // out by itself. Ending a session early is `sign_out`.
+                #[derive(diesel::QueryableByName)]
+                struct Kept {
+                    #[diesel(sql_type = BigInt)]
+                    valid_until_ms: i64,
+                }
+                // The window is not merged that way: it is what the client
+                // that renews now says. It may follow a shorter window than
+                // before, or none (an older client took the session over).
+                // What that does to a lease in hand is `activity_until`'s.
+                let kept = sql_query(
+                    "UPDATE hagency_agent_v1.sessions \
+                     SET valid_until_ms=GREATEST(valid_until_ms,$1),activity_window_ms=$3 \
+                     WHERE id=$2 RETURNING valid_until_ms",
+                )
+                .bind::<BigInt, _>(identity.valid_until_ms)
+                .bind::<Text, _>(&p.session_id)
+                .bind::<Nullable<BigInt>, _>(activity_window_ms)
+                .get_result::<Kept>(db)
+                .await?;
+                if kept.valid_until_ms > identity.valid_until_ms {
+                    // So that an operator sees why a session outlives the
+                    // proof it was last renewed with.
+                    tracing::info!(
+                        stage = "session_renew_kept_end",
+                        kept_beyond_proof_ms = kept.valid_until_ms - identity.valid_until_ms,
+                        "Session renewal kept a later end than its proof sets"
+                    );
+                }
+                Ok(kept.valid_until_ms)
+        }).await
     }
     pub async fn register_device(
         &self,
@@ -375,7 +461,7 @@ impl Store {
         {
             return Err(Error::Invalid("invalid_device_name"));
         }
-        crate::database::retry_crypto_write(|| self.db.write_transaction(async |db: &mut AsyncPgConnection| {
+        self.db.write_transaction(async |db: &mut AsyncPgConnection| {
 
             let p=Self::principal(db,credential,now,false,true).await?;
             let device_token=secret_token();
@@ -383,46 +469,40 @@ impl Store {
             let device=sql_query("INSERT INTO hagency_agent_v1.devices(id,user_id,installation_id,name,session_id,token_hash,generation) VALUES($1,$2,$3,$4,$5,$6,1) ON CONFLICT(user_id,installation_id) DO UPDATE SET name=EXCLUDED.name,session_id=EXCLUDED.session_id,token_hash=EXCLUDED.token_hash,generation=hagency_agent_v1.devices.generation+1,revoked=false RETURNING id,generation")
                 .bind::<Text,_>(format!("dev_{}",entity_id()?)).bind::<Text,_>(&p.user_id).bind::<Text,_>(&request.installation_id).bind::<Text,_>(request.name.trim()).bind::<Text,_>(&p.session_id).bind::<Text,_>(hash(&device_token)).get_result::<Device>(db).await?;
             Ok(DeviceGrant {device_id:device.id,token:device_token,generation:device.generation,valid_until_ms:p.valid_until_ms})
-        })).await
+        }).await
     }
     pub async fn revoke_device(&self, credential: &str, id: &str, now: i64) -> Result<()> {
         key(id)?;
-        crate::database::retry_crypto_write(|| {
-            self.db
-                .write_transaction(async |db: &mut AsyncPgConnection| {
-                    let p = Self::principal(db, credential, now, false, true).await?;
-                    let changed = {
-                        use crate::schema::agent_tables::devices as q;
-                        let params = (id, &p.user_id);
-                        diesel::update(q::table)
-                            .filter(((q::id).eq(&params.0)).and((q::user_id).eq(&params.1)))
-                            .set((q::revoked.eq(true), q::generation.eq(q::generation + 1)))
-                            .execute(db)
-                            .await
-                    }?;
-                    if changed != 1 {
-                        return Err(Error::Unauthorized("device_not_owned"));
-                    }
-                    Ok(())
-                })
-        })
-        .await
+        self.db
+            .write_transaction(async |db: &mut AsyncPgConnection| {
+                let p = Self::principal(db, credential, now, false, true).await?;
+                let changed = {
+                    use crate::schema::agent_tables::devices as q;
+                    let params = (id, &p.user_id);
+                    diesel::update(q::table)
+                        .filter(((q::id).eq(&params.0)).and((q::user_id).eq(&params.1)))
+                        .set((q::revoked.eq(true), q::generation.eq(q::generation + 1)))
+                        .execute(db)
+                        .await
+                }?;
+                if changed != 1 {
+                    return Err(Error::Unauthorized("device_not_owned"));
+                }
+                Ok(())
+            })
+            .await
     }
     pub async fn sign_out(&self, credential: &str) -> Result<()> {
         // Idempotent even after expiry; revocation closes every device attached to this session.
-        crate::database::retry_crypto_write(|| {
-            self.db
-                .write_transaction(async |db: &mut AsyncPgConnection| {
-                    sql_query(
-                        "UPDATE hagency_agent_v1.sessions SET revoked=true WHERE token_hash=$1",
-                    )
+        self.db
+            .write_transaction(async |db: &mut AsyncPgConnection| {
+                sql_query("UPDATE hagency_agent_v1.sessions SET revoked=true WHERE token_hash=$1")
                     .bind::<Text, _>(hash(credential))
                     .execute(db)
                     .await?;
-                    Ok(())
-                })
-        })
-        .await
+                Ok(())
+            })
+            .await
     }
 }
 
@@ -572,6 +652,18 @@ mod tests {
             .unwrap();
         crate::assert_entity_id(&s.user_id, "usr_");
         crate::assert_entity_id(&device.device_id, "dev_");
+        let checkouts = store.db.checkout_count();
+        assert!(matches!(
+            store.authenticate("short", base, false).await,
+            Err(Error::Unauthorized("authentication_required"))
+        ));
+        assert_eq!(store.db.checkout_count(), checkouts);
+        let connections = store.db.status().size;
+        assert!(matches!(
+            store.authenticate(&secret_token(), base, false).await,
+            Err(Error::Unauthorized("authorization_expired"))
+        ));
+        assert_eq!(store.db.status().size, connections);
         let principal = store
             .authenticate(&s.token, base + 10_000, false)
             .await

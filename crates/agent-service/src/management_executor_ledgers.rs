@@ -198,7 +198,7 @@ async fn sweep(
 
     // An Agent intent can only be bound to this device through one of its
     // grants, so the fences above reached all of them. This makes it certain.
-    sql_query("UPDATE hagency_agent_v1.management_agent_intents SET state='fenced' WHERE executor_owner_user_id=$1 AND executor_device_id=$2 AND state<>'fenced'")
+    sql_query(fence_source("ledger_replaced") + "UPDATE hagency_agent_v1.management_agent_intents SET state='fenced' FROM fence_source WHERE executor_owner_user_id=$1 AND executor_device_id=$2 AND state<>'fenced'")
         .bind::<Text, _>(owner)
         .bind::<Text, _>(device)
         .execute(db)
@@ -207,6 +207,17 @@ async fn sweep(
     // A fenced process normally stops when the device reports it stopped. This
     // device will not report on the earlier database's processes again.
     let processes = sql_query("UPDATE hagency_agent_v1.management_shared_runtimes SET state='stopped',permanent_fence=true,activity_until_ms=0 WHERE state<>'stopped' AND assignment_id IN (SELECT id FROM hagency_agent_v1.management_shared_assignments WHERE executor_owner_user_id=$1 AND executor_device_id=$2)")
+        .bind::<Text, _>(owner)
+        .bind::<Text, _>(device)
+        .execute(db)
+        .await?;
+    // Their Agents are fenced for good, so a message still waiting for one
+    // of them can never run. It ends now, as a message that arrives after
+    // this does (`assignment_authority_changed`), and its sender reads that
+    // at once instead of a wait until the message's time is over. A message
+    // given to a process ended with that process above, and one the budget
+    // queue ended keeps that end (an older server left its intake waiting).
+    sql_query("UPDATE hagency_agent_v1.management_shared_intake q SET state='blocked',reason='assignment_authority_changed' WHERE q.state='pending' AND q.assignment_id IN (SELECT id FROM hagency_agent_v1.management_shared_assignments WHERE executor_owner_user_id=$1 AND executor_device_id=$2) AND NOT EXISTS(SELECT 1 FROM hagency_agent_v1.management_shared_demands d JOIN hagency_agent_v1.management_shared_budget_demand_terminals t ON t.demand_id=d.id WHERE d.intake_id=q.id)")
         .bind::<Text, _>(owner)
         .bind::<Text, _>(device)
         .execute(db)

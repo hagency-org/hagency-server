@@ -263,7 +263,7 @@ fn text(v: &str, max: usize, empty: bool) -> Result<()> {
     Ok(())
 }
 fn runtime(v: &str) -> Result<()> {
-    if !["codex", "claude", "octos"].contains(&v) {
+    if !["codex", "claude", "octos", "antigravity"].contains(&v) {
         return Err(invalid());
     }
     Ok(())
@@ -285,6 +285,7 @@ fn reference(v: &str) -> Result<()> {
         "codex-managed:",
         "claude-managed:",
         "octos-managed:",
+        "antigravity-managed:",
     ]
     .iter()
     .any(|p| v.starts_with(p))
@@ -420,7 +421,7 @@ pub fn validate_result(
     match op {
         ConfigurationOperation::Environment => {
             let v: ConfigurationEnvironment = decode(value)?;
-            if v.providers.len() > 3 {
+            if v.providers.len() > 4 {
                 return Err(invalid());
             }
             let mut seen = std::collections::BTreeSet::new();
@@ -485,8 +486,13 @@ pub fn failure_code(code: &str) -> bool {
             | "provider_unavailable"
             | "provider_timeout"
             | "codex_binary_unavailable"
+            | "codex_version_unsupported"
             | "claude_binary_unavailable"
+            | "claude_version_unsupported"
             | "octos_binary_unavailable"
+            | "antigravity_binary_unavailable"
+            | "antigravity_version_unsupported"
+            | "antigravity_account_unavailable"
             | "claude_account_unavailable"
             | "octos_profiles_unavailable"
             | "local_provider_not_signed_in"

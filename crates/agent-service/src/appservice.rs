@@ -30,6 +30,7 @@ impl Default for Limits {
 }
 #[derive(Clone)]
 pub struct Inbox {
+    pub(crate) routing_wakeup: Arc<tokio::sync::Notify>,
     db: Arc<crate::database::Database>,
     hs_token: String,
     limits: Limits,
@@ -126,6 +127,10 @@ impl Inbox {
         }).await
     }
     pub async fn open(url: &str, hs_token: String) -> Result<Self> {
+        Self::open_shared(&crate::AgentDatabase::connect(url)?, hs_token).await
+    }
+    pub async fn open_shared(database: &crate::AgentDatabase, hs_token: String) -> Result<Self> {
+        let url = database.url.as_str();
         if hs_token.len() < 32 {
             return Err(Error::Invalid("invalid_appservice_credential"));
         }
@@ -134,7 +139,8 @@ impl Inbox {
             .map_err(|_| Error::Unavailable("database_unavailable"))?;
         crate::migrations::inbox(db).await?;
         Ok(Self {
-            db: Arc::new(crate::database::Database::business(url)?),
+            routing_wakeup: database.wakeups.routing.clone(),
+            db: Arc::new(database.store_pool()),
             hs_token,
             limits: Limits::default(),
             known_user: None,
@@ -259,6 +265,7 @@ impl Inbox {
             if capacity.records > limits.max_pending.min(limits.max_records) || capacity.bytes > limits.max_bytes {
                 return Err(Error::Unavailable("appservice_queue_full"));
             }
+            crate::database::wake_after_commit(&self.routing_wakeup);
             Ok(())
         }).await
     }

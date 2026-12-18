@@ -198,9 +198,7 @@ def validate(doc):
             require('responses' in operation and operation['responses'], 'no responses')
             for security in operation['security']:
                 require(set(security) <= set(doc['components']['securitySchemes']), 'security scheme missing')
-            if path.startswith('/hagency/agent-crypto/'):
-                require(operation['security'] == [{'deviceBearer': []}], 'Agent crypto device security drift')
-            elif path.startswith('/hagency/api/v1/execution/'):
+            if path.startswith('/hagency/api/v1/execution/'):
                 require(operation['security'] == [{'deviceBearer': []}] and method == 'post', 'execution bearer/method drift')
             elif path == '/hagency/api/v1/devices/current' or '/configuration' in path or path.startswith('/hagency/api/v1/device-configuration/'):
                 require(operation['security'] == [{'deviceBearer': []}], 'configuration device security drift')
@@ -209,6 +207,10 @@ def validate(doc):
             elif path == '/hagency/api/v1/room-project-folder':
                 # A hosting daemon asks with its execution device; an owner may use the session.
                 require(operation['security'] == [{'deviceBearer': []}, {'userBearer': []}] and method == 'get', 'room project folder bearer/method drift')
+            elif path in ('/hagency/api/v1/space-kind', '/hagency/api/v1/federation/space-kind'):
+                peer = path.endswith('/federation/space-kind')
+                require(method == 'get' and operation['security'] == [{'matrixSignature' if peer else 'matrixBearer': []}], 'project registration authentication drift')
+                require({p['name'] for p in operation['parameters'] if p['in'] == 'query' and p['required']} == ({'room','viewer'} if peer else {'room'}), 'project registration query drift')
             elif path.startswith('/hagency/api/v1/') and path not in ['/hagency/api/v1/discovery', '/hagency/api/v1/readiness', '/hagency/api/v1/sessions/pasion']:
                 require(operation['security'] == [{'userBearer': []}], 'owner session security drift')
     inputs = request_schema_names(doc)
@@ -216,12 +218,18 @@ def validate(doc):
         if 'x-rust-dto' in schema:
             check_rust_schema(schema, schema['x-rust-dto'], name in inputs)
     if 'userBearer' in doc['components']['securitySchemes']:
+        board_types = (ROOT / 'crates/agent-service/src/project_board/types.rs').read_text()
+        capability = re.search(r'pub const CAPABILITY: &str = "([^"]+)";', board_types)
+        snapshot = doc['components']['schemas']['BoardSnapshot']
+        require(capability and snapshot['properties']['capability'].get('const') == capability[1],
+                'board snapshot capability differs from Rust')
         api = (ROOT / 'crates/agent-service/src/api.rs').read_text()
         transport = (ROOT / 'crates/agent-service/src/api_transport.rs').read_text()
         api += (ROOT / 'crates/agent-service/src/api_configuration.rs').read_text()
         literal = set((p, m.lower()) for p, m in re.findall(r'path\s*==\s*"(/hagency/api/v1/[^"]+)"\s*&&\s*method\s*==\s*salvo::http::Method::(\w+)', api))
         literal |= {(p, 'post') for p in re.findall(r'"(/hagency/api/v1/execution/[^"]+)" =>', transport)}
         literal |= {(p, 'post') for p in re.findall(r'"(/hagency/api/v1/execution/e2ee-device(?:/revoke)?)" =>', api)}
+        literal |= {('/hagency/api/v1/space-kind', 'get'), ('/hagency/api/v1/federation/space-kind', 'get')}
         require(literal <= operations, 'source literal route omitted: ' + str(literal - operations))
         require({p for p, _ in operations if p.startswith('/hagency/api/v1/execution/')} == {p for p, _ in literal if p.startswith('/hagency/api/v1/execution/')}, 'invented transport route')
         require(('/hagency/api/v1/projects', 'post') not in operations, 'unimplemented Space creation advertised')
@@ -236,30 +244,6 @@ def validate(doc):
         require(set(catalog['properties']) == {'agents','nextAfter'} and set(catalog['required']) == {'agents','nextAfter'} and catalog['additionalProperties'] is False, 'discovery page response drift')
         require(catalog['properties']['agents'].get('maxItems') == 256 and catalog['properties']['agents']['items'] == {'$ref':'#/components/schemas/DiscoverableAgent'}, 'discovery page bound drift')
         require({key:value for key,value in catalog['properties']['nextAfter'].items() if key != 'description'} == dict(cursor, type=['string','null']), 'discovery next cursor drift')
-        for suffix, request in [('prepare', 'FilePrepare'), ('chunk', 'FileChunk'), ('queue', 'FileWrite'), ('status', 'Target')]:
-            operation = doc['paths']['/hagency/api/v1/execution/files/' + suffix]['post']
-            require(operation['requestBody']['content']['application/json']['schema'] == {'$ref': '#/components/schemas/' + request}, 'file request payload drift: ' + suffix)
-            response = operation['responses']['200']['content']['application/json']['schema']
-            require(response.get('additionalProperties') is False and response.get('required') == ['delivery'] and response['properties'] == {'delivery': {'$ref': '#/components/schemas/Delivery'}}, 'file response payload drift')
-        lookup = doc['paths']['/hagency/api/v1/execution/files/lookup']['post']
-        require(lookup['requestBody']['content']['application/json']['schema'] == {'$ref': '#/components/schemas/FileLookup'}, 'file lookup identity drift')
-        require(lookup['responses']['200']['content']['application/json']['schema'] == {'type': 'object', 'properties': {'observation': {'$ref': '#/components/schemas/FileObservation'}}, 'required': ['observation'], 'additionalProperties': False}, 'file observation response drift')
-        crypto_source = (ROOT / 'crates/agent-service/src/agent_crypto.rs').read_text()
-        crypto_prefix = '/hagency/agent-crypto/{agentId}/{generation}'
-        crypto_routes = {(crypto_prefix + p, m.lower()) for m, p in re.findall(r'\("(GET|POST)", "(/_matrix/[^"]+)"\) => Ok\(Self::', crypto_source)}
-        crypto_routes.add((crypto_prefix + '/provision', 'post'))
-        require(len(crypto_routes) == 7, 'identity-only crypto route drift')
-        receive_routes = {(crypto_prefix + '/receive' + p[len(crypto_prefix):], m) for p,m in crypto_routes if not p.endswith('/provision')}
-        receive_routes |= {(crypto_prefix + '/receive', 'post'), (crypto_prefix + '/receive/_matrix/client/v3/sync', 'get'), (crypto_prefix + '/receive/_matrix/client/v3/keys/claim', 'post')}
-        require(len(receive_routes) == 9 and crypto_routes | receive_routes == {(p,m) for p,m in operations if p.startswith('/hagency/agent-crypto/')}, 'Agent crypto route drift')
-        sync = doc['paths'][crypto_prefix + '/receive/_matrix/client/v3/sync']['get']
-        require({p['name'] for p in sync['parameters'] if p['in'] == 'query'} == {'since','timeout','set_presence','full_state','use_state_after'}, 'receiver sync query drift')
-        for suffix, request in [('prepare', 'EncryptedPrepare'), ('ack', 'EncryptedReference'), ('admission', 'EncryptedReference')]:
-            operation = doc['paths']['/hagency/api/v1/execution/ciphertexts/' + suffix]['post']
-            require(operation['requestBody']['content']['application/json']['schema'] == {'$ref': '#/components/schemas/' + request}, 'encrypted admission request drift')
-            require(operation['responses']['200']['content']['application/json']['schema'] == {'type':'object','properties':{'admission':{'$ref':'#/components/schemas/EncryptedAdmission'}},'required':['admission'],'additionalProperties':False}, 'encrypted admission response drift')
-        action = doc['components']['schemas']['EncryptedAction']
-        require(set(action['properties']) == {'lease','dispatchId','executionId','action','requestId','kind','payload'} and action.get('additionalProperties') is False, 'encrypted action must contain metadata and sealed payload only')
         executor_reply = doc['components']['schemas']['EncryptedReply']
         require(set(executor_reply['properties']) == {'dispatchId','executionId','matrixEventId'} and executor_reply.get('additionalProperties') is False, 'executor reply must contain metadata only')
         candidate = doc['components']['schemas']['ExecutorCryptoCandidateInput']
@@ -267,7 +251,7 @@ def validate(doc):
         worker_health = doc['paths']['/workers-healthz']['get']
         require(worker_health['security'] == [] and set(worker_health['responses']) == {'200', '503'}, 'worker health security/status drift')
         require(set(doc['components']['schemas']['WorkerQueueHealth']['properties']) == {'name', 'running', 'consecutiveFailures', 'lastSuccessAgeMs', 'lastActivityAgeMs', 'error'}, 'worker health must remain aggregate and body-free')
-        require(len(operations) == 138, 'reviewed owner route count drift')
+        require(len(operations) == 112, 'reviewed owner route count drift')
     else:
         require(len(operations) == 4, 'reviewed AS route count drift')
     return len(operations)
@@ -284,56 +268,16 @@ class GuardTests(unittest.TestCase):
         self.rejection(lambda d: d['components']['schemas']['WorkerQueueHealth']['properties'].update(body={'type':'string'}))
     def test_worker_health_preserves_degraded_status(self):
         self.rejection(lambda d: d['paths']['/workers-healthz']['get']['responses'].pop('503'))
-    def test_encrypted_action_never_accepts_plaintext_body(self):
-        self.rejection(lambda d: d['components']['schemas']['EncryptedAction']['properties'].update(body={'type':'string'}))
     def test_executor_reply_never_accepts_plaintext_body(self):
         self.rejection(lambda d: d['components']['schemas']['EncryptedReply']['properties'].update(body={'type':'string'}))
     def test_missing_executor_device_route(self):
         self.rejection(lambda d: d['paths'].pop('/hagency/api/v1/execution/e2ee-device'))
     def test_executor_confirmation_never_accepts_plaintext_body(self):
         self.rejection(lambda d: d['components']['schemas']['ExecutorCryptoCandidateInput']['properties'].update(body={'type':'string'}))
-    def test_missing_encrypted_execution_action(self):
-        self.rejection(lambda d: d['paths'].pop('/hagency/api/v1/execution/encrypted/action'))
-    def test_missing_owner_key_claim(self):
-        self.rejection(lambda d: d['paths'].pop('/hagency/agent-crypto/{agentId}/{generation}/receive/_matrix/client/v3/keys/claim'))
-    def test_encrypted_execution_device_boundary(self):
-        self.rejection(lambda d: d['paths']['/hagency/api/v1/execution/encrypted/action']['post'].update(security=[{'userBearer': []}]))
-    def test_missing_encrypted_ack(self):
-        self.rejection(lambda d: d['paths'].pop('/hagency/api/v1/execution/ciphertexts/ack'))
-    def test_encrypted_prepare_never_accepts_plaintext(self):
-        self.rejection(lambda d: d['components']['schemas']['EncryptedPrepare']['properties'].update(body={'type':'string'}))
-    def test_encrypted_ack_requires_device(self):
-        self.rejection(lambda d: d['paths']['/hagency/api/v1/execution/ciphertexts/ack']['post'].update(security=[{'userBearer': []}]))
-    def test_missing_original_ciphertext_route(self):
-        self.rejection(lambda d: d['paths'].pop('/hagency/api/v1/execution/ciphertexts/read'))
-    def test_ciphertext_poll_requires_device(self):
-        self.rejection(lambda d: d['paths']['/hagency/api/v1/execution/ciphertexts/poll']['post'].update(security=[{'userBearer': []}]))
-    def test_ciphertext_read_never_accepts_arbitrary_room_url(self):
-        self.rejection(lambda d: d['components']['schemas']['CipherRead']['properties'].update(url={'type':'string'}))
-    def test_missing_crypto_receive_sync(self):
-        self.rejection(lambda d: d['paths'].pop('/hagency/agent-crypto/{agentId}/{generation}/receive/_matrix/client/v3/sync'))
-    def test_receiver_has_no_caller_filter(self):
-        self.rejection(lambda d: d['paths']['/hagency/agent-crypto/{agentId}/{generation}/receive/_matrix/client/v3/sync']['get']['parameters'].append({'name':'filter','in':'query','required':False,'schema':{'type':'string'}}))
     def test_missing_real_route(self):
         self.rejection(lambda d: d['paths'].pop('/hagency/api/v1/execution/events/authorize-tool'))
-    def test_missing_attachment_route(self):
-        self.rejection(lambda d: d['paths'].pop('/hagency/api/v1/execution/files/attachments'))
-    def test_attachment_requires_device(self):
-        self.rejection(lambda d: d['paths']['/hagency/api/v1/execution/files/attachments']['post'].update(security=[{'userBearer': []}]))
-    def test_missing_file_delivery_route(self):
-        self.rejection(lambda d: d['paths'].pop('/hagency/api/v1/execution/files/queue'))
-    def test_file_status_requires_device(self):
-        self.rejection(lambda d: d['paths']['/hagency/api/v1/execution/files/status']['post'].update(security=[{'userBearer': []}]))
-    def test_file_lookup_requires_device(self):
-        self.rejection(lambda d: d['paths']['/hagency/api/v1/execution/files/lookup']['post'].update(security=[{'userBearer': []}]))
-    def test_file_lookup_has_no_write_payload(self):
-        self.rejection(lambda d: d['paths']['/hagency/api/v1/execution/files/lookup']['post']['requestBody']['content']['application/json'].update(schema={'$ref': '#/components/schemas/FilePrepare'}))
-    def test_file_lookup_closure_is_boolean(self):
-        self.rejection(lambda d: d['components']['schemas']['FileObservation']['properties'].update(preparationClosed={'type':'string'}))
-    def test_file_payload_drift(self):
-        self.rejection(lambda d: d['paths']['/hagency/api/v1/execution/files/queue']['post']['requestBody']['content']['application/json'].update(schema={'$ref': '#/components/schemas/Target'}))
-    def test_file_response_private_field(self):
-        self.rejection(lambda d: d['components']['schemas']['Delivery']['properties'].update(workerToken={'type': 'string'}))
+    def test_board_snapshot_tracks_server_capability(self):
+        self.rejection(lambda d: d['components']['schemas']['BoardSnapshot']['properties']['capability'].update(const='obsolete'))
     def test_missing_board_route(self):
         self.rejection(lambda d: d['paths'].pop('/hagency/api/v1/projects/{projectId}/board'))
     def test_wrong_board_bearer(self):
@@ -359,12 +303,12 @@ class GuardTests(unittest.TestCase):
     def test_discovery_response_keeps_the_next_page_cursor(self):
         self.rejection(lambda d: d['paths']['/hagency/api/v1/agents/discover']['get']['responses']['200']['content']['application/json']['schema']['properties'].pop('nextAfter'))
     def test_optional_input_is_omittable_and_still_nullable(self):
-        manifest = self.doc['components']['schemas']['Manifest']
-        check_example(self.doc, manifest, {'filename': 'example.txt', 'bytes': 1, 'sha256': 'a' * 64})
-        self.assertNotIn('caption', manifest['required'])
-        self.assertIn({'type': 'null'}, manifest['properties']['caption']['anyOf'])
+        history = self.doc['components']['schemas']['History']
+        check_example(self.doc, history, {'agentId': 'agt_example'})
+        self.assertNotIn('cursor', history['required'])
+        self.assertIn({'type': 'null'}, history['properties']['cursor']['anyOf'])
     def test_nullable_input_cannot_be_made_required(self):
-        self.rejection(lambda d: d['components']['schemas']['Manifest']['required'].append('caption'))
+        self.rejection(lambda d: d['components']['schemas']['History']['required'].append('cursor'))
     def test_nullable_output_can_still_be_required(self):
         self.assertIn('ownerDirectRoomId', self.doc['components']['schemas']['Agent']['required'])
         self.rejection(lambda d: d['components']['schemas']['Agent']['required'].remove('ownerDirectRoomId'))
@@ -380,6 +324,11 @@ class GuardTests(unittest.TestCase):
 
 if __name__ == '__main__':
     try:
+        if len(sys.argv) == 3 and sys.argv[1] == '--check-get-response':
+            doc = json.loads(FILES[0].read_text())
+            schema = doc['paths'][sys.argv[2]]['get']['responses']['200']['content']['application/json']['schema']
+            check_example(doc, schema, json.load(sys.stdin))
+            sys.exit(0)
         for path in FILES:
             count = validate(json.loads(path.read_text()))
             print(f'{path.relative_to(ROOT)}: {count} operations validated')

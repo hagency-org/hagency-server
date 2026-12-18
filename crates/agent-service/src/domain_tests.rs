@@ -171,6 +171,25 @@ async fn postgres_domain_ownership_policy_isolation_and_lifecycle() {
         .create_bound_agent(&p, request(), &f1, *NOW)
         .await
         .unwrap();
+    // An unrelated mutation can hold the domain writer for seconds. Owner
+    // metadata must remain readable, with the same ownership checks.
+    let mut writer = AsyncPgConnection::establish(&url).await.unwrap();
+    writer
+        .batch_execute("BEGIN; SELECT pg_advisory_xact_lock(5210750088328904)")
+        .await
+        .unwrap();
+    assert_eq!(
+        store.agent(&p, &created.agent.id, *NOW).await.unwrap().id,
+        created.agent.id
+    );
+    let bindings = store.bindings(&p, &created.agent.id, *NOW).await.unwrap();
+    assert_eq!(bindings.len(), 1);
+    assert_eq!(bindings[0].id, created.binding.id);
+    assert!(matches!(
+        store.bindings(&other, &created.agent.id, *NOW).await,
+        Err(Error::Unauthorized(_))
+    ));
+    writer.batch_execute("ROLLBACK").await.unwrap();
     assert_eq!(
         store
             .create_bound_agent(&p, request(), &f1, *NOW)

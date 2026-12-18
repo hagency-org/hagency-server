@@ -2,8 +2,14 @@
 mod budget_usage;
 use super::*;
 pub(super) async fn remove_migration(db: &mut AsyncPgConnection) {
+    // The records of work given up at its message's 24 hours go with their
+    // table below. They go first: the rewind of the newer protocol deletes its
+    // work, a retry's given up so among it.
+    db.batch_execute("TRUNCATE hagency_agent_v1.management_shared_work_expiries")
+        .await
+        .unwrap();
     attempts::remove_migration(db).await;
-    db.batch_execute("DROP TRIGGER fence_shared_work ON hagency_agent_v1.management_shared_runtimes;DROP TABLE hagency_agent_v1.management_shared_replies,hagency_agent_v1.management_shared_work_receipts,hagency_agent_v1.management_shared_work;DROP FUNCTION hagency_agent_v1.fence_shared_work(),hagency_agent_v1.retain_shared_work(),hagency_agent_v1.validate_shared_work();ALTER TABLE hagency_agent_v1.management_deployment DROP CONSTRAINT management_deployment_version_check;DROP TABLE IF EXISTS public.__diesel_schema_migrations; UPDATE hagency_agent_v1.management_deployment SET version=12;ALTER TABLE hagency_agent_v1.management_deployment ADD CONSTRAINT management_deployment_version_check CHECK(version=12)").await.unwrap();
+    db.batch_execute("DROP TRIGGER fence_shared_work ON hagency_agent_v1.management_shared_runtimes;DROP TABLE hagency_agent_v1.management_shared_work_expiries,hagency_agent_v1.management_shared_replies,hagency_agent_v1.management_shared_work_receipts,hagency_agent_v1.management_shared_work;DROP FUNCTION hagency_agent_v1.validate_shared_work_expiry();DROP FUNCTION hagency_agent_v1.fence_shared_work(),hagency_agent_v1.retain_shared_work(),hagency_agent_v1.validate_shared_work();ALTER TABLE hagency_agent_v1.management_deployment DROP CONSTRAINT management_deployment_version_check;DROP TABLE IF EXISTS public.__diesel_schema_migrations; UPDATE hagency_agent_v1.management_deployment SET version=12;ALTER TABLE hagency_agent_v1.management_deployment ADD CONSTRAINT management_deployment_version_check CHECK(version=12)").await.unwrap();
 }
 use crate::{management_shared_work_types::*, transport::RoutedEvent};
 use std::collections::BTreeSet;
@@ -197,7 +203,7 @@ async fn stopped_missing_usage_v1_remains_discoverable_without_execution_authori
 pub(super) struct Sender {
     pub(super) matrix: MatrixClient,
     pub(super) calls: Arc<Mutex<Vec<(String, Value)>>>,
-    drop_first: Arc<std::sync::atomic::AtomicBool>,
+    pub(super) drop_first: Arc<std::sync::atomic::AtomicBool>,
     hold: Arc<std::sync::atomic::AtomicBool>,
     entered: Arc<tokio::sync::Notify>,
     release: Arc<tokio::sync::Semaphore>,

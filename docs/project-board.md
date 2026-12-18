@@ -184,11 +184,14 @@ are bounded at 128 KiB; native board responses at 4 MiB.
 Notifications and structured field changes commit in the same transaction as the
 mutation and original receipt. Recipients are current Project members among the
 creator, previous/current assignee and up to 100 recent discussion participants;
-exact full Matrix IDs mentioned in comments also receive a notification. The
+exact full Matrix IDs mentioned in comments also receive a notification (IDs
+are found anywhere in the text, e.g. in Markdown, brackets or CJK prose without
+spaces; trailing sentence punctuation is not part of an ID). The
 actor is excluded. No-op field saves do not notify. Historical events are not
 backfilled. Notification reads are scoped to the authenticated user and Project.
-GET `board/notifications?after=0` returns the newest 50, with `next` as an
-exclusive older-than cursor. POST `board/notifications/read` accepts `sequence`
+GET `board/notifications?before=0&limit=50` returns the newest page (default 50,
+maximum 100), with `next` as the exclusive older-than cursor to pass back as
+`before`; the original `after` spelling is still accepted as an alias. POST `board/notifications/read` accepts `sequence`
 and optional `allBefore`. The Client provides an in-project inbox and unread
 count, refreshed while the board is active; this does not send OS/email push.
 
@@ -196,9 +199,15 @@ Task detail includes attachment metadata and card summaries include comment and
 attachment counts. POST `tasks/{taskId}/attachments` accepts filename, MIME,
 base64 data and idempotency key. Only this upload route permits a 3 MiB JSON body;
 files must be 1 byte–2 MiB, with at most 20 active files and 40 MiB active bytes
-per task. PNG/JPEG/PDF signatures are checked; other files use octet-stream.
+per task. The declared MIME must be one of PNG, JPEG, PDF, GIF, WebP or ZIP (each
+checked by signature), `text/plain`/`text/markdown`/`text/csv` (UTF-8 without control
+characters other than tab, CR, LF and form feed), `application/json` (such text
+that also parses as JSON) or `application/octet-stream` (anything not carrying a
+PNG/JPEG/PDF signature).
 GET `tasks/{taskId}/attachments/{attachmentId}` reauthorizes current membership
-and returns the original bytes as base64. POST `.../attachments/remove` soft
+and returns the original bytes as base64 inside a `nosniff` JSON body; raw
+attachment bytes are never served directly, so clients choose how to present
+or save them. POST `.../attachments/remove` soft
 removes the specified attachment and clears its payload in the same transaction.
 The original ID, filename, byte size, SHA-256 and immutable upload receipt remain;
 an old upload intent returns its original result without restoring the payload.

@@ -448,6 +448,6 @@
     }
   },
   "x-source-sha256": {
-    "crates/agent-service/src/appservice.rs": "d3cfd173246d4840dbd42ece0c49cd5e07611e5808a569b11231c1f20fc61d26"
+    "crates/agent-service/src/appservice.rs": "ad4766d172ac4372d3c51c27be0a7dc7ac1cafc4e9434aafd3ddc004de9f7406"
   }
 }

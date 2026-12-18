@@ -23,6 +23,19 @@ struct Room {
 }
 
 impl StageRoom for Room {
+    async fn check_space(&self, _space: &str, _actor: &str) -> Result<()> {
+        Ok(())
+    }
+    async fn check_command(&self, _room: &str, _actor: &str) -> Result<()> {
+        if self.facts.encrypted {
+            return Err(Error::Conflict("encrypted_room_requires_client_crypto"));
+        }
+        if self.requester_in_room {
+            Ok(())
+        } else {
+            Err(Error::Unauthorized("run_room_membership_required"))
+        }
+    }
     async fn post(
         &self,
         _room: &str,
@@ -119,13 +132,19 @@ fn orchestrator(h: &Harness, stage_timeout_ms: i64) -> Orchestrator<'_, Room> {
 
 async fn start(h: &Harness, root: &str) -> String {
     let init = OrchestratorRunInit {
-        project_id: "DEMO-02".into(),
+        project_id: h
+            .f
+            .transport
+            .room_project(&h.f.facts.room_id)
+            .await
+            .unwrap()
+            .unwrap(),
         task_id: "task-healthz".into(),
         room_id: h.f.facts.room_id.clone(),
         thread_root: root.into(),
         requester_mxid: h.f.facts.requester_mxid.clone(),
         bindings: json!({"coordinator": h.f.binding, "implementer": h.f.binding, "reviewer": h.f.binding}),
-        context: json!({"goal": "Add GET /healthz", "gitBackend": "github",
+        context: json!({"projectId":"DEMO-02", "goal": "Add GET /healthz", "gitBackend": "github",
             "repoRef": "https://github.com/example/gitfab-demo-02", "baselineSha": "b".repeat(40),
             "specRef": "spec/DEMO-02.md@v1"}),
     };
@@ -684,7 +703,7 @@ fn command(h: &Harness, id: &str, thread: Option<&str>, body: &str) -> RoutedEve
 
 #[tokio::test]
 #[ignore = "requires dedicated PostgreSQL database via HAGENCY_AGENT_TEST_DATABASE_URL"]
-async fn postgres_a_start_in_an_encrypted_room_is_refused_by_name() {
+async fn postgres_encrypted_room_commands_never_post_plaintext() {
     let mut h = harness(true).await;
     h.room.facts.encrypted = true;
     let o = orchestrator(&h, DEFAULT_STAGE_TIMEOUT_MS);
@@ -712,8 +731,7 @@ async fn postgres_a_start_in_an_encrypted_room_is_refused_by_name() {
         "no run in an encrypted Room"
     );
     let posts = h.room.posts.lock().unwrap();
-    assert_eq!(posts.len(), 1, "only the refusal: {posts:?}");
-    assert!(posts[0].1.contains("encrypted_room_requires_client_crypto"));
+    assert!(posts.is_empty(), "no plaintext refusal: {posts:?}");
 }
 
 #[tokio::test]
@@ -856,7 +874,7 @@ async fn run_state(h: &Harness, id: &str) -> State {
 }
 
 /// A GitHub that holds one repository and records the Pull Request and Release GitFab creates.
-fn fake_github() -> crate::orchestrator_git::GitHosts {
+fn fake_github(project_id: &str) -> crate::orchestrator_git::GitHosts {
     use hagency_gitfab_forge::{Backend, Forge, Request, Response};
     let created = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let head = "c".repeat(40);
@@ -932,7 +950,7 @@ fn fake_github() -> crate::orchestrator_git::GitHosts {
         gitcode: None,
         projects: Default::default(),
     }
-    .with_projects([("DEMO-02", "github", "example/gitfab-demo-02")])
+    .with_projects([(project_id, "github", "example/gitfab-demo-02")])
     .unwrap()
 }
 
@@ -940,7 +958,13 @@ fn fake_github() -> crate::orchestrator_git::GitHosts {
 #[ignore = "requires dedicated PostgreSQL database via HAGENCY_AGENT_TEST_DATABASE_URL"]
 async fn postgres_a_run_opens_its_pull_request_and_publishes_the_release_on_the_platform() {
     let mut h = harness(true).await;
-    h.room.git = Some(fake_github());
+    let project_id =
+        h.f.transport
+            .room_project(&h.f.facts.room_id)
+            .await
+            .unwrap()
+            .unwrap();
+    h.room.git = Some(fake_github(&project_id));
     let o = orchestrator(&h, DEFAULT_STAGE_TIMEOUT_MS);
     let now = crate::api::now_ms;
     let id = start(&h, "$gitfab-e2e-git").await;
@@ -1160,4 +1184,31 @@ async fn postgres_a_run_room_must_belong_to_its_project_whatever_agents_it_names
         matches!(refused, Error::Unauthorized("binding_outside_run_room")),
         "{refused:?}"
     );
+}
+
+#[tokio::test]
+#[ignore = "requires dedicated PostgreSQL database via HAGENCY_AGENT_TEST_DATABASE_URL"]
+async fn postgres_departed_requester_cannot_resume_a_held_stage_by_command() {
+    let mut h = harness(true).await;
+    let root = "$gitfab-departed";
+    let id = start(&h, root).await;
+    orchestrator(&h, 0)
+        .pass(crate::api::now_ms())
+        .await
+        .unwrap();
+    let held = run(&h, &id).await;
+    assert!(matches!(held.state, State::ManualIntervention { .. }));
+    h.room.requester_in_room = false;
+    let before = h.room.posts.lock().unwrap().len();
+    let cmd = command(&h, "cmd-departed", Some(root), "/gitfab continue");
+    h.f.transport
+        .record_orchestrator_command(&cmd, crate::api::now_ms())
+        .await
+        .unwrap();
+    orchestrator(&h, DEFAULT_STAGE_TIMEOUT_MS)
+        .pass(crate::api::now_ms())
+        .await
+        .unwrap();
+    assert_eq!(run(&h, &id).await.revision, held.revision);
+    assert_eq!(h.room.posts.lock().unwrap().len(), before);
 }

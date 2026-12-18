@@ -16,18 +16,8 @@ use serde::{Deserialize, Serialize};
 use crate::store::Principal;
 use crate::{Error, Result, entity_id, hash, key, secret_token};
 
-#[path = "transport_attachments.rs"]
-mod attachments;
-#[path = "transport_ciphertexts.rs"]
-pub(crate) mod ciphertexts;
 #[path = "transport_e2ee.rs"]
 mod e2ee;
-#[path = "encrypted_dispatches.rs"]
-pub(crate) mod encrypted;
-#[path = "encrypted_execution.rs"]
-pub(crate) mod encrypted_execution;
-#[path = "transport_files.rs"]
-pub(crate) mod files;
 #[path = "transport_history.rs"]
 mod history;
 #[path = "pause_notices.rs"]
@@ -51,7 +41,7 @@ pub struct Limits {
 impl Default for Limits {
     fn default() -> Self {
         Self {
-            max_lease_ms: 60_000,
+            max_lease_ms: 120_000,
             max_owner_events: 10_000,
             event_ttl_ms: 86_400_000,
             max_message_bytes: 64 * 1024,
@@ -337,23 +327,22 @@ struct Existing {
     #[diesel(sql_type=Text)]
     digest: String,
 }
-/// Which design receives `m.room.encrypted` events for personal Agents. The
-/// two cannot both take the same event: ciphertext kept for the server-brokered
-/// design counts against the owner's queue and nothing else would consume it.
+/// Personal Agent encrypted-event routing: the executor holds the Agent's
+/// Matrix device and decrypts locally.
 #[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum EncryptedDelivery {
     /// The executor holds the Agent's Matrix device and decrypts locally.
     #[default]
     ExecutorDevice,
-    /// The server keeps the ciphertext and brokers the Agent's crypto.
-    CiphertextInbox,
 }
+const EXPIRABLE_EVENTS: &str = "state IN ('pending','offered','acknowledged','encrypted_pending','encrypted_offered','encrypted_acknowledged') AND created_at_ms<=$1 AND owner_user_id=$2";
+
 #[derive(Clone)]
 pub struct TransportStore {
+    pub(crate) wakeups: crate::worker_runtime::WorkerWakeups,
     db: Arc<crate::database::Database>,
     limits: Limits,
-    encrypted_delivery: EncryptedDelivery,
     /// Whether `/gitfab` Room messages are GitFab commands (the orchestrator runs here).
     gitfab_commands: bool,
 }
@@ -509,24 +498,21 @@ enum Admission {
 impl TransportStore {
     /// Initialize only new transport tables in the fixed new-domain database.
     pub async fn open(url: &str, limits: Limits) -> Result<Self> {
+        Self::open_shared(&crate::AgentDatabase::connect(url)?, limits).await
+    }
+    pub async fn open_shared(database: &crate::AgentDatabase, limits: Limits) -> Result<Self> {
+        let url = database.url.as_str();
         limits.validate()?;
         let db = AsyncPgConnection::establish(url)
             .await
             .map_err(|_| Error::Unavailable("database_unavailable"))?;
         crate::migrations::transport(db).await?;
         Ok(Self {
-            db: Arc::new(crate::database::Database::business(url)?),
+            wakeups: database.wakeups.clone(),
+            db: Arc::new(database.store_pool()),
             limits,
-            encrypted_delivery: EncryptedDelivery::default(),
             gitfab_commands: false,
         })
-    }
-    pub fn with_encrypted_delivery(mut self, design: EncryptedDelivery) -> Self {
-        self.encrypted_delivery = design;
-        self
-    }
-    pub fn encrypted_delivery(&self) -> EncryptedDelivery {
-        self.encrypted_delivery
     }
     /// Routes `/gitfab` messages to the orchestrator instead of to Agents.
     pub fn with_gitfab_commands(mut self, enabled: bool) -> Self {
@@ -551,6 +537,14 @@ impl TransportStore {
         now: i64,
     ) -> Result<(i64, i64)> {
         crate::database::require_domain_writer(db).await?;
+        Self::authenticate_device(db, p, now).await
+    }
+
+    async fn authenticate_device(
+        db: &mut AsyncPgConnection,
+        p: &Principal,
+        now: i64,
+    ) -> Result<(i64, i64)> {
         let auth=sql_query("SELECT s.valid_until_ms FROM hagency_agent_v1.sessions s JOIN hagency_agent_v1.users u ON u.id=s.user_id WHERE s.id=$1 AND u.id=$2 AND u.mxid=$3 AND u.subject=$4 AND s.client_id=$5 AND u.active AND NOT s.revoked FOR SHARE OF s,u")
             .bind::<Text,_>(&p.session_id).bind::<Text,_>(&p.user_id).bind::<Text,_>(&p.mxid).bind::<Text,_>(&p.subject).bind::<Text,_>(&p.client_id).get_result::<Auth>(db).await.map_err(unauthorized)?;
         let (device, generation) = device(p)?;
@@ -583,7 +577,7 @@ impl TransportStore {
     /// Trusted gateway lookup, never directly exposed as a user HTTP endpoint.
     pub async fn binding_scope(&self, binding_id: &str) -> Result<RoutingScope> {
         self.db
-            .write_transaction(async |db: &mut AsyncPgConnection| {
+            .transaction(async |db: &mut AsyncPgConnection| {
                 let scope = Self::scope(db, binding_id).await?;
                 if !scope.active {
                     return Err(Error::Unauthorized("binding_not_running"));
@@ -594,7 +588,7 @@ impl TransportStore {
     }
     /// Trusted AS routing discovery. Actual Matrix memberships still require live facts.
     pub async fn routing_scopes(&self, room_id: &str) -> Result<Vec<RoutingScope>> {
-        self.db.write_transaction(async |db:&mut AsyncPgConnection| {
+        self.db.transaction(async |db:&mut AsyncPgConnection| {
 
             let rows=sql_query("SELECT b.id AS binding_id,a.owner_user_id,u.mxid AS owner_mxid,a.puppet_mxid,a.id AS agent_id,b.room_id,coalesce(p.space_id,'') AS space_id,b.generation AS binding_generation,b.thread_auto_reply,(u.active AND a.state='active' AND b.state='active' AND NOT b.admin_project_paused AND NOT b.admin_room_paused AND ((b.scope_kind='project' AND a.visibility='public' AND p.active AND r.active) OR (b.scope_kind='owner_direct' AND a.owner_direct_room_id=b.room_id))) AS active,(u.active AND a.state='active' AND b.state='suspended' AND b.owner_service_paused AND NOT b.admin_project_paused AND NOT b.admin_room_paused AND ((b.scope_kind='project' AND a.visibility='public' AND p.active AND r.active) OR (b.scope_kind='owner_direct' AND a.owner_direct_room_id=b.room_id))) AS service_paused FROM hagency_agent_v1.bindings b JOIN hagency_agent_v1.agents a ON a.id=b.agent_id JOIN hagency_agent_v1.users u ON u.id=a.owner_user_id LEFT JOIN hagency_agent_v1.projects p ON p.id=b.project_id LEFT JOIN hagency_agent_v1.rooms r ON r.room_id=b.room_id AND r.project_id=b.project_id WHERE b.room_id=$1")
                 .bind::<Text,_>(room_id).load::<RoutingScope>(db).await?;
@@ -611,8 +605,8 @@ impl TransportStore {
     ) -> Result<EventHeader> {
         key(id)?;
         self.db
-            .write_transaction(async |db: &mut AsyncPgConnection| {
-                Self::authenticate(db, p, now).await?;
+            .read_transaction(async |db: &mut AsyncPgConnection| {
+                Self::authenticate_device(db, p, now).await?;
                 {
                     use crate::schema::agent_tables::owner_events as q;
                     let params = (id, &p.user_id);
@@ -650,10 +644,10 @@ impl TransportStore {
         .map_err(unauthorized)?;
         Ok(())
     }
-    async fn invalidate_epoch(db: &mut AsyncPgConnection, agent: &str) -> Result<()> {
+    async fn invalidate_epoch(&self, db: &mut AsyncPgConnection, agent: &str) -> Result<()> {
         // Re-executing an in-flight tool after failover is unsafe. Retain unknown
         // state for explicit operator reconciliation; ACK alone is not execution.
-        sql_query("UPDATE hagency_agent_v1.owner_events SET state=CASE WHEN state='running' THEN 'unknown' ELSE 'pending' END WHERE agent_id=$1 AND state IN ('offered','acknowledged','running')").bind::<Text,_>(agent).execute(db).await?;
+        let changed = sql_query("UPDATE hagency_agent_v1.owner_events SET state=CASE WHEN state='running' THEN 'unknown' ELSE 'pending' END WHERE agent_id=$1 AND state IN ('offered','acknowledged','running')").bind::<Text,_>(agent).execute(db).await?;
         sql_query("UPDATE hagency_agent_v1.owner_events SET state=CASE WHEN state='encrypted_running' THEN 'encrypted_unknown' ELSE 'encrypted_pending' END WHERE agent_id=$1 AND state IN ('encrypted_offered','encrypted_acknowledged','encrypted_running')").bind::<Text,_>(agent).execute(db).await?;
         {
             use crate::schema::agent_tables::reply_outbox as q;
@@ -664,6 +658,9 @@ impl TransportStore {
                 .execute(db)
                 .await
         }?;
+        if changed > 0 {
+            crate::database::wake_after_commit(&self.wakeups.request_notices);
+        }
         Ok(())
     }
     /// `takeover` must be an explicit same-owner user action, never automatic
@@ -705,7 +702,7 @@ impl TransportStore {
             let epoch=match previous {
                 None=>1,
                 Some(old) if old.device_id==device && old.device_generation==generation && old.expires_at_ms>now=>old.epoch,
-                Some(old)=>{if old.expires_at_ms>now && !takeover {return Err(Error::Conflict("agent_leased_to_another_device"));}Self::invalidate_epoch(db,agent).await?;old.epoch.checked_add(1).ok_or(Error::Conflict("lease_epoch_exhausted"))?}
+                Some(old)=>{if old.expires_at_ms>now && !takeover {return Err(Error::Conflict("agent_leased_to_another_device"));}self.invalidate_epoch(db,agent).await?;old.epoch.checked_add(1).ok_or(Error::Conflict("lease_epoch_exhausted"))?}
             };
             let expires=now.checked_add(ttl_ms).ok_or(Error::Invalid("invalid_lease_ttl"))?.min(until);
             Ok(sql_query("INSERT INTO hagency_agent_v1.execution_leases(agent_id,owner_user_id,device_id,device_generation,epoch,expires_at_ms) VALUES($1,$2,$3,$4,$5,$6) ON CONFLICT(agent_id) DO UPDATE SET device_id=EXCLUDED.device_id,device_generation=EXCLUDED.device_generation,epoch=EXCLUDED.epoch,expires_at_ms=EXCLUDED.expires_at_ms RETURNING agent_id,owner_user_id,device_id,device_generation,epoch,expires_at_ms")
@@ -735,8 +732,8 @@ impl TransportStore {
         reference: &LeaseRef,
         now: i64,
     ) -> Result<String> {
-        self.db.write_transaction(async |db:&mut AsyncPgConnection| {
-            let (now,_)=Self::authenticate(db,p,now).await?;Self::agent_active(db,p,&reference.agent_id).await?;Self::lease(db,p,reference,now).await?;
+        self.db.read_transaction(async |db:&mut AsyncPgConnection| {
+            let (now,_)=Self::authenticate_device(db,p,now).await?;Self::agent_active(db,p,&reference.agent_id).await?;Self::lease(db,p,reference,now).await?;
             Ok(sql_query("SELECT puppet_mxid FROM hagency_agent_v1.agents WHERE id=$1 AND owner_user_id=$2 AND execution_kind='personal'").bind::<Text,_>(&reference.agent_id).bind::<Text,_>(&p.user_id).get_result::<Puppet>(db).await.map_err(unauthorized)?.puppet_mxid)
         }).await
     }
@@ -753,7 +750,7 @@ impl TransportStore {
         if generation <= 0 {
             return Err(Error::Invalid("invalid_binding_generation"));
         }
-        let (now, session_until) = Self::authenticate(db, p, now).await?;
+        let (now, session_until) = Self::authenticate_device(db, p, now).await?;
         Self::agent_active(db, p, &reference.agent_id).await?;
         let lease = Self::lease(db, p, reference, now).await?;
         let scope = Self::scope(db, binding).await?;
@@ -789,7 +786,7 @@ impl TransportStore {
         now: i64,
     ) -> Result<RoutingScope> {
         self.db
-            .write_transaction(async |db: &mut AsyncPgConnection| {
+            .read_transaction(async |db: &mut AsyncPgConnection| {
                 Ok(
                     Self::message_scope(db, p, reference, binding, generation, now)
                         .await?
@@ -856,17 +853,45 @@ impl TransportStore {
         if !(1000..=self.limits.max_lease_ms).contains(&ttl_ms) {
             return Err(Error::Invalid("invalid_lease_ttl"));
         }
-        self.db.write_transaction(async |db:&mut AsyncPgConnection| {
-            let (now,until)=Self::authenticate(db,p,now).await?;Self::agent_active(db,p,&reference.agent_id).await?;Self::lease(db,p,reference,now).await?;
-            Ok(sql_query("UPDATE hagency_agent_v1.execution_leases SET expires_at_ms=least($1,$2) WHERE agent_id=$3 RETURNING agent_id,owner_user_id,device_id,device_generation,epoch,expires_at_ms").bind::<BigInt,_>(now.saturating_add(ttl_ms)).bind::<BigInt,_>(until).bind::<Text,_>(&reference.agent_id).get_result(db).await?)
-        }).await
+        self.db
+            .write_transaction(async |db: &mut AsyncPgConnection| {
+                let (now, until) = Self::authenticate(db, p, now).await?;
+                Self::agent_active(db, p, &reference.agent_id).await?;
+                key(&reference.agent_id)?;
+                if reference.epoch <= 0 {
+                    return Err(Error::Invalid("invalid_lease_epoch"));
+                }
+                let (device, generation) = device(p)?;
+                // agent_active already checked the execution-device assignment.
+                // Check lease ownership, epoch and liveness in the update itself.
+                sql_query(
+                    "UPDATE hagency_agent_v1.execution_leases
+                     SET expires_at_ms=least($1,$2)
+                     WHERE agent_id=$3 AND owner_user_id=$4 AND device_id=$5
+                       AND device_generation=$6 AND epoch=$7
+                       AND expires_at_ms>greatest($8,(extract(epoch from clock_timestamp())*1000)::bigint)
+                     RETURNING agent_id,owner_user_id,device_id,device_generation,epoch,expires_at_ms",
+                )
+                .bind::<BigInt, _>(now.saturating_add(ttl_ms))
+                .bind::<BigInt, _>(until)
+                .bind::<Text, _>(&reference.agent_id)
+                .bind::<Text, _>(&p.user_id)
+                .bind::<Text, _>(device)
+                .bind::<BigInt, _>(generation)
+                .bind::<BigInt, _>(reference.epoch)
+                .bind::<BigInt, _>(now)
+                .get_result(db)
+                .await
+                .map_err(unauthorized)
+            })
+            .await
     }
     pub async fn release_lease(&self, p: &Principal, reference: &LeaseRef, now: i64) -> Result<()> {
         self.db
             .write_transaction(async |db: &mut AsyncPgConnection| {
                 let (now, _) = Self::authenticate(db, p, now).await?;
                 Self::lease(db, p, reference, now).await?;
-                Self::invalidate_epoch(db, &reference.agent_id).await?;
+                self.invalidate_epoch(db, &reference.agent_id).await?;
                 sql_query(
                 "UPDATE hagency_agent_v1.execution_leases SET expires_at_ms=$1 WHERE agent_id=$2",
             )
@@ -896,7 +921,6 @@ impl TransportStore {
                 if scope.owner_user_id != p.user_id { return Err(Error::Unauthorized("transport_scope_not_authorized")); }
             }
             observation(&scope, requester, facts, now)?;
-            Self::block_files_observed(db,&scope,requester,facts).await?;
             let room = crate::domain::RoomFacts {
                 owner_direct_valid:facts.owner_direct_valid,
                 owner_mxid: facts.owner_mxid.clone(), room_id: facts.room_id.clone(),
@@ -963,13 +987,18 @@ impl TransportStore {
         Ok(())
     }
     async fn expire_pending(
+        &self,
         db: &mut AsyncPgConnection,
         owner: &str,
         ttl: i64,
         now: i64,
     ) -> Result<usize> {
-        Ok(sql_query("UPDATE hagency_agent_v1.owner_events SET state=CASE WHEN state LIKE 'encrypted_%' THEN 'encrypted_cancelled' ELSE 'cancelled' END,outcome='expired' WHERE state IN ('pending','offered','acknowledged','encrypted_pending','encrypted_offered','encrypted_acknowledged') AND created_at_ms<=$1 AND owner_user_id=$2")
-            .bind::<BigInt,_>(now.saturating_sub(ttl)).bind::<Text,_>(owner).execute(db).await?)
+        let changed = sql_query(format!("UPDATE hagency_agent_v1.owner_events SET state=CASE WHEN state LIKE 'encrypted_%' THEN 'encrypted_cancelled' ELSE 'cancelled' END,outcome='expired' WHERE {EXPIRABLE_EVENTS}"))
+            .bind::<BigInt,_>(now.saturating_sub(ttl)).bind::<Text,_>(owner).execute(db).await?;
+        if changed > 0 {
+            crate::database::wake_after_commit(&self.wakeups.request_notices);
+        }
+        Ok(changed)
     }
     /// Trusted AS routing worker: durable queue insert succeeds independently of
     /// client presence. A duplicate event never creates a second dispatch.
@@ -992,28 +1021,8 @@ impl TransportStore {
         received_at_ms: i64,
         now: i64,
     ) -> Result<RouteResult> {
-        self.ingest_routed_attachment_received(binding, event, None, f, received_at_ms, now)
+        self.ingest_routed_inner(binding, event, f, received_at_ms, now, Admission::Routed)
             .await
-    }
-    pub async fn ingest_routed_attachment_received(
-        &self,
-        binding: &str,
-        event: RoutedEvent,
-        attachment: Option<crate::attachments::Attachment>,
-        f: &DeliveryFacts,
-        received_at_ms: i64,
-        now: i64,
-    ) -> Result<RouteResult> {
-        self.ingest_routed_inner(
-            binding,
-            event,
-            attachment,
-            f,
-            received_at_ms,
-            now,
-            Admission::Routed,
-        )
-        .await
     }
     /// GitFab orchestrator stage: the stage message the service posted into the task thread, admitted for
     /// the next stage's Agent. `event.sender_mxid` is the Human who started the run, so every membership,
@@ -1030,7 +1039,7 @@ impl TransportStore {
         if event.encrypted || f.encrypted {
             return Err(Error::Conflict("orchestrated_requires_plaintext"));
         }
-        self.ingest_routed_inner(binding, event, None, f, now, now, Admission::Orchestrated)
+        self.ingest_routed_inner(binding, event, f, now, now, Admission::Orchestrated)
             .await
     }
     /// Creates the run for a task thread, or returns the one it already has.
@@ -1049,7 +1058,7 @@ impl TransportStore {
         let state = crate::orchestrator_flow::State::NotStarted
             .to_json()
             .to_string();
-        self.db.with_connection(async |db| {
+        self.db.write_transaction(async |db: &mut AsyncPgConnection| {
             sql_query("INSERT INTO hagency_agent_v1.orchestrator_runs(id,project_id,task_id,room_id,thread_root,requester_mxid,bindings,context,state,created_at_ms,updated_at_ms) VALUES($1,$2,$3,$4,$5,$6,$7::jsonb,$8::jsonb,$9::jsonb,$10,$10) ON CONFLICT DO NOTHING")
                 .bind::<Text,_>(&id).bind::<Text,_>(&init.project_id).bind::<Text,_>(&init.task_id).bind::<Text,_>(&init.room_id)
                 .bind::<Text,_>(&init.thread_root).bind::<Text,_>(&init.requester_mxid).bind::<Text,_>(init.bindings.to_string())
@@ -1064,7 +1073,7 @@ impl TransportStore {
         }).await
     }
     pub(crate) async fn orchestrator_run(&self, id: &str) -> Result<Option<OrchestratorRun>> {
-        self.db.with_connection(async |db| {
+        self.db.read_transaction(async |db: &mut AsyncPgConnection| {
             let row = sql_query(format!("SELECT {ORCHESTRATOR_RUN_COLUMNS} FROM hagency_agent_v1.orchestrator_runs WHERE id=$1"))
                 .bind::<Text,_>(id).get_result::<OrchestratorRunRow>(db).await.optional()?;
             row.map(OrchestratorRunRow::into_run).transpose()
@@ -1075,7 +1084,7 @@ impl TransportStore {
         &self,
         limit: i64,
     ) -> Result<Vec<OrchestratorRun>> {
-        self.db.with_connection(async |db| {
+        self.db.read_transaction(async |db: &mut AsyncPgConnection| {
             let rows = sql_query(format!("SELECT {ORCHESTRATOR_RUN_COLUMNS} FROM hagency_agent_v1.orchestrator_runs WHERE state->>'kind' NOT IN ('completed','failed') ORDER BY created_at_ms,id LIMIT $1"))
                 .bind::<BigInt,_>(limit).load::<OrchestratorRunRow>(db).await?;
             rows.into_iter().map(OrchestratorRunRow::into_run).collect()
@@ -1093,7 +1102,7 @@ impl TransportStore {
         if !update.pending_events.is_array() {
             return Err(Error::Invalid("invalid_orchestrator_events"));
         }
-        self.db.with_connection(async |db| {
+        self.db.write_transaction(async |db: &mut AsyncPgConnection| {
             let saved = sql_query("UPDATE hagency_agent_v1.orchestrator_runs SET state=$3::jsonb,dispatch_id=$4,handoff=$5,pending_events=$6::jsonb,revision=revision+1,updated_at_ms=$7 WHERE id=$1 AND revision=$2")
                 .bind::<Text,_>(id).bind::<BigInt,_>(revision).bind::<Text,_>(&state).bind::<Nullable<Text>,_>(update.dispatch_id)
                 .bind::<Nullable<Text>,_>(update.handoff).bind::<Text,_>(update.pending_events.to_string()).bind::<BigInt,_>(now)
@@ -1114,7 +1123,7 @@ impl TransportStore {
         if !ORCHESTRATOR_ROLES.contains(&role) {
             return Err(Error::Invalid("orchestrator_role"));
         }
-        self.db.with_connection(async |db| {
+        self.db.write_transaction(async |db: &mut AsyncPgConnection| {
             let saved = sql_query("UPDATE hagency_agent_v1.orchestrator_runs SET bindings=jsonb_set(bindings, ARRAY[$3], to_jsonb($4::text)),revision=revision+1,updated_at_ms=$5 WHERE id=$1 AND revision=$2 AND state->>'kind'='manual_intervention'")
                 .bind::<Text,_>(id).bind::<BigInt,_>(revision).bind::<Text,_>(role).bind::<Text,_>(binding).bind::<BigInt,_>(now)
                 .execute(db).await?;
@@ -1125,7 +1134,7 @@ impl TransportStore {
     /// Marks the pending journal entries of `revision` as written. Leaves the revision unchanged; does
     /// nothing if the run has moved on.
     pub(crate) async fn clear_orchestrator_events(&self, id: &str, revision: i64) -> Result<()> {
-        self.db.with_connection(async |db| {
+        self.db.write_transaction(async |db: &mut AsyncPgConnection| {
             sql_query("UPDATE hagency_agent_v1.orchestrator_runs SET pending_events='[]'::jsonb WHERE id=$1 AND revision=$2")
                 .bind::<Text,_>(id).bind::<BigInt,_>(revision).execute(db).await?;
             Ok(())
@@ -1140,7 +1149,7 @@ impl TransportStore {
         matrix_id(&event.event_id, '$')?;
         matrix_id(&event.room_id, '!')?;
         matrix_id(&event.sender_mxid, '@')?;
-        self.db.with_connection(async |db| {
+        self.db.write_transaction(async |db: &mut AsyncPgConnection| {
             sql_query("INSERT INTO hagency_agent_v1.orchestrator_commands(event_id,room_id,thread_root,sender_mxid,body,received_at_ms) VALUES($1,$2,$3,$4,$5,$6) ON CONFLICT (event_id) DO NOTHING")
                 .bind::<Text,_>(&event.event_id).bind::<Text,_>(&event.room_id).bind::<Nullable<Text>,_>(event.thread_root.as_deref())
                 .bind::<Text,_>(&event.sender_mxid).bind::<Text,_>(&event.body).bind::<BigInt,_>(received_at_ms)
@@ -1153,7 +1162,7 @@ impl TransportStore {
         &self,
         limit: i64,
     ) -> Result<Vec<OrchestratorCommand>> {
-        self.db.with_connection(async |db| {
+        self.db.read_transaction(async |db: &mut AsyncPgConnection| {
             Ok(sql_query("SELECT event_id,room_id,thread_root,sender_mxid,body FROM hagency_agent_v1.orchestrator_commands WHERE outcome IS NULL ORDER BY received_at_ms,event_id LIMIT $1")
                 .bind::<BigInt,_>(limit).load::<OrchestratorCommand>(db).await?)
         }).await
@@ -1165,7 +1174,7 @@ impl TransportStore {
         outcome: &str,
         now: i64,
     ) -> Result<()> {
-        self.db.with_connection(async |db| {
+        self.db.write_transaction(async |db: &mut AsyncPgConnection| {
             sql_query("UPDATE hagency_agent_v1.orchestrator_commands SET outcome=$2,handled_at_ms=$3 WHERE event_id=$1 AND outcome IS NULL")
                 .bind::<Text,_>(event_id).bind::<Text,_>(outcome).bind::<BigInt,_>(now).execute(db).await?;
             Ok(())
@@ -1177,7 +1186,7 @@ impl TransportStore {
         room_id: &str,
         thread_root: &str,
     ) -> Result<Option<OrchestratorRun>> {
-        self.db.with_connection(async |db| {
+        self.db.read_transaction(async |db: &mut AsyncPgConnection| {
             let row = sql_query(format!("SELECT {ORCHESTRATOR_RUN_COLUMNS} FROM hagency_agent_v1.orchestrator_runs WHERE room_id=$1 AND thread_root=$2"))
                 .bind::<Text,_>(room_id).bind::<Text,_>(thread_root).get_result::<OrchestratorRunRow>(db).await.optional()?;
             row.map(OrchestratorRunRow::into_run).transpose()
@@ -1199,7 +1208,7 @@ impl TransportStore {
             puppet_mxid: String,
         }
         matrix_id(room_id, '!')?;
-        self.db.with_connection(async |db| {
+        self.db.read_transaction(async |db: &mut AsyncPgConnection| {
             let rows = sql_query("SELECT DISTINCT m.assignment_id,m.agent_id,m.puppet_mxid FROM hagency_agent_v1.shared_room_memberships m JOIN hagency_agent_v1.management_shared_assignments a ON a.id=m.assignment_id WHERE m.room_id=$1 AND m.state='matrix_verified' AND a.state='pending_native' ORDER BY m.assignment_id")
                 .bind::<Text,_>(room_id).load::<Row>(db).await?;
             Ok(rows.into_iter().map(|r| (r.assignment_id, r.agent_id, r.puppet_mxid)).collect())
@@ -1225,7 +1234,7 @@ impl TransportStore {
             #[diesel(sql_type = Text)]
             executor: String,
         }
-        self.db.with_connection(async |db| {
+        self.db.read_transaction(async |db: &mut AsyncPgConnection| {
             let row = sql_query("SELECT mu.mxid AS owner,eu.mxid AS executor FROM hagency_agent_v1.management_shared_assignments a JOIN hagency_agent_v1.users mu ON mu.id=a.manager_user_id JOIN hagency_agent_v1.users eu ON eu.id=a.executor_owner_user_id WHERE a.id=$1")
                 .bind::<Text,_>(binding).get_result::<Row>(db).await.optional()?;
             Ok(row.map(|r| (r.owner, Some(r.executor))))
@@ -1249,7 +1258,7 @@ impl TransportStore {
             #[diesel(sql_type = Nullable<Text>)]
             intake_state: Option<String>,
         }
-        self.db.with_connection(async |db| {
+        self.db.read_transaction(async |db: &mut AsyncPgConnection| {
             let r = sql_query("SELECT w.state AS work_state,rp.state AS reply_state,rp.content::jsonb->>'body' AS reply_body,(SELECT q.state FROM hagency_agent_v1.management_shared_intake q WHERE q.assignment_id=$1 AND q.event_id=$2) AS intake_state FROM (SELECT 1) one LEFT JOIN LATERAL (SELECT w.id,w.state FROM hagency_agent_v1.management_shared_work w JOIN hagency_agent_v1.management_shared_runtimes r ON r.id=w.runtime_id WHERE r.assignment_id=$1 AND w.event_id=$2 ORDER BY w.created_at_ms DESC,w.id DESC LIMIT 1) w ON true LEFT JOIN hagency_agent_v1.management_shared_replies rp ON rp.work_id=w.id")
                 .bind::<Text,_>(assignment_id).bind::<Text,_>(event_id).get_result::<Row>(db).await?;
             Ok(crate::orchestrator_flow::shared_row(r.work_state.as_deref(), r.reply_state.as_deref(), r.reply_body, r.intake_state.as_deref()))
@@ -1257,15 +1266,26 @@ impl TransportStore {
     }
     /// The active Project a registered Room belongs to.
     pub(crate) async fn room_project(&self, room_id: &str) -> Result<Option<String>> {
+        Ok(self.gitfab_room_scope(room_id).await?.map(|(id, _)| id))
+    }
+    pub(crate) async fn gitfab_room_scope(
+        &self,
+        room_id: &str,
+    ) -> Result<Option<(String, String)>> {
         #[derive(diesel::QueryableByName)]
         struct Row {
             #[diesel(sql_type = Text)]
             project_id: String,
+            #[diesel(sql_type = Text)]
+            space_id: String,
         }
-        self.db.with_connection(async |db| {
-            let row = sql_query("SELECT r.project_id FROM hagency_agent_v1.rooms r JOIN hagency_agent_v1.projects p ON p.id=r.project_id WHERE r.room_id=$1 AND r.active AND p.active")
-                .bind::<Text,_>(room_id).get_result::<Row>(db).await.optional()?;
-            Ok(row.map(|r| r.project_id))
+        self.db.read_transaction(async |db: &mut AsyncPgConnection| {
+            // Room commands have no explicit project. Never pick an arbitrary
+            // repository when several active projects share this room.
+            let mut rows = sql_query("SELECT r.project_id,p.space_id FROM hagency_agent_v1.rooms r JOIN hagency_agent_v1.projects p ON p.id=r.project_id WHERE r.room_id=$1 AND r.active AND p.active LIMIT 2")
+                .bind::<Text,_>(room_id).load::<Row>(db).await?;
+            if rows.len() > 1 { return Err(Error::Conflict("ambiguous_gitfab_project")); }
+            Ok(rows.pop().map(|r| (r.project_id,r.space_id)))
         }).await
     }
     /// The recorded state of one dispatch and its reply, for the orchestrator to map to an outcome.
@@ -1286,7 +1306,7 @@ impl TransportStore {
             #[diesel(sql_type = Nullable<Text>)]
             reply_body: Option<String>,
         }
-        self.db.with_connection(async |db| {
+        self.db.read_transaction(async |db: &mut AsyncPgConnection| {
             let row = sql_query("SELECT e.state,e.outcome,r.state AS reply_state,COALESCE(r.delivery_blocked,false) AS reply_blocked,r.body AS reply_body FROM hagency_agent_v1.owner_events e LEFT JOIN hagency_agent_v1.reply_outbox r ON r.owner_event_id=e.id WHERE e.id=$1")
                 .bind::<Text,_>(dispatch_id).get_result::<Row>(db).await.optional()?;
             Ok(row.map(|r| crate::orchestrator_flow::DispatchRow {
@@ -1310,7 +1330,7 @@ impl TransportStore {
             round,
             attempt,
         } = stage;
-        self.db.with_connection(async |db| {
+        self.db.write_transaction(async |db: &mut AsyncPgConnection| {
             sql_query("INSERT INTO hagency_agent_v1.orchestrator_stage_events(binding_id,event_id,run_id,stage,round,attempt,created_at_ms) VALUES($1,$2,$3,$4,$5,$6,$7) ON CONFLICT DO NOTHING")
                 .bind::<Text,_>(binding).bind::<Text,_>(event_id).bind::<Text,_>(run_id).bind::<Text,_>(*stage)
                 .bind::<Integer,_>(*round).bind::<Integer,_>(*attempt).bind::<BigInt,_>(now)
@@ -1334,15 +1354,13 @@ impl TransportStore {
         } else {
             Admission::Routed
         };
-        self.ingest_routed_inner(binding, event, None, f, received_at_ms, now, admission)
+        self.ingest_routed_inner(binding, event, f, received_at_ms, now, admission)
             .await
     }
-    #[allow(clippy::too_many_arguments)]
     async fn ingest_routed_inner(
         &self,
         binding: &str,
         event: RoutedEvent,
-        attachment: Option<crate::attachments::Attachment>,
         f: &DeliveryFacts,
         received_at_ms: i64,
         now: i64,
@@ -1350,9 +1368,6 @@ impl TransportStore {
     ) -> Result<RouteResult> {
         let confirmed = admission == Admission::Confirmed;
         let orchestrated = admission == Admission::Orchestrated;
-        if let Some(a) = &attachment {
-            a.validate()?;
-        }
         self.observe_delivery_authority(None, binding, &event.sender_mxid, None, f, now)
             .await?;
         key(binding)?;
@@ -1373,20 +1388,14 @@ impl TransportStore {
         if event.is_edit {
             return Ok(RouteResult::Ignored);
         }
-        let digest = if let Some(a) = &attachment {
-            hash(
-                &serde_json::to_string(&(&event, a))
-                    .map_err(|_| Error::Invalid("invalid_event"))?,
-            )
-        } else {
-            hash(&serde_json::to_string(&event).map_err(|_| Error::Invalid("invalid_event"))?)
-        };
+        let digest =
+            hash(&serde_json::to_string(&event).map_err(|_| Error::Invalid("invalid_event"))?);
         self.db.write_transaction(async |db:&mut AsyncPgConnection| {
             let now=Self::clock(db,now).await?;let scope=Self::scope(db,binding).await?;
             if received_at_ms < 0 { return Err(Error::Invalid("invalid_event_received_time")); }
             if received_at_ms > now { return Err(Error::Unavailable("event_received_clock_changed")); }
             if received_at_ms <= now.saturating_sub(self.limits.event_ttl_ms) { return Err(Error::Conflict("event_expired")); }
-            Self::expire_pending(db,&scope.owner_user_id,self.limits.event_ttl_ms,now).await?;
+            self.expire_pending(db,&scope.owner_user_id,self.limits.event_ttl_ms,now).await?;
             pause_notices::routing_facts(&scope,&event.sender_mxid,f,now)?;if event.room_id!=scope.room_id {return Err(Error::Unauthorized("event_room_mismatch"));}
             let existing={
                 use crate::schema::agent_tables::owner_events as q;
@@ -1419,7 +1428,7 @@ impl TransportStore {
             if scope.service_paused {
                 return self.queue_pause_notice(db,&scope,&event,&digest,received_at_ms,now).await;
             }
-            let count=sql_query("SELECT (SELECT count(*) FROM hagency_agent_v1.owner_events WHERE owner_user_id=$1 AND state IN ('pending','offered','acknowledged','running','unknown','encrypted_pending','encrypted_offered','encrypted_acknowledged','encrypted_running','encrypted_unknown'))+(SELECT count(*) FROM hagency_agent_v1.ciphertext_inbox c WHERE c.owner_user_id=$1 AND c.state='pending' AND NOT EXISTS(SELECT 1 FROM hagency_agent_v1.encrypted_dispatches d WHERE d.inbox_id=c.id)) AS total").bind::<Text,_>(&scope.owner_user_id).get_result::<Count>(db).await?;
+            let count=sql_query("SELECT count(*) AS total FROM hagency_agent_v1.owner_events WHERE owner_user_id=$1 AND state IN ('pending','offered','acknowledged','running','unknown','encrypted_pending','encrypted_offered','encrypted_acknowledged','encrypted_running','encrypted_unknown')").bind::<Text,_>(&scope.owner_user_id).get_result::<Count>(db).await?;
             if count.total>=self.limits.max_owner_events {return Err(Error::Unavailable("owner_queue_full"));}
             // A top-level owner DM uses its immutable Room ID as the context key.
             // Explicit Matrix threads and Project messages retain event roots.
@@ -1465,24 +1474,6 @@ impl TransportStore {
                     .execute(db)
                     .await
             }?;
-            if let Some(a)=&attachment {
-                {
-                    use crate::schema::agent_tables::event_attachments as q;
-                    let params = (
-                        &id,
-                        serde_json::to_value(a).map_err(|_| Error::Invalid("invalid_agent_attachment"))?,
-                        &a.descriptor_digest,
-                    );
-                    diesel::insert_into(q::table)
-                        .values((
-                            q::dispatch_id.eq(&params.0),
-                            q::descriptor.eq(&params.1),
-                            q::descriptor_digest.eq(&params.2),
-                        ))
-                        .execute(db)
-                        .await
-                }?;
-            }
             {
                 use crate::schema::agent_tables::agent_threads as q;
                 let params = (binding, root);
@@ -1492,6 +1483,7 @@ impl TransportStore {
                     .execute(db)
                     .await
             }?;
+            crate::database::wake_after_commit(&self.wakeups.request_notices);
             Ok(RouteResult::Queued{dispatch_id:id})
         }).await
     }
@@ -1504,7 +1496,7 @@ impl TransportStore {
         limit: usize,
         now: i64,
     ) -> Result<Vec<EventHeader>> {
-        self.event_candidates_scoped(p, reference, None, false, limit, now)
+        self.event_candidates_scoped(p, reference, None, limit, now)
             .await
     }
     pub async fn event_candidates_for_binding(
@@ -1516,19 +1508,7 @@ impl TransportStore {
         now: i64,
     ) -> Result<Vec<EventHeader>> {
         key(binding)?;
-        self.event_candidates_scoped(p, reference, Some(binding), false, limit, now)
-            .await
-    }
-    pub async fn event_candidates_with_attachments(
-        &self,
-        p: &Principal,
-        reference: &LeaseRef,
-        binding: &str,
-        limit: usize,
-        now: i64,
-    ) -> Result<Vec<EventHeader>> {
-        key(binding)?;
-        self.event_candidates_scoped(p, reference, Some(binding), true, limit, now)
+        self.event_candidates_scoped(p, reference, Some(binding), limit, now)
             .await
     }
     async fn event_candidates_scoped(
@@ -1536,24 +1516,48 @@ impl TransportStore {
         p: &Principal,
         reference: &LeaseRef,
         binding: Option<&str>,
-        accept_files: bool,
         limit: usize,
         now: i64,
     ) -> Result<Vec<EventHeader>> {
         if limit == 0 || limit > self.limits.max_batch {
             return Err(Error::Invalid("invalid_batch_limit"));
         }
-        self.db.write_transaction(async |db:&mut AsyncPgConnection| {
-            let (now,_)=Self::authenticate(db,p,now).await?;Self::lease(db,p,reference,now).await?;Self::agent_active(db,p,&reference.agent_id).await?;
+        let authorize = async |db: &mut AsyncPgConnection| {
+            let (now, _) = Self::authenticate_device(db, p, now).await?;
+            Self::lease(db, p, reference, now).await?;
+            Self::agent_active(db, p, &reference.agent_id).await?;
             if let Some(binding) = binding {
-                let scope = Self::scope(db,binding).await?;
-                if scope.owner_user_id!=p.user_id || scope.agent_id!=reference.agent_id || !scope.active {
+                let scope = Self::scope(db, binding).await?;
+                if scope.owner_user_id != p.user_id
+                    || scope.agent_id != reference.agent_id
+                    || !scope.active
+                {
                     return Err(Error::Unauthorized("dispatch_scope_revoked"));
                 }
             }
-            Self::expire_pending(db,&p.user_id,self.limits.event_ttl_ms,now).await?;
-            Ok(sql_query("SELECT e.id,e.binding_id,e.event_id,e.room_id,e.requester_mxid,e.thread_root FROM hagency_agent_v1.owner_events e JOIN hagency_agent_v1.bindings b ON b.id=e.binding_id WHERE e.owner_user_id=$1 AND e.agent_id=$2 AND e.state IN ('pending','offered','acknowledged') AND e.binding_generation=b.generation AND b.state='active' AND e.created_at_ms>$4 AND ($5::text IS NULL OR e.binding_id=$5) AND ($6 OR NOT EXISTS(SELECT 1 FROM hagency_agent_v1.event_attachments a WHERE a.dispatch_id=e.id)) ORDER BY e.created_at_ms,e.id LIMIT $3").bind::<Text,_>(&p.user_id).bind::<Text,_>(&reference.agent_id).bind::<BigInt,_>(limit as i64).bind::<BigInt,_>(now.saturating_sub(self.limits.event_ttl_ms)).bind::<Nullable<Text>,_>(binding).bind::<Bool,_>(accept_files).load(db).await?)
-        }).await
+            Ok::<_, Error>(now)
+        };
+        let candidates = async |db: &mut AsyncPgConnection, now: i64| {
+            Ok(sql_query("SELECT e.id,e.binding_id,e.event_id,e.room_id,e.requester_mxid,e.thread_root FROM hagency_agent_v1.owner_events e JOIN hagency_agent_v1.bindings b ON b.id=e.binding_id WHERE e.owner_user_id=$1 AND e.agent_id=$2 AND e.state IN ('pending','offered','acknowledged') AND e.binding_generation=b.generation AND b.state='active' AND e.created_at_ms>$4 AND ($5::text IS NULL OR e.binding_id=$5) ORDER BY e.created_at_ms,e.id LIMIT $3").bind::<Text,_>(&p.user_id).bind::<Text,_>(&reference.agent_id).bind::<BigInt,_>(limit as i64).bind::<BigInt,_>(now.saturating_sub(self.limits.event_ttl_ms)).bind::<Nullable<Text>,_>(binding).load(db).await?)
+        };
+        let fresh = self.db.read_transaction(async |db| {
+            let now = authorize(db).await?;
+            let expired = sql_query(format!("SELECT EXISTS(SELECT 1 FROM hagency_agent_v1.owner_events WHERE {EXPIRABLE_EVENTS}) AS matched"))
+                .bind::<BigInt,_>(now.saturating_sub(self.limits.event_ttl_ms)).bind::<Text,_>(&p.user_id).get_result::<Flag>(db).await?;
+            if expired.matched { return Ok(None); }
+            candidates(db, now).await.map(Some)
+        }).await?;
+        if let Some(events) = fresh {
+            return Ok(events);
+        }
+        self.db
+            .write_transaction(async |db| {
+                let now = authorize(db).await?;
+                self.expire_pending(db, &p.user_id, self.limits.event_ttl_ms, now)
+                    .await?;
+                candidates(db, now).await
+            })
+            .await
     }
     async fn dispatch(db: &mut AsyncPgConnection, p: &Principal, id: &str) -> Result<Dispatch> {
         {
@@ -1767,6 +1771,7 @@ impl TransportStore {
                             .execute(db)
                             .await
                     }?;
+                    crate::database::wake_after_commit(&self.wakeups.request_notices);
                     return Ok(());
                 }
                 if matches!(e.state.as_str(), "completed" | "unknown")
@@ -1795,6 +1800,7 @@ impl TransportStore {
                         .execute(db)
                         .await
                 }?;
+                crate::database::wake_after_commit(&self.wakeups.request_notices);
                 Ok(())
             })
             .await
@@ -1891,6 +1897,7 @@ impl TransportStore {
                         .execute(db)
                         .await
                 }?;
+                crate::database::wake_after_commit(&self.wakeups.replies);
                 Self::reply(db, &id).await
             })
             .await
@@ -1982,6 +1989,7 @@ impl TransportStore {
                         .await
                 }?;
                 let checked_now=Self::clock(db,now).await?;Self::lease(db,p,reference,checked_now).await?;
+                crate::database::wake_after_commit(&self.wakeups.replies);
                 return Self::reply(db,&old.id).await;
             }
             if event.state!="unknown" {return Err(Error::Conflict("execution_not_reconcilable"));}
@@ -2053,6 +2061,7 @@ impl TransportStore {
                     .await
             }?;
             let checked_now=Self::clock(db,now).await?;Self::lease(db,p,reference,checked_now).await?;
+            crate::database::wake_after_commit(&self.wakeups.replies);
             Self::reply(db,&id).await
         }).await
     }
@@ -2102,7 +2111,9 @@ impl TransportStore {
             let scope=Self::scope(db,&e.binding_id).await?;observation(&scope,&e.requester_mxid,f,now)?;
             let denied=scope.binding_generation!=e.binding_generation||facts_in_room(&scope,&e.requester_mxid,f,now).is_err();
             if !denied||!matches!(e.state.as_str(),"pending"|"offered"|"acknowledged"|"running") {return Ok(false);}
-            sql_query("UPDATE hagency_agent_v1.owner_events SET state=CASE WHEN state='running' THEN 'unknown' ELSE 'cancelled' END WHERE id=$1").bind::<Text,_>(id).execute(db).await?;Ok(true)
+            sql_query("UPDATE hagency_agent_v1.owner_events SET state=CASE WHEN state='running' THEN 'unknown' ELSE 'cancelled' END WHERE id=$1").bind::<Text,_>(id).execute(db).await?;
+            crate::database::wake_after_commit(&self.wakeups.request_notices);
+            Ok(true)
         }).await
     }
     /// Trusted sender only. Preserve unknown/sending network evidence, fixed txn,
@@ -2190,6 +2201,10 @@ impl TransportStore {
             })
             .await;
         match result {
+            Ok(count) if count > 0 => {
+                self.wakeups.request_notices.notify_one();
+                Ok(count)
+            }
             Err(Error::Unavailable("domain_writer_busy")) => Ok(0),
             outcome => outcome,
         }
@@ -2517,18 +2532,7 @@ fn observation(scope: &RoutingScope, requester: &str, f: &DeliveryFacts, now: i6
     Ok(())
 }
 fn facts(scope: &RoutingScope, requester: &str, f: &DeliveryFacts, now: i64) -> Result<()> {
-    facts_mode(scope, requester, f, now, false)
-}
-/// `encrypted = true` is the server-brokered ciphertext pipeline. It serves the
-/// owner's own conversation only, so there the requester must be the owner.
-fn facts_mode(
-    scope: &RoutingScope,
-    requester: &str,
-    f: &DeliveryFacts,
-    now: i64,
-    encrypted: bool,
-) -> Result<()> {
-    delivery_facts(scope, requester, f, now, encrypted, encrypted)
+    delivery_facts(scope, requester, f, now, false, false)
 }
 /// The executor holds the Agent's Matrix device, so the Room's own encryption
 /// state is accepted; whoever addressed the Agent there may be the requester.

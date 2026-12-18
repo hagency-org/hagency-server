@@ -62,6 +62,7 @@ FOLDER = None
 FIXTURE_FOLDERS = []
 BACKUP_RESTORE = os.environ.get("HAGENCY_TEST_BACKUP_RESTORE") == "1"
 NATIVE_PKCE = BACKUP_RESTORE or os.environ.get("HAGENCY_TEST_NATIVE_PKCE") == "1"
+POOLED_EXECUTION = os.environ.get("HAGENCY_TEST_MANAGEMENT") == "1"
 
 def entity_id(value, prefix):
     assert re.fullmatch(re.escape(prefix) + r"[0-7][0-9abcdefghjkmnpqrstvwxyz]{25}", value), "invalid lowercase ULID entity ID"
@@ -215,7 +216,10 @@ def browser_api_paths(origin, password):
     assert isinstance(call("/hagency/api/browser/v1/agents")["agents"], list)
     assert call("/hagency/api/browser/v1/agents", expected=403,
                 extra={"x-csrf-token": ""})["code"] == "csrf_forbidden"
-    assert call("/hagency/api/browser/v1/agents", "POST", {}, 403)["code"] == "csrf_forbidden"
+    assert call("/hagency/api/browser/v1/agents/a_1/pause", "POST", {}, 403)["code"] == "csrf_forbidden"
+    for method, path in [("POST", "agents"), ("PUT", "agents/a_1/execution-device")]:
+        assert call("/hagency/api/browser/v1/" + path, method, {}, 404,
+                    extra={"x-csrf-token": csrf})["code"] == "not_found"
     assert call("/hagency/api/browser/v1/unknown", expected=404)["code"] == "not_found"
     for path in ["/api/login/token", "/api/session", "/api/logout", "/api/browser/hagency/v1/agents"]:
         call(path, expected=404)
@@ -257,7 +261,7 @@ try:
             'data_dir = ' + json.dumps(str(folder / "data")),
             'palpo_config = "palpo.toml"', 'pasion_config = "pasion.toml"',
             'public_dir = ' + json.dumps(os.environ.get("HAGENCY_TEST_FRONTEND_RESOURCES", str(ROOT / "resources/frontend/public"))), ""])
-        if os.environ.get("HAGENCY_TEST_MANAGEMENT") == "1":
+        if POOLED_EXECUTION:
             host += '\n[management]\nadministrator = ' + json.dumps("@agent_smoke_owner:" + server_name) + '\n'
             for capability in ["project_reservations", "parent_settlement", "project_setup",
                                "agent_admission", "agent_executor", "agent_matrix_provisioning",
@@ -280,6 +284,8 @@ try:
                 try:
                     discovery = request(origin, "GET", "/hagency/api/v1/discovery")
                     assert discovery["protocolVersion"] == 3
+                    assert "agent-e2ee-device-v1" in discovery["capabilities"]
+                    assert ("shared-agent-e2ee-v1" in discovery["capabilities"]) == POOLED_EXECUTION
                     assert discovery["serverName"] == server_name
                     assert discovery["issuer"] == origin + "/auth/"
                     assert discovery["authorizationEndpoint"] == origin + "/auth/authorize"
@@ -433,6 +439,9 @@ try:
             device = request(origin, "POST", "/hagency/api/v1/devices", {"installationId": "smoke_device", "name": "disposable integration device"}, user_token)
             request(origin, "POST", "/hagency/api/v1/sessions/current/renew", {"accessToken": matrix_token}, user_token)
             device_token = device["token"]
+            management = request(origin, "GET", "/hagency/api/v1/management/session", token=device_token)
+            assert management["encryptedDeliveryEnabled"] is POOLED_EXECUTION
+            print("PASS: discovery and device-authenticated encrypted delivery agree")
             create_body = {"displayName": "Smoke Agent", "idempotencyKey": "smoke_create", "visibility": "public"}
             assert request(origin,"GET","/hagency/api/v1/commands/agent.create/smoke_create",token=user_token,expected_status=404)["code"]=="command_not_found"
             creation = request(origin, "POST", "/hagency/api/v1/agents", create_body, device_token)
@@ -529,37 +538,6 @@ try:
             unchanged=request(origin,"PUT",device_path,{"expectedGeneration":agent["generation"]},device_token)["agent"]
             assert unchanged["generation"]==agent["generation"]
             assert any(d["id"]==device["deviceId"] for d in request(origin,"GET","/hagency/api/v1/devices",token=user_token)["devices"])
-            # Exercise the production broker against embedded Palpo, rather
-            # than assuming a Synapse or in-process Matrix double is equivalent.
-            crypto_path = f"/hagency/agent-crypto/{agent['id']}/{agent['generation']}"
-            expected_device = "HAGENCY_" + hashlib.sha256(json.dumps(
-                ["agent-crypto-v1", agent["id"], device["deviceId"]], separators=(",", ":")
-            ).encode()).hexdigest()
-            provision = request(origin, "POST", crypto_path + "/provision", token=device_token)
-            assert set(provision) == {"agentId", "agentGeneration", "executionDeviceId",
-                "deviceGeneration", "matrixUserId", "matrixDeviceId", "serverVersions", "homeserver"}
-            assert provision["agentId"] == agent["id"] and provision["agentGeneration"] == agent["generation"]
-            assert provision["executionDeviceId"] == device["deviceId"] and provision["deviceGeneration"] == device["generation"]
-            assert provision["matrixUserId"] == agent["puppetMxid"] and provision["matrixDeviceId"] == expected_device
-            assert provision["homeserver"] == origin + crypto_path and provision["serverVersions"]
-            assert request(origin, "POST", crypto_path + "/provision", token=device_token) == provision
-            receive = request(origin, "POST", crypto_path + "/receive", token=device_token)
-            assert receive == dict(provision, homeserver=provision["homeserver"] + "/receive")
-            for path in [crypto_path, crypto_path + "/receive"]:
-                who = request(origin, "GET", path + "/_matrix/client/v3/account/whoami", token=device_token)
-                assert who["user_id"] == agent["puppetMxid"] and who["device_id"] == expected_device
-                assert not who.get("is_guest", False)
-            request(origin, "POST", crypto_path + "/provision", token=user_token, expected_status=401)
-            assert sql(DBS[1], "SELECT count(*) FROM user_access_tokens WHERE token IN "
-                "(SELECT as_token FROM appservice_registrations WHERE id='hagency_agents_v1')", capture=True) == "0"
-            print("PASS: actual embedded Palpo provisions the pinned Agent device in both broker scopes without creating a user token")
-            # Palpo may return room or global account data despite the restrictive
-            # filter. The device broker must expose only the crypto mailbox.
-            synced = request(origin, "GET", crypto_path + "/receive/_matrix/client/v3/sync?timeout=1&use_state_after=true", token=device_token)
-            assert isinstance(synced["next_batch"], str) and synced["next_batch"]
-            assert set(synced) <= {"next_batch", "to_device", "device_lists", "device_one_time_keys_count",
-                                   "device_unused_fallback_key_types", "org.matrix.msc2732.device_unused_fallback_key_types"}
-            print("PASS: embedded Palpo receiver sync exposes only its crypto mailbox")
             history = request(origin, "POST", "/hagency/api/v1/execution/history", {"agentId": agent["id"], "cursor": None, "snapshot": None}, device_token)["history"]
             assert history["snapshot"]["count"] == 0 and history["executions"] == []
             lease = request(origin, "POST", "/hagency/api/v1/execution/leases/acquire", {"agentId": agent["id"], "ttlMs": 20000, "takeover": False, "historySnapshot": history["snapshot"]}, device_token)["lease"]

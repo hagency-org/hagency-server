@@ -1,3 +1,5 @@
+#![recursion_limit = "256"]
+
 //! New Agent-domain identity. No Fleet credentials or legacy storage imports.
 pub mod api;
 mod api_configuration;
@@ -7,16 +9,15 @@ mod api_gitfab;
 mod api_management;
 mod api_transport;
 pub mod appservice;
-pub mod attachments;
 #[cfg(test)]
 mod configuration_tests;
 pub mod configuration_types;
 mod database;
+pub use database::AgentDatabase;
 #[cfg(test)]
 mod device_resume_tests;
 pub mod domain;
 mod executor_matrix_device;
-pub mod file_delivery;
 mod migrations;
 mod schema;
 pub use domain::project_board;
@@ -54,10 +55,14 @@ pub mod orchestrator_status;
 pub mod orchestrator_team;
 #[cfg(test)]
 mod project_folders_tests;
+pub mod readiness;
 pub mod recurring_quota;
 mod reply_format;
+mod storage_diagnostics;
 pub mod store;
 pub mod transport;
+#[cfg(test)]
+mod unavailable_codes_tests;
 #[cfg(test)]
 mod upgrade_tests;
 pub mod worker_runtime;
@@ -81,11 +86,6 @@ pub enum Error {
 }
 impl From<diesel::result::Error> for Error {
     fn from(error: diesel::result::Error) -> Self {
-        if let diesel::result::Error::DatabaseError(_, info) = &error
-            && info.message() == "agent_crypto_in_progress"
-        {
-            return Self::Unavailable("agent_crypto_in_progress");
-        }
         Self::Database(error)
     }
 }

@@ -8,10 +8,18 @@ palpo_config = "palpo.toml"
 pasion_config = "pasion.toml"
 # Compiled Dioxus assets; the host reads them on each request.
 public_dir = "../../resources/frontend/public"
-# Personal encrypted messages use the executor device by default. Set to
-# "ciphertext_inbox" for the server-brokered personal-Agent protocol instead.
-# Pooled Agents always use an executor-held device.
+# Personal and pooled Agents decrypt messages on the executor device.
 # personal_encrypted_delivery = "executor_device"
+# How long a verified sign-in is trusted before it must be proven again, for
+# clients that ask for more than the default 30000 (at most 120000). A longer
+# window lets an owner computer that stalls keep its Agents; a sign-in revoked
+# at the identity service also stays usable for that long.
+# authorization_window_ms = 30000
+# Reverse proxies whose X-Forwarded-For names the browser client for sign-in
+# rate limits (IP addresses or CIDR networks). Empty by default: every request
+# is limited by its direct socket peer, so users behind one proxy share a budget.
+# List only proxies that overwrite or append to X-Forwarded-For themselves.
+# trusted_proxies = ["127.0.0.1", "10.0.0.0/8"]
 
 [queue]
 # Do not start stale offline requests; trusted server receipt time, 24h default.
@@ -21,5 +29,13 @@ event_ttl_ms = 86400000
 # [management]
 # administrator = "@reviewer:example.com" # Optional single-reviewer override.
 # enabled = false                        # Optional management opt-out.
-# enable_project_reservations = true     # Enable both flags for resource pools.
+# enable_project_reservations = true     # Pool discovery requires both flags.
 # enable_agent_admission = true
+# Encrypted pool rooms also require the delivery worker and all these options.
+# enable_agent_executor = true
+# enable_agent_matrix_provisioning = true
+# enable_shared_execution = true
+# enable_shared_successors = true
+# enable_shared_durable_intake = true
+# enable_shared_demands = true
+# enable_shared_budget_execution = true

@@ -18,10 +18,15 @@ retains integer epoch seconds on the wire. Pasion now uses the crates.io Lettre
 release. Its optional async-std dependency appears in Cargo.lock, while the
 server uses Tokio for email.
 
-The updated audit reports zero vulnerability records and five maintenance warnings
-covering paste, pin-utils, chrono, chrono-tz and async-std. The review still
-expires on 2026-11-29. The original review started with 14
+The November 20 audit reported zero vulnerability records and five maintenance warnings
+covering paste, pin-utils, chrono, chrono-tz and async-std. That review expired on 2026-11-29. The original review started with 14
 vulnerability records.
+
+The 2026-11-23 update pins [Pasion #190](https://github.com/meldry-com/pasion/pull/190)
+at `596596d2`. Its JOSE and keystore source trees match the previously reviewed
+revision. The server resolves ruma-identifiers-validation 0.14.1 through
+ruma-common 0.21.0, plus url 2.5.9 and cookie 0.18.3. These releases address
+RUSTSEC-2026-0588, RUSTSEC-2026-0589, RUSTSEC-2026-0592 and RUSTSEC-2026-0594.
 
 The subsequent [Palpo #700](https://github.com/palpo-im/palpo/pull/700) update
 pins the embedded server and core to `3d44c435`. Matrix token introspection
@@ -50,6 +55,23 @@ server's users also names the room's joined and invited members, up to that
 number. With the default of zero nothing changes. Knocks and invitations of users
 on other servers are not changed. No dependency of the embedded server changed.
 
+The 2026-12-10 update pins [Pasion #202](https://github.com/meldry-com/pasion/pull/202)
+at `e2bf2406`. It includes the GitCode token response fix and the URL prefix
+fixes for upstream sign-in. The reviewed JOSE changes migrate claim checks
+from Jiff to time while retaining integer epoch seconds and the five-minute
+default leeway. The keystore source is unchanged.
+
+The 2026-12-18 integration updates Pasion to `76ec42b8` and Palpo to
+`2e378db3` (upstream main after the Salvo 2.0.0-rc.2 upgrade). Pasion's JOSE
+and keystore trees are identical to the previous reviewed revision. The Palpo
+update includes stricter identifier validation, a common registration policy
+and delegated identity caching. The embedded host continues to configure
+delegated introspection with a zero cache TTL and invalidates the local
+appservice registration cache after directly modifying its registration.
+The complete lockfile audit reports zero vulnerability records and the same
+five informational warnings with unchanged advisory fingerprints. The review
+dispositions and expiration date are unchanged.
+
 ## Automated review policy
 
 `python3 scripts/audit-dependencies.py` runs cargo-audit against a fresh RustSec
@@ -61,13 +83,13 @@ and informational warning with `security/dependency-policy.json`. It rejects:
   even when the advisory ID and locked version are unchanged. Version 2 policy
   records pin a SHA-256 of the reviewed advisory, version ranges and affected
   metadata; updating that fingerprint requires re-review, not automatic renewal.
-- Changes to the reviewed Pasion JOSE source commit.
+- Changes to the reviewed source commits for Pasion JOSE, Palpo or Palpo Core.
 - Expired, future-dated, duplicated or longer-than-30-day review records.
 - Stale dispositions after a vulnerable dependency is fixed or removed.
 - Malformed reports or a disposition that calls a vulnerable version resolved.
 
 It does not use `cargo audit --ignore`. Existing unresolved findings and warnings
-are printed on every run. The current review expires on **2026-11-29**. Updating
+are printed on every run. The current expiration date is recorded in the [review policy](../security/dependency-policy.json) under `expires_on`. Updating
 that date requires rechecking the call paths, affected operations, upstream fixes
 and source revisions; it is not an automatic renewal.
 Review dates explicitly use Asia/Shanghai, including on UTC GitHub runners.

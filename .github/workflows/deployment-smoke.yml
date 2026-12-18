@@ -47,6 +47,11 @@ jobs:
             df -h "$GITHUB_WORKSPACE"
           fi
       - uses: docker/setup-buildx-action@v4
+      - name: Locate shared build cache
+        id: cache
+        env:
+          REPOSITORY: ${{ github.repository }}
+        run: echo "ref=ghcr.io/${REPOSITORY,,}:buildcache-amd64" >> "$GITHUB_OUTPUT"
       - name: Build the reviewed image locally without publishing
         uses: docker/build-push-action@v7
         with:
@@ -57,9 +62,9 @@ jobs:
           tags: hagency-server:deployment-smoke
           build-args: HAGENCY_SOURCE_FINGERPRINT=${{ github.sha }}
           cache-from: |
+            type=registry,ref=${{ steps.cache.outputs.ref }}
             type=gha,scope=server-smoke-amd64
             type=gha,scope=server-amd64
-          cache-to: type=gha,scope=server-smoke-amd64,mode=max
           provenance: false
       - name: Real Pasion PKCE, Matrix AS delivery, SIGTERM drain and restart
         env:

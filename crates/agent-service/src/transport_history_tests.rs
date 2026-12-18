@@ -30,11 +30,17 @@ async fn postgres_started_history_pages_are_permanent_owner_scoped_and_body_free
         .await
         .unwrap()
         .reference();
+    let mut writer = f.transport.db.test_connection().await.unwrap();
+    writer
+        .batch_execute("BEGIN; SELECT pg_advisory_xact_lock(5210750088328904)")
+        .await
+        .unwrap();
     let empty = f
         .transport
         .execution_history(&f.p, &f.agent, None, None, crate::api::now_ms())
         .await
         .unwrap();
+    writer.batch_execute("ROLLBACK").await.unwrap();
     assert_eq!(empty.snapshot.count, 0);
     for n in 0..129 {
         f.facts.observed_at_ms = crate::api::now_ms();

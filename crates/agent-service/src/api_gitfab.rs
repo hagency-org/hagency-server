@@ -124,6 +124,20 @@ pub(crate) async fn check_run_scope(
     Ok(())
 }
 
+pub(crate) fn require_room_member(state: &[Value], actor: &str) -> Result<()> {
+    if !state.iter().any(|e| {
+        e["type"] == "m.room.member"
+            && e["state_key"] == actor
+            && e["content"]["membership"] == "join"
+    }) {
+        return Err(Error::Unauthorized("run_room_membership_required"));
+    }
+    if room_is_encrypted(state) {
+        return Err(Error::Conflict("encrypted_room_requires_client_crypto"));
+    }
+    Ok(())
+}
+
 impl Gitfab<'_> {
     pub(crate) async fn call(&self, req: &mut Request, credential: &str) -> Result<Option<Value>> {
         let path = req.uri().path().to_owned();
@@ -171,6 +185,8 @@ impl Gitfab<'_> {
         let value = match (method, &parts[8..]) {
             (salvo::http::Method::POST, []) => {
                 let start: Start = body(req).await?;
+                crate::domain::validate_room_id(&start.room_id)?;
+                require_room_member(&self.gateway.state(&start.room_id).await?, &principal.mxid)?;
                 check_run_scope(
                     self.transport,
                     &project.id,
@@ -179,10 +195,6 @@ impl Gitfab<'_> {
                     &start.bindings,
                 )
                 .await?;
-                // Stage messages are plaintext: an encrypted Room is refused, named, up front.
-                if room_is_encrypted(&self.gateway.state(&start.room_id).await?) {
-                    return Err(Error::Conflict("encrypted_room_requires_client_crypto"));
-                }
                 let init = OrchestratorRunInit {
                     project_id: project.id.clone(),
                     task_id: start.task_id,
@@ -196,9 +208,11 @@ impl Gitfab<'_> {
                 let run = self.transport.create_orchestrator_run(&init, now).await?;
                 view(&run)
             }
-            (salvo::http::Method::GET, [run]) => view(&self.run(&project.id, run).await?),
+            (salvo::http::Method::GET, [run]) => {
+                view(&self.run(&project.id, run, &principal.mxid).await?)
+            }
             (salvo::http::Method::POST, [run, kind @ ("spec" | "decision")]) => {
-                let current = self.run(&project.id, run).await?;
+                let current = self.run(&project.id, run, &principal.mxid).await?;
                 if current.init.requester_mxid != principal.mxid {
                     return Err(Error::Unauthorized("run_requester_required"));
                 }
@@ -220,9 +234,21 @@ impl Gitfab<'_> {
         Ok(Some(value))
     }
 
-    async fn run(&self, project_id: &str, id: &str) -> Result<OrchestratorRun> {
+    async fn run(&self, project_id: &str, id: &str, actor: &str) -> Result<OrchestratorRun> {
         match self.transport.orchestrator_run(id).await? {
-            Some(run) if run.init.project_id == project_id => Ok(run),
+            Some(run) if run.init.project_id == project_id => {
+                if self
+                    .transport
+                    .room_project(&run.init.room_id)
+                    .await?
+                    .as_deref()
+                    != Some(project_id)
+                {
+                    return Err(Error::Unauthorized("run_room_outside_project"));
+                }
+                require_room_member(&self.gateway.state(&run.init.room_id).await?, actor)?;
+                Ok(run)
+            }
             _ => Err(Error::NotFound("orchestrator_run_not_found")),
         }
     }
@@ -231,6 +257,20 @@ impl Gitfab<'_> {
 #[cfg(test)]
 mod tests {
     use serde_json::json;
+
+    #[test]
+    fn space_access_does_not_grant_access_to_a_private_run() {
+        for membership in ["invite", "leave", "ban"] {
+            let state = [
+                json!({"type":"m.room.member","state_key":"@a:x","content":{"membership":membership}}),
+            ];
+            assert!(super::require_room_member(&state, "@a:x").is_err());
+        }
+        let joined =
+            [json!({"type":"m.room.member","state_key":"@a:x","content":{"membership":"join"}})];
+        assert!(super::require_room_member(&joined, "@a:x").is_ok());
+        assert!(super::require_room_member(&joined, "@b:x").is_err());
+    }
 
     #[test]
     fn a_room_with_encryption_state_is_encrypted() {

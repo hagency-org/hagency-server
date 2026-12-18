@@ -136,6 +136,7 @@ impl TransportStore {
                     .execute(db)
                     .await
             }?;
+            crate::database::wake_after_commit(&self.wakeups.processing);
             Ok(Self::processing(db,&id).await?.receipt())
         }).await
     }

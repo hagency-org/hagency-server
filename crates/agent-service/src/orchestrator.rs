@@ -43,6 +43,8 @@ fn shared_dispatch_id(dispatch: &str) -> Option<(&str, &str)> {
 
 /// The Matrix side of the worker: posting stage messages and observing who may receive them.
 pub(crate) trait StageRoom: Sync {
+    fn check_space(&self, space: &str, actor: &str) -> impl Future<Output = Result<()>> + Send;
+    fn check_command(&self, room: &str, actor: &str) -> impl Future<Output = Result<()>> + Send;
     /// Posts `body` as a thread message of `thread_root`, with `meta` describing the stage for clients.
     /// The same `txn` returns the same event ID.
     fn post(
@@ -330,6 +332,21 @@ impl<R: StageRoom> Orchestrator<'_, R> {
     /// Handles one `/gitfab` message and answers it in its thread. Storage or Matrix trouble leaves the
     /// command for the next pass; anything else is answered and finished.
     async fn command(&self, command: &OrchestratorCommand, now: i64) -> Result<()> {
+        // Never post a plaintext refusal into a room that has enabled encryption.
+        match self
+            .room
+            .check_command(&command.room_id, &command.sender_mxid)
+            .await
+        {
+            Ok(()) => {}
+            Err(e @ (Error::Unauthorized(_) | Error::Conflict(_))) => {
+                return self
+                    .transport
+                    .finish_orchestrator_command(&command.event_id, &format!("refused:{e}"), now)
+                    .await;
+            }
+            Err(e) => return Err(e),
+        }
         let root = command
             .thread_root
             .clone()
@@ -396,6 +413,14 @@ impl<R: StageRoom> Orchestrator<'_, R> {
                         "GitFab：本 Thread 没有进行中的流程。请在发起流程的那个 Thread 里回复命令。".into(),
                     ));
                 };
+                let Some((id, space)) = self.transport.gitfab_room_scope(&command.room_id).await?
+                else {
+                    return Err(Error::Unauthorized("run_room_outside_project"));
+                };
+                if id != run.init.project_id {
+                    return Err(Error::Unauthorized("run_room_outside_project"));
+                }
+                self.room.check_space(&space, &command.sender_mxid).await?;
                 if run.init.requester_mxid != command.sender_mxid {
                     return Ok((
                         "refused:not_requester".into(),
@@ -505,9 +530,11 @@ impl<R: StageRoom> Orchestrator<'_, R> {
                 format!("GitFab：未能发起，{reason}"),
             ))
         };
-        let Some(project) = self.transport.room_project(&command.room_id).await? else {
+        let Some((project, space)) = self.transport.gitfab_room_scope(&command.room_id).await?
+        else {
             return refuse("此房间不是已登记的项目房间。");
         };
+        self.room.check_space(&space, &command.sender_mxid).await?;
         let agents = self.room_agents(&command.room_id).await?;
         let mut bindings = serde_json::Map::new();
         for (role, wanted) in ORCHESTRATOR_ROLES.iter().zip(&start.roles) {
@@ -1387,6 +1414,15 @@ pub(crate) struct MatrixStageRoom<'a> {
 }
 
 impl StageRoom for MatrixStageRoom<'_> {
+    async fn check_space(&self, space: &str, actor: &str) -> Result<()> {
+        if !self.gateway.viewer_joined(space, actor).await? {
+            return Err(Error::Unauthorized("project_membership_required"));
+        }
+        Ok(())
+    }
+    async fn check_command(&self, room: &str, actor: &str) -> Result<()> {
+        crate::api_gitfab::require_room_member(&self.gateway.state(room).await?, actor)
+    }
     fn git(&self) -> Option<&crate::orchestrator_git::GitHosts> {
         self.git
     }

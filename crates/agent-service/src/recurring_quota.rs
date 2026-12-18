@@ -91,6 +91,13 @@ impl Calendar {
         if self.time_zone.is_empty() || self.time_zone.len() > 128 {
             return Err(Error::TimeZone);
         }
+        #[cfg(test)]
+        if let Some(read) = test_zones::changed(&self.time_zone) {
+            return read
+                .ok_or(Error::TimeZone)?
+                .parse()
+                .map_err(|_| Error::TimeZone);
+        }
         self.time_zone.parse().map_err(|_| Error::TimeZone)
     }
 
@@ -288,3 +295,60 @@ impl Terms {
 
 #[cfg(test)]
 mod tests;
+
+/// Zones a test reads as a server whose time zone database changed reads
+/// them: as unknown, or with the rules of another zone (as when a zone's
+/// offsets change), so that each copy of a calendar stored with such a zone
+/// is read as it would be there, unchanged and with its digests. The list
+/// holds for the whole test process, so only a test that runs alone may use
+/// it, as the database tests do (one at a time).
+#[cfg(test)]
+pub(crate) mod test_zones {
+    use std::sync::Mutex;
+
+    /// Each zone changed, with the zone whose rules it reads by (none: it
+    /// is unknown).
+    static CHANGED: Mutex<Vec<(String, Option<String>)>> = Mutex::new(Vec::new());
+
+    /// The zone reads so until this is dropped.
+    pub(crate) struct Changed(String);
+
+    /// A database that no longer knows `zone`.
+    pub(crate) fn forget(zone: &str) -> Changed {
+        change(zone, None)
+    }
+
+    /// A database whose rules for `zone` are now those of `rules`: the zone
+    /// is known, and its periods are those `rules` gives.
+    pub(crate) fn read_as(zone: &str, rules: &str) -> Changed {
+        change(zone, Some(rules.to_owned()))
+    }
+
+    fn change(zone: &str, read: Option<String>) -> Changed {
+        CHANGED
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push((zone.to_owned(), read));
+        Changed(zone.to_owned())
+    }
+
+    impl Drop for Changed {
+        fn drop(&mut self) {
+            let mut zones = CHANGED.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(i) = zones.iter().position(|(z, _)| *z == self.0) {
+                zones.remove(i);
+            }
+        }
+    }
+
+    /// How `zone` reads, if a test changed it: `Some(None)` when it is
+    /// unknown, or the zone whose rules it reads by.
+    pub(super) fn changed(zone: &str) -> Option<Option<String>> {
+        CHANGED
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .find(|(z, _)| z == zone)
+            .map(|(_, read)| read.clone())
+    }
+}

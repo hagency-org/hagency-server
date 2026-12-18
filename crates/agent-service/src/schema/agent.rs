@@ -391,6 +391,15 @@ pub mod hagency_agent_v1 {
     }
 
     diesel::table! {
+        hagency_agent_v1.management_agent_fences (intent_id) {
+            intent_id -> Text,
+            fenced_at_ms -> Int8,
+            cause -> Text,
+            facts -> Text,
+        }
+    }
+
+    diesel::table! {
         hagency_agent_v1.management_agent_intents (id) {
             id -> Text,
             request_id -> Text,
@@ -639,6 +648,7 @@ pub mod hagency_agent_v1 {
             updated_at_ms -> Int8,
             publication_first -> Bool,
             ledger_replaced_epoch -> Nullable<Int8>,
+            account_key -> Nullable<Text>,
         }
     }
 
@@ -1053,6 +1063,17 @@ pub mod hagency_agent_v1 {
     }
 
     diesel::table! {
+        hagency_agent_v1.management_shared_demand_released_bindings (work_id) {
+            work_id -> Text,
+            demand_id -> Text,
+            runtime_id -> Text,
+            payload -> Text,
+            digest -> Text,
+            released_at_ms -> Int8,
+        }
+    }
+
+    diesel::table! {
         hagency_agent_v1.management_shared_demand_retries (demand_id, retry) {
             demand_id -> Text,
             retry -> Int8,
@@ -1102,6 +1123,8 @@ pub mod hagency_agent_v1 {
             last_polled_ms -> Int8,
             room_binding_id -> Nullable<Text>,
             room_binding_generation -> Nullable<Int8>,
+            control_revision -> Nullable<Int8>,
+            receipt_reason -> Nullable<Text>,
         }
     }
 
@@ -1212,6 +1235,15 @@ pub mod hagency_agent_v1 {
     }
 
     diesel::table! {
+        hagency_agent_v1.management_shared_runtime_fences (runtime_id) {
+            runtime_id -> Text,
+            fenced_at_ms -> Int8,
+            cause -> Text,
+            facts -> Text,
+        }
+    }
+
+    diesel::table! {
         hagency_agent_v1.management_shared_runtimes (id) {
             id -> Text,
             assignment_id -> Text,
@@ -1235,6 +1267,17 @@ pub mod hagency_agent_v1 {
     }
 
     diesel::table! {
+        hagency_agent_v1.management_shared_sent_again (room_id, event_id, agent_mxid) {
+            room_id -> Text,
+            event_id -> Text,
+            agent_mxid -> Text,
+            sender_mxid -> Text,
+            copy_event_id -> Text,
+            recorded_at_ms -> Int8,
+        }
+    }
+
+    diesel::table! {
         hagency_agent_v1.management_shared_work (id) {
             id -> Text,
             runtime_id -> Text,
@@ -1254,6 +1297,14 @@ pub mod hagency_agent_v1 {
             usage_complete -> Bool,
             lease_hash -> Nullable<Text>,
             lease_until_ms -> Int8,
+        }
+    }
+
+    diesel::table! {
+        hagency_agent_v1.management_shared_work_expiries (work_id) {
+            work_id -> Text,
+            expired_at_ms -> Int8,
+            cause -> Text,
         }
     }
 
@@ -1546,6 +1597,7 @@ pub mod hagency_agent_v1 {
             client_id -> Text,
             valid_until_ms -> Int8,
             revoked -> Bool,
+            activity_window_ms -> Nullable<Int8>,
         }
     }
 
@@ -1724,6 +1776,7 @@ pub mod hagency_agent_v1 {
     diesel::joinable!(management_shared_result_tickets -> management_shared_runtimes (runtime_id));
     diesel::joinable!(management_shared_runtimes -> management_shared_assignments (assignment_id));
     diesel::joinable!(management_shared_work -> management_shared_runtimes (runtime_id));
+    diesel::joinable!(management_shared_work_expiries -> management_shared_work (work_id));
     diesel::joinable!(management_shared_work_receipts -> management_shared_work (work_id));
     diesel::joinable!(management_shared_work_refusals -> management_shared_work (work_id));
     diesel::joinable!(management_verifications -> management_contributions (contribution_id));
@@ -1787,6 +1840,7 @@ pub mod hagency_agent_v1 {
         management_agent_budget_tickets,
         management_agent_decisions,
         management_agent_executor_commands,
+        management_agent_fences,
         management_agent_intents,
         management_agent_matrix,
         management_agent_matrix_checks,
@@ -1838,6 +1892,7 @@ pub mod hagency_agent_v1 {
         management_shared_controls,
         management_shared_demand_bindings,
         management_shared_demand_blocks,
+        management_shared_demand_released_bindings,
         management_shared_demand_retries,
         management_shared_demand_retry_starts,
         management_shared_demand_starts,
@@ -1852,8 +1907,11 @@ pub mod hagency_agent_v1 {
         management_shared_replies,
         management_shared_reply_deliveries,
         management_shared_result_tickets,
+        management_shared_runtime_fences,
         management_shared_runtimes,
+        management_shared_sent_again,
         management_shared_work,
+        management_shared_work_expiries,
         management_shared_work_receipts,
         management_shared_work_refusals,
         management_verifications,
