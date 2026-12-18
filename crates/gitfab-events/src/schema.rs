@@ -432,7 +432,7 @@ pub(crate) mod tests {
         e["repo_ref"] = json!("https://user:token@github.com/org/demo");
         assert_eq!(validate(&e).unwrap_err().code(), "invalid_field");
         let mut e = task("plan", "running");
-        e["artifact_refs"] = json!(["/Users/alice/work/report.json"]);
+        e["artifact_refs"] = json!(["/Users/fixture/work/report.json"]);
         assert_eq!(validate(&e).unwrap_err().code(), "invalid_field");
         let mut e = task("plan", "running");
         e["artifact_refs"] = json!([
