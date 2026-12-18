@@ -355,12 +355,9 @@ async fn run() -> anyhow::Result<()> {
             )
             .push(router);
     }
-    let mut service = matrix.service(router);
-    // Append would run inside embedded CORS; merge Vary after CORS completes.
-    service.hoops.insert(
-        0,
-        std::sync::Arc::new(hagency_server::frontend::frontend_vary),
-    );
+    // The outer middleware merges Vary after embedded CORS completes.
+    let service = matrix
+        .configure_service(Service::new(router).hoop(hagency_server::frontend::frontend_vary));
     let identity_worker = agent_service
         .as_ref()
         .zip(agent_inbox.as_ref())
