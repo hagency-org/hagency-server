@@ -12,13 +12,19 @@ dedicated empty database. A version tag must equal
 `v` plus `workspace.package.version` in Cargo.toml, including any prerelease suffix.
 
 PRs run spelling and dependency policy. Documentation-only changes skip Rust
-quality checks. Ordinary Agent management, budget, board and unit-test changes
-run quality checks. Deployment inputs, dependencies, startup, authentication,
+quality checks. Unit-test changes run quality checks. Deployment inputs, dependencies, startup, authentication,
 Matrix integration and unclassified production paths also run an amd64 image
-smoke covering PKCE, AS delivery, drain and restart. Changes to schema migrations,
+smoke covering PKCE, AS delivery, drain and restart. Changes to Agent management and project board production code, schema migrations,
 backup/restore or the deployment gates additionally exercise the stopped
 three-database and private-file restore drill. Mixed PRs run the highest required
 level, including the old path of a rename.
+
+Main image builds export intermediate BuildKit layers to the public GHCR package
+under separate `buildcache-amd64` and `buildcache-arm64` tags. PR smoke builds
+read the amd64 cache anonymously and build the reviewed checkout. A missing
+cache falls back to a normal build. The old Actions caches remain readable
+during the transition. Only main writes cache tags, and these tags are for
+BuildKit use, separate from the runnable release tags.
 
 Main pushes smoke the publication candidate by digest. Version tags run both smoke
 and restore on the same candidate before tagging. Weekly runs exercise both. Use

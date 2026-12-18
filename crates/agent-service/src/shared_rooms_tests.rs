@@ -1094,3 +1094,235 @@ async fn shared_room_reconcile_rejects_observation_aged_by_a_database_lock_wait(
         "stale facts cannot advance the binding state either"
     );
 }
+
+#[tokio::test]
+#[ignore = "requires dedicated PostgreSQL database via HAGENCY_AGENT_TEST_DATABASE_URL"]
+async fn pool_agent_room_binding_is_listed_survives_service_pause_and_can_be_left() {
+    let (f, request, assignment, matrix) = prepared_pool(true).await;
+    let space = "!agent-space:example.test";
+    let room = "!team-room:example.test";
+    let owner = &f.outsider.p;
+    let puppet = f
+        .domain
+        .managed_agent_matrix(owner, &f.policy, &request.id)
+        .await
+        .unwrap()
+        .unwrap()
+        .puppet_mxid;
+    {
+        let mut states = matrix.states.lock().unwrap();
+        states.insert(space.into(),vec![
+        json!({"type":"m.room.create","state_key":"","content":{"type":"m.space"}}),
+        json!({"type":"m.room.member","state_key":owner.mxid,"content":{"membership":"join"}}),
+        json!({"type":"m.room.power_levels","state_key":"","content":{"users":{owner.mxid.clone():100}}}),
+        json!({"type":"m.space.child","state_key":room,"content":{"via":["example.test"]}}),
+    ]);
+        let mut events = states[&request.room_id].clone();
+        events.retain(|e| e["state_key"] != puppet);
+        events.push(json!({"type":"m.room.power_levels","state_key":"","content":{"users":{owner.mxid.clone():100,SERVICE:100}}}));
+        states.insert(room.into(), events);
+    }
+    let sf = matrix
+        .gateway
+        .admin(space, &owner.mxid, None)
+        .await
+        .unwrap();
+    let project = f
+        .domain
+        .register_project(owner, space, &sf, crate::api::now_ms())
+        .await
+        .unwrap();
+    let rf = matrix
+        .gateway
+        .admin(room, &owner.mxid, Some(space))
+        .await
+        .unwrap();
+    f.domain
+        .register_room(owner, &project.id, room, &sf, &rf, crate::api::now_ms())
+        .await
+        .unwrap();
+    let input = crate::domain::BindRoom {
+        project_id: project.id.clone(),
+        room_id: room.into(),
+        idempotency_key: "add-team".into(),
+    };
+    let added = f
+        .domain
+        .try_bind_shared_room(
+            owner,
+            &assignment.agent_id,
+            &input,
+            &matrix.gateway,
+            &matrix.matrix,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    for _ in 0..3 {
+        f.domain
+            .reconcile_shared_room(&added.binding.id, &matrix.gateway, &matrix.matrix)
+            .await
+            .unwrap();
+    }
+    let id = added.binding.id.clone();
+    assert!(crate::domain::is_shared_room_binding(&id));
+
+    // The owner can find and read the binding it created; nobody else can.
+    let listed = f
+        .domain
+        .bindings(owner, &assignment.agent_id, crate::api::now_ms())
+        .await
+        .unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(
+        (listed[0].id.as_str(), listed[0].state.as_str()),
+        (id.as_str(), "active")
+    );
+    let read = f
+        .domain
+        .binding(owner, &id, crate::api::now_ms())
+        .await
+        .unwrap();
+    assert_eq!(
+        (read.room_id.as_str(), read.generation),
+        (room, added.binding.generation)
+    );
+    assert!(matches!(
+        f.domain
+            .binding(&f.owner.p, &id, crate::api::now_ms())
+            .await,
+        Err(Error::Unauthorized(_))
+    ));
+    assert!(matches!(
+        f.domain
+            .bindings(&f.owner.p, &assignment.agent_id, crate::api::now_ms())
+            .await,
+        Err(Error::Unauthorized(_))
+    ));
+    assert!(matches!(
+        f.domain
+            .leave_shared_room(&f.owner.p, &id, crate::api::now_ms())
+            .await,
+        Err(Error::Unauthorized(_))
+    ));
+
+    #[derive(QueryableByName)]
+    struct Served {
+        #[diesel(sql_type=BigInt)]
+        count: i64,
+    }
+    let mut db = AsyncPgConnection::establish(&f.url).await.unwrap();
+    let served = async |db: &mut AsyncPgConnection| {
+        sql_query("SELECT count(*)::bigint AS count FROM hagency_agent_v1.shared_room_memberships WHERE binding_id=$1")
+            .bind::<Text, _>(&id)
+            .get_result::<Served>(db)
+            .await
+            .unwrap()
+            .count
+    };
+    assert_eq!(served(&mut db).await, 1);
+
+    // A temporary administrator pause stops serving but keeps the membership.
+    let calls = matrix.calls.lock().unwrap().len();
+    let facts = matrix
+        .gateway
+        .admin(room, &owner.mxid, Some(space))
+        .await
+        .unwrap();
+    f.domain
+        .suspend_room_bindings(owner, &project.id, room, &facts, crate::api::now_ms())
+        .await
+        .unwrap();
+    for _ in 0..2 {
+        f.domain
+            .reconcile_shared_room(&id, &matrix.gateway, &matrix.matrix)
+            .await
+            .unwrap();
+    }
+    let paused = f
+        .domain
+        .binding(owner, &id, crate::api::now_ms())
+        .await
+        .unwrap();
+    assert_eq!(
+        (paused.state.as_str(), paused.generation),
+        ("active", added.binding.generation),
+        "a service pause is not a loss of room authority"
+    );
+    assert_eq!(
+        matrix.calls.lock().unwrap().len(),
+        calls,
+        "no Matrix leave while paused"
+    );
+    assert_eq!(served(&mut db).await, 0, "paused rooms are not served");
+    let facts = matrix
+        .gateway
+        .admin(room, &owner.mxid, Some(space))
+        .await
+        .unwrap();
+    f.domain
+        .clear_room_pause(owner, &project.id, room, &facts, crate::api::now_ms())
+        .await
+        .unwrap();
+    assert_eq!(
+        served(&mut db).await,
+        1,
+        "clearing the pause restores service"
+    );
+
+    // Owner leave is durable intent; the reconciler performs the departure.
+    let leaving = f
+        .domain
+        .leave_shared_room(owner, &id, crate::api::now_ms())
+        .await
+        .unwrap();
+    assert_eq!(leaving.state, "leaving");
+    assert_eq!(leaving.generation, added.binding.generation + 1);
+    assert_eq!(served(&mut db).await, 0);
+    for _ in 0..2 {
+        f.domain
+            .reconcile_shared_room(&id, &matrix.gateway, &matrix.matrix)
+            .await
+            .unwrap();
+    }
+    assert!(
+        matrix
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|c| c.ends_with("/leave"))
+    );
+    let left = f
+        .domain
+        .leave_shared_room(owner, &id, crate::api::now_ms())
+        .await
+        .unwrap();
+    assert_eq!(
+        (left.state.as_str(), left.generation),
+        ("left", leaving.generation)
+    );
+    #[derive(QueryableByName)]
+    struct Reason {
+        #[diesel(sql_type=diesel::sql_types::Nullable<Text>)]
+        departure_reason: Option<String>,
+    }
+    assert_eq!(
+        sql_query("SELECT departure_reason FROM hagency_agent_v1.shared_agent_rooms WHERE id=$1")
+            .bind::<Text, _>(&id)
+            .get_result::<Reason>(&mut db)
+            .await
+            .unwrap()
+            .departure_reason,
+        None,
+        "an owner departure is never restored by a later reallocation"
+    );
+    assert_eq!(
+        f.domain
+            .bindings(owner, &assignment.agent_id, crate::api::now_ms())
+            .await
+            .unwrap()[0]
+            .state,
+        "left"
+    );
+}

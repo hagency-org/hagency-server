@@ -8,6 +8,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 
 pub const PROTOCOL: &str = "hagency-management-v1";
+pub(crate) const SHARED_AGENT_E2EE: &str = "shared-agent-e2ee-v1";
 pub const MAX_BYTES: usize = 16 * 1024;
 pub const MAX_PAGE: i64 = 32;
 
@@ -49,6 +50,7 @@ pub struct ManagementPolicy {
     agent_budget_deltas: bool,
     shared_budget_execution: bool,
     pool_grant_succession: bool,
+    shared_demand_reoffers: bool,
 }
 impl ManagementPolicy {
     pub fn new(administrator: String, server: &str) -> Result<Self> {
@@ -82,6 +84,7 @@ impl ManagementPolicy {
             agent_budget_deltas: false,
             shared_budget_execution: false,
             pool_grant_succession: false,
+            shared_demand_reoffers: false,
         }
     }
     /// Renewal and amendment of pool grants, and Agent lifetime following the
@@ -238,14 +241,34 @@ impl ManagementPolicy {
         self.project_reservations = enabled;
         self
     }
+    /// Time-limit rule 3: a message whose process ended before its turn
+    /// began is taken back and offered again, for an executor that says it
+    /// takes messages back (`shared-demand-retry-v2`). Its own switch, and
+    /// only with demand retries, which keep working when it is off.
+    pub fn with_shared_demand_reoffers(mut self, enabled: bool) -> Self {
+        self.shared_demand_reoffers = enabled;
+        self
+    }
+    /// The switch and every gate of demand retries: discovery, the retry
+    /// route, the poll and the database's release all follow this one
+    /// predicate.
+    pub fn shared_demand_reoffers(&self) -> bool {
+        self.shared_demand_reoffers && self.shared_demand_retries()
+    }
     /// Every gate of the shared demand retry route (ADR-193 amendment): the
     /// route and the advertised capability use this one predicate.
     pub fn shared_demand_retries(&self) -> bool {
+        self.shared_automatic_delivery()
+    }
+    pub(crate) fn shared_issuance(&self) -> bool {
         self.shared_execution()
             && self.agent_matrix_provisioning()
             && self.agent_executor()
             && self.agent_admission()
             && self.project_reservations()
+    }
+    pub(crate) fn shared_automatic_delivery(&self) -> bool {
+        self.shared_issuance()
             && self.shared_successors()
             && self.shared_durable_intake()
             && self.shared_demands()
@@ -286,6 +309,7 @@ pub enum Runtime {
     Codex,
     Claude,
     Octos,
+    Antigravity,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -301,6 +325,13 @@ pub struct ContributionInput {
     pub runtime: Runtime,
     pub capabilities: BTreeSet<String>,
     pub coordinator_mxid: String,
+    /// The provider account the resource runs on, as a digest the Desktop
+    /// makes for this owner. The pools of one account are offered from one
+    /// device. Absent when the Desktop sends none, and for a runtime whose
+    /// account reads differently on each computer (Octos). It is not part of
+    /// the command's replay digest.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_key: Option<String>,
 }
 fn is_false(value: &bool) -> bool {
     !*value
@@ -309,6 +340,14 @@ impl ContributionInput {
     pub(crate) fn validate(&self, server: &str) -> Result<()> {
         key(&self.command_id)?;
         key(&self.resource_id)?;
+        if self.account_key.as_ref().is_some_and(|account| {
+            account.len() != 64
+                || !account
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        }) {
+            return Err(Error::Invalid("invalid_resource_account"));
+        }
         if self.resource_revision.len() != 64
             || !self
                 .resource_revision

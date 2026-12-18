@@ -34,6 +34,21 @@ pub struct ApprovalQuery {
     execution_thread: Option<String>,
     room_allowance_after: Option<String>,
 }
+/// That the reader sent `event_id`, a message of theirs in `room_id`, again
+/// to `agents` (their Matrix IDs) as `copy_event_id`.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SentAgain {
+    room_id: String,
+    event_id: String,
+    copy_event_id: String,
+    agents: Vec<String>,
+}
+#[derive(QueryableByName)]
+struct Agent {
+    #[diesel(sql_type=Text)]
+    mxid: String,
+}
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct DecideApproval {
@@ -131,6 +146,7 @@ fn plain_request_runtime(request: &Value, requester_decides: bool) -> Result<&'s
     let runtime = match request["method"].as_str() {
         Some("claude/can_use_tool") => "claude",
         Some("octos/can_use_tool") => "octos",
+        Some("antigravity/can_use_tool") => "antigravity",
         _ => return Err(invalid()),
     };
     if request["sessionAllowed"] != false
@@ -177,12 +193,15 @@ fn may_decide(a: &Row, payload: &Value, p: &Principal) -> bool {
     a.owner_user_id == p.user_id
         || (a.requester_mxid == p.mxid && payload["request"]["managerCanDecide"] == true)
 }
-async fn row(db: &mut AsyncPgConnection, id: &str) -> Result<Row> {
-    sql_query("SELECT * FROM hagency_agent_v1.management_shared_approvals WHERE id=$1 FOR UPDATE")
-        .bind::<Text, _>(id)
-        .get_result(db)
-        .await
-        .map_err(hidden)
+async fn row(db: &mut AsyncPgConnection, id: &str, lock: bool) -> Result<Row> {
+    let locking = if lock { " FOR UPDATE" } else { "" };
+    sql_query(format!(
+        "SELECT * FROM hagency_agent_v1.management_shared_approvals WHERE id=$1{locking}"
+    ))
+    .bind::<Text, _>(id)
+    .get_result(db)
+    .await
+    .map_err(hidden)
 }
 async fn live_request(db: &mut AsyncPgConnection, a: &Row, server: &str, now: i64) -> Result<bool> {
     let r = runtime(db, &a.runtime_id).await?;
@@ -225,7 +244,7 @@ impl DomainStore {
    let now=clock(db).await?;let r=runtime(db,&input.authority.runtime_command_id).await?;
    let c=require_activity(db,p,&r,&input.authority,&self.server,now).await?;
    if request_runtime.is_some_and(|runtime| runtime!=c.runtime)
-    || (c.runtime=="claude" || c.runtime=="octos") && (request["sessionAllowed"]!=false || request["managerCanDecide"]!=input.requester_decides)
+    || matches!(c.runtime, "claude" | "octos" | "antigravity") && (request["sessionAllowed"]!=false || request["managerCanDecide"]!=input.requester_decides)
     // The sender may only be given requests the daemon already limits to the
     // Agent's own folder or the sandboxed native tool.
     || input.requester_decides && request["managerCanDecide"]!=true {
@@ -244,7 +263,7 @@ impl DomainStore {
    if let Some(old)=old {let payload:Value=decode(&old.payload)?;if old.work_id!=w.id || old.owner_user_id!=p.user_id || payload["request"]!=input.request || requester_decides(&payload)!=input.requester_decides{return Err(Error::Conflict("approval_request_changed"));}return Ok(json!({"approval":payload,"digest":old.digest}));}
    if sql_query("SELECT count(*)>=16 AS matched FROM hagency_agent_v1.management_shared_approvals WHERE runtime_id=$1 AND NOT consumed AND expires_at_ms>$2").bind::<Text,_>(&r.id).bind::<BigInt,_>(now).get_result::<Flag>(db).await?.matched {return Err(Error::Unavailable("approval_queue_full"));}
    let expires=(now+input.remaining_ms).min(reserve_lifetime(db,&c.reserve_command,now).await?);
-   let mut payload=json!({"id":input.id,"workId":w.id,"agentId":c.reserve_command.proposed_agent_id,"agentName":c.reserve_command.definition.name,"roomId":work.room_id,"eventId":work.event_id,"threadRoot":work.thread_root,"requesterMxid":work.requester_mxid,"ownerMxid":p.mxid,"request":input.request,"expiresAtMs":expires,"sessionScope":match c.runtime {"claude"=>"current_claude_session","octos"=>"current_octos_session",_=>"current_codex_session"}});
+   let mut payload=json!({"id":input.id,"workId":w.id,"agentId":c.reserve_command.proposed_agent_id,"agentName":c.reserve_command.definition.name,"roomId":work.room_id,"eventId":work.event_id,"threadRoot":work.thread_root,"requesterMxid":work.requester_mxid,"ownerMxid":p.mxid,"request":input.request,"expiresAtMs":expires,"sessionScope":match c.runtime {"claude"=>"current_claude_session","octos"=>"current_octos_session","antigravity"=>"current_antigravity_session",_=>"current_codex_session"}});
    if encrypted.is_some(){let m=membership(db,&r).await?;payload["agentMxid"]=json!(m.puppet_mxid);payload["managerMxid"]=json!(c.reserve_command.manager_mxid);}
    if input.requester_decides {payload["deciderMxid"]=json!(work.requester_mxid);}
    let digest=allocation_digest(&payload)?;
@@ -283,6 +302,120 @@ impl DomainStore {
         Ok(result)
     }
 
+    /// Records that the reader sent a message of theirs again to some of the
+    /// Agents it was sent to, once the copy is sent: the status then offers it
+    /// to them no more (`sentAgain`). Recorded only for an Agent the server
+    /// kept the message for, as sent by the reader in that room; one record
+    /// for each message and Agent, kept with the first copy named, so that
+    /// asking again changes nothing. The server cannot check that the copy
+    /// exists: a reader can only withdraw offers made to themselves. Answers
+    /// the Agents of the request that the reader has such a record for. A
+    /// request that would record nothing new is answered from a read alone.
+    /// The record is kept without end, as the message's own rows are.
+    pub async fn record_shared_sent_again(&self, p: &Principal, input: SentAgain) -> Result<Value> {
+        let event = |id: &str| {
+            id.starts_with('$')
+                && (2..=255).contains(&id.len())
+                && !id.chars().any(|c| c.is_control() || c.is_whitespace())
+        };
+        if input.room_id.len() > 255
+            || !input.room_id.starts_with('!')
+            || input.room_id.chars().any(char::is_control)
+        {
+            return Err(Error::Invalid("invalid_room"));
+        }
+        if !event(&input.event_id)
+            || !event(&input.copy_event_id)
+            || input.event_id == input.copy_event_id
+        {
+            return Err(Error::Invalid("invalid_event"));
+        }
+        let agents = input
+            .agents
+            .iter()
+            .cloned()
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .collect::<Vec<_>>();
+        if agents.is_empty()
+            || agents.len() > 64
+            || agents.iter().any(|agent| {
+                !agent.starts_with('@')
+                    || agent.len() > 255
+                    || agent.chars().any(|c| c.is_control() || c.is_whitespace())
+            })
+        {
+            return Err(Error::Invalid("invalid_agents"));
+        }
+        // The Agents of the request that the message was kept for, in the
+        // clear or waiting to be read, as sent by the reader in that room.
+        let kept = |set: &str| {
+            format!(
+                "SELECT DISTINCT mx.puppet_mxid FROM hagency_agent_v1.management_agent_matrix mx \
+                 WHERE mx.puppet_mxid=ANY({set}) AND (EXISTS(SELECT 1 FROM hagency_agent_v1.management_shared_intake i \
+                   WHERE i.assignment_id=mx.assignment_id AND i.event_id=$2 AND i.event_payload::jsonb->>'room_id'=$1 \
+                     AND i.event_payload::jsonb->>'sender_mxid'=$3) \
+                 OR EXISTS(SELECT 1 FROM hagency_agent_v1.management_shared_e2ee_candidates c \
+                   WHERE c.assignment_id=mx.assignment_id AND c.event_id=$2 AND c.payload::jsonb->>'room_id'=$1 \
+                     AND c.payload::jsonb->>'sender_mxid'=$3))"
+            )
+        };
+        let recorded = async |db: &mut AsyncPgConnection| -> Result<Value> {
+            let recorded = sql_query("SELECT agent_mxid AS mxid FROM hagency_agent_v1.management_shared_sent_again WHERE room_id=$1 AND event_id=$2 AND sender_mxid=$3 AND agent_mxid=ANY($4) ORDER BY 1")
+                .bind::<Text, _>(&input.room_id)
+                .bind::<Text, _>(&input.event_id)
+                .bind::<Text, _>(&p.mxid)
+                .bind::<Array<Text>, _>(&agents)
+                .load::<Agent>(db)
+                .await?;
+            Ok(json!({"recorded": recorded.into_iter().map(|a| a.mxid).collect::<Vec<_>>()}))
+        };
+        // A client posts a record again after a restart, for each copy it
+        // still knows of: when every Agent it could be recorded for has it,
+        // the answer is read, and the domain writer, which renewals of
+        // running work wait for, is not taken.
+        let answered = self
+            .db
+            .transaction(async |db: &mut AsyncPgConnection| {
+                Self::authorize_identity(db, p, 0).await?;
+                let missing = sql_query(format!(
+                    "SELECT EXISTS(SELECT 1 FROM ({}) k(mxid) WHERE NOT EXISTS(\
+                     SELECT 1 FROM hagency_agent_v1.management_shared_sent_again s \
+                     WHERE s.room_id=$1 AND s.event_id=$2 AND s.sender_mxid=$3 AND s.agent_mxid=k.mxid)) AS matched",
+                    kept("$4")
+                ))
+                .bind::<Text, _>(&input.room_id)
+                .bind::<Text, _>(&input.event_id)
+                .bind::<Text, _>(&p.mxid)
+                .bind::<Array<Text>, _>(&agents)
+                .get_result::<Flag>(db)
+                .await?
+                .matched;
+                if missing {
+                    return Ok(None);
+                }
+                recorded(db).await.map(Some)
+            })
+            .await?;
+        if let Some(answer) = answered {
+            return Ok(answer);
+        }
+        self.db.write_transaction(async |db: &mut AsyncPgConnection| {
+            Self::authorize(db, p, 0).await?;
+            let now = clock(db).await?;
+            sql_query(format!("INSERT INTO hagency_agent_v1.management_shared_sent_again(room_id,event_id,agent_mxid,sender_mxid,copy_event_id,recorded_at_ms) SELECT $1,$2,k.mxid,$3,$4,$5 FROM ({}) k(mxid) ON CONFLICT DO NOTHING", kept("$6")))
+                .bind::<Text, _>(&input.room_id)
+                .bind::<Text, _>(&input.event_id)
+                .bind::<Text, _>(&p.mxid)
+                .bind::<Text, _>(&input.copy_event_id)
+                .bind::<BigInt, _>(now)
+                .bind::<Array<Text>, _>(&agents)
+                .execute(db)
+                .await?;
+            recorded(db).await
+        }).await
+    }
+
     pub async fn shared_approvals(&self, p: &Principal, input: ApprovalQuery) -> Result<Value> {
         if input
             .room_id
@@ -315,14 +448,14 @@ impl DomainStore {
                     result.push(json!({"approval":payload,"digest":a.digest,"decision":a.decision,"canDecide":can}));
                 }
             }
-            let executions = chat_status::query(db, p, input.room_id.as_deref(), input.execution_thread.as_deref(), now).await?;
+            let executions = chat_status::query(db, p, input.room_id.as_deref(), input.execution_thread.as_deref(), now, &self.server).await?;
             Ok(json!({"approvals":result,"executions":executions,"executionThreadFilter":true}))
         }).await
     }
     pub async fn shared_approval(&self, p: &Principal, id: &str) -> Result<Value> {
         key(id)?;
-        self.db.transaction(async |db| {
-            let a = row(db, id).await?;
+        self.db.read_transaction(async |db| {
+            let a = row(db, id, false).await?;
             let payload: Value = decode(&a.payload)?;
             if !may_read(&a, &payload, p) {
                 return Err(Error::Unauthorized("approval_reader_required"));
@@ -348,7 +481,7 @@ impl DomainStore {
             return Err(Error::Invalid("invalid_permission_decision"));
         }
         self.db.write_transaction(async|db:&mut AsyncPgConnection|{
-   let a=row(db,&input.id).await?;
+   let a=row(db, &input.id, true).await?;
    let reviewed:Value=decode(&a.payload)?;
    if !may_decide(&a,&reviewed,p) {return Err(Error::Unauthorized(if requester_decides(&reviewed) {"approval_requester_required"} else {"resource_owner_required"}));}
    if a.digest!=input.digest {return Err(Error::Conflict("approval_request_changed"));}
@@ -362,14 +495,34 @@ impl DomainStore {
     }
     pub async fn take_shared_approval(&self, p: &Principal, input: TakeApproval) -> Result<Value> {
         key(&input.id)?;
-        self.db.write_transaction(async|db:&mut AsyncPgConnection|{
-   let a=row(db,&input.id).await?;let r=runtime(db,&a.runtime_id).await?;let now=clock(db).await?;
-   require_activity(db,p,&r,&input.authority,&self.server,now).await?;
-   if a.digest!=input.digest || a.owner_user_id!=p.user_id {return Err(Error::Unauthorized("approval_request_changed"));}
-   if !live_request(db,&a,&self.server,now).await? {return Err(Error::Conflict("approval_expired"));}
-   if a.decision.is_some() {sql_query("UPDATE hagency_agent_v1.management_shared_approvals SET consumed=true WHERE id=$1 AND NOT consumed").bind::<Text,_>(&a.id).execute(db).await?;}
-   Ok(json!({"id":a.id,"digest":a.digest,"decision":a.decision,"ownerApproved":a.decision_by_owner,"decidedByMxid":a.decided_by_mxid}))
-  }).await
+        let checked = async |db: &mut AsyncPgConnection, lock| {
+            let a = row(db, &input.id, lock).await?;
+            let r = runtime(db, &a.runtime_id).await?;
+            let now = clock(db).await?;
+            require_activity(db, p, &r, &input.authority, &self.server, now).await?;
+            if a.digest != input.digest || a.owner_user_id != p.user_id {
+                return Err(Error::Unauthorized("approval_request_changed"));
+            }
+            if !live_request(db, &a, &self.server, now).await? {
+                return Err(Error::Conflict("approval_expired"));
+            }
+            Ok(a)
+        };
+        let mut a = self
+            .db
+            .read_transaction(async |db| checked(db, false).await)
+            .await?;
+        if a.decision.is_some() {
+            a = self.db.write_transaction(async |db| {
+                let a = checked(db, true).await?;
+                sql_query("UPDATE hagency_agent_v1.management_shared_approvals SET consumed=true WHERE id=$1 AND decision IS NOT NULL AND NOT consumed")
+                    .bind::<Text,_>(&a.id).execute(db).await?;
+                Ok(a)
+            }).await?;
+        }
+        Ok(
+            json!({"id":a.id,"digest":a.digest,"decision":a.decision,"ownerApproved":a.decision_by_owner,"decidedByMxid":a.decided_by_mxid}),
+        )
     }
 }
 
@@ -488,5 +641,26 @@ mod claude_tests {
         let mut wrong = request;
         wrong["params"]["extra"] = json!(true);
         assert!(plain_request_runtime(&wrong, false).is_err());
+    }
+    #[test]
+    fn shared_antigravity_permission_uses_a_closed_schema_the_sender_may_decide() {
+        let request = json!({"id":"approval-1","method":"antigravity/can_use_tool",
+            "params":{"sessionId":"session-1","toolName":"run_command","input":{"CommandLine":"ls"}},
+            "sessionAllowed":false,"managerCanDecide":false});
+        assert_eq!(
+            plain_request_runtime(&request, false).unwrap(),
+            "antigravity"
+        );
+        assert!(plain_request_runtime(&request, true).is_err());
+        let mut delegated = request.clone();
+        delegated["managerCanDecide"] = json!(true);
+        assert_eq!(
+            plain_request_runtime(&delegated, true).unwrap(),
+            "antigravity"
+        );
+        assert!(plain_request_runtime(&delegated, false).is_err());
+        let mut session = delegated;
+        session["sessionAllowed"] = json!(true);
+        assert!(plain_request_runtime(&session, true).is_err());
     }
 }

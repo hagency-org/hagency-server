@@ -6,8 +6,6 @@ mod approvals;
 pub(super) mod context;
 #[path = "management_shared_budget_refusals.rs"]
 mod refusals;
-#[path = "management_shared_revisions.rs"]
-pub(crate) mod revisions;
 use diesel::sql_types::Array;
 
 use crate::management_shared_work_types::*;
@@ -63,6 +61,25 @@ fn item(w: &WorkRow, r: &Runtime) -> Result<SharedWorkItem> {
         return Err(Error::Conflict("shared_work_changed"));
     }
     Ok(v)
+}
+/// Whether an applied budget retired `r`, a plain process (the assignment
+/// protocol). Only a budget process (version 3) is held to a budget: its work
+/// poll checks the head and the ceiling. A plain one is given no new work
+/// (route_shared_event, demands::promote), and what it was given before is
+/// not begun: its work poll ends that work `cancelled`, as a period's turn
+/// does, and an acknowledgement or a start of it is refused as definitively
+/// not started. Work that has begun is left alone: its end is unknown, and
+/// it is never run again.
+async fn budget_retired(
+    db: &mut AsyncPgConnection,
+    protocol: WorkProtocol,
+    r: &Runtime,
+) -> Result<bool> {
+    if !matches!(protocol, WorkProtocol::Assignment) {
+        return Ok(false);
+    }
+    let request = original(db, r).await?.request_id;
+    demands::has_applied_budget(db, &request).await
 }
 async fn require_activity(
     db: &mut AsyncPgConnection,
@@ -190,6 +207,11 @@ impl DomainStore {
 
                 let r=runtime(db,&id.id).await?;let w=original(db,&r).await?;let c=command(&r,&self.server)?;let now=clock(db).await?;
                 if !runtime_issuing(db,policy,&r).await? || r.state!="qualified" || r.activity_until_ms<=now || received<c.issued_at_ms || received>now || now-received>86_400_000 || !current(db,&r,&w,&c,now).await? {return Ok(());}
+                // Only a budget process (version 3) is held to a budget: its
+                // work poll checks the head and the ceiling. A plain process
+                // of an Agent with an applied budget is passed over, as one
+                // that does not qualify is: no work, no record.
+                if runtime_version(&r)?!=3 && demands::has_applied_budget(db,&w.request_id).await? {return Ok(());}
                 let m=membership_for(db,&r,&event.room_id).await?;facts(&m,&observed)?;
                 if observed.encrypted!=event.encrypted || event.room_id!=m.room_id || !m.addressed_by(&event.sender_mxid,&event.mentioned_mxids,observed.requires_mention) {return Err(Error::Unauthorized("shared_room_authority_changed"));}
                 let old=sql_query("SELECT w.* FROM hagency_agent_v1.management_shared_work w JOIN hagency_agent_v1.management_shared_runtimes old ON old.id=w.runtime_id WHERE old.assignment_id=$1 AND w.event_id=$2").bind::<Text,_>(&r.assignment_id).bind::<Text,_>(&event.event_id).get_result::<WorkRow>(db).await.optional()?;
@@ -221,8 +243,8 @@ impl DomainStore {
         }
         let (m, requester) = {
             self.db
-                .write_transaction(async |db: &mut AsyncPgConnection| {
-                    Self::authorize(db, p, 0).await?;
+                .read_transaction(async |db: &mut AsyncPgConnection| {
+                    Self::authorize_identity(db, p, 0).await?;
                     let r = runtime(db, &a.runtime_command_id).await?;
                     protocol.check(&r)?;
                     require_budget_head(db, &r, &self.server).await?;
@@ -288,10 +310,10 @@ impl DomainStore {
             .await?;
         self.db.write_transaction(async|db:&mut AsyncPgConnection| {Self::authorize(db,p,0).await?;let r=runtime(db,&a.runtime_command_id).await?;protocol.check(&r)?;require_budget_head(db,&r,&self.server).await?;let now=clock(db).await?;if !runtime_issuing(db,policy,&r).await?{return Err(Error::Unavailable("shared_successor_issuance_unavailable"));}worker_protocol::require(db,p,now).await?;require_activity(db,p,&r,&a,&self.server,now).await?;facts(&membership(db,&r).await?,&observed)?;
             if matches!(protocol,WorkProtocol::Assignment) { demands::promote(db,p,policy,&r,&self.server,now).await?; } else {demands::budget::promote(db,p,policy,&r,&self.server,now).await?;}
-            let scope=command(&r,&self.server)?;
-            if let Some(calendar)=scope.reserve_command.pool_grant.as_ref().and_then(|g|g.calendar.as_ref()) {
-                let period=calendar.period_at(now as u64).map_err(|_|Error::Conflict("agent_period_changed"))?;
-                sql_query("UPDATE hagency_agent_v1.management_shared_work SET state='cancelled' WHERE runtime_id=$1 AND state IN ('queued','acknowledged') AND started_at_ms IS NULL AND created_at_ms<$2").bind::<Text,_>(&r.id).bind::<BigInt,_>(period.start_ms as i64).execute(db).await?;
+            lapse_unbegun(db,&r.id,now,period_start(&command(&r,&self.server)?,now)?).await?;
+            if budget_retired(db,protocol,&r).await? {
+                sql_query("UPDATE hagency_agent_v1.management_shared_work SET state='cancelled' WHERE runtime_id=$1 AND state IN ('queued','acknowledged') AND started_at_ms IS NULL").bind::<Text,_>(&r.id).execute(db).await?;
+                return Ok(None);
             }
             let row=sql_query("SELECT * FROM hagency_agent_v1.management_shared_work WHERE runtime_id=$1 AND state IN('queued','acknowledged') ORDER BY created_at_ms,id LIMIT 1").bind::<Text,_>(&r.id).get_result::<WorkRow>(db).await.optional()?;row.map(|w|item(&w,&r)).transpose()
         }).await
@@ -348,6 +370,7 @@ impl DomainStore {
                 let period=calendar.period_at(now as u64).map_err(|_|Error::Conflict("agent_period_changed"))?;
                 if v.created_at_ms<period.start_ms as i64 || v.created_at_ms>=period.end_ms as i64 {return Err(Error::Conflict("agent_period_changed"));}
             }
+            if w.started_at_ms.is_none() && budget_retired(db,protocol,&r).await? {return Err(Error::Conflict("shared_work_definitively_not_started"));}
             if w.state=="queued" {sql_query("UPDATE hagency_agent_v1.management_shared_work SET state='acknowledged',acknowledged_at_ms=$2 WHERE id=$1").bind::<Text,_>(&w.id).bind::<BigInt,_>(now).execute(db).await?;}Ok(())
         }).await
     }
@@ -390,21 +413,110 @@ impl DomainStore {
                 Some(&input.work_id),
             )
             .await?;
-        self.db.write_transaction(async|db:&mut AsyncPgConnection| {Self::authorize(db,p,0).await?;let r=runtime(db,&input.authority.runtime_command_id).await?;protocol.check(&r)?;require_budget_head(db,&r,&self.server).await?;let now=clock(db).await?;if !runtime_issuing(db,policy,&r).await?{return Err(Error::Unavailable("shared_successor_issuance_unavailable"));}worker_protocol::require(db,p,now).await?;require_activity(db,p,&r,&input.authority,&self.server,now).await?;let w=work_row(db,&input.work_id).await?;let v=item(&w,&r)?;facts(&work_membership(db,&r,&v).await?,&observed)?;context::require_plain(db,&w.id).await?;refusals::ensure_unfenced(db,&w.id).await?;
+        self.db.write_transaction(async|db:&mut AsyncPgConnection| {Self::authorize(db,p,0).await?;let r=runtime(db,&input.authority.runtime_command_id).await?;protocol.check(&r)?;require_budget_head(db,&r,&self.server).await?;let now=clock(db).await?;if !runtime_issuing(db,policy,&r).await?{return Err(Error::Unavailable("shared_successor_issuance_unavailable"));}worker_protocol::require(db,p,now).await?;require_activity(db,p,&r,&input.authority,&self.server,now).await?;
+            // Work whose message has ended is given up first, as at the work
+            // poll, and its start refused below (`shared_work_not_started`).
+            let lapsed=lapse_unbegun(db,&r.id,now,period_start(&command(&r,&self.server)?,now)?).await?;
+            kept(lapsed,async{
+            let w=work_row(db,&input.work_id).await?;let v=item(&w,&r)?;facts(&work_membership(db,&r,&v).await?,&observed)?;context::require_plain(db,&w.id).await?;refusals::ensure_unfenced(db,&w.id).await?;
             if w.digest!=input.work_digest {return Err(Error::Conflict("shared_work_changed"));}
             let scope=command(&r,&self.server)?;
             if let Some(calendar)=scope.reserve_command.pool_grant.as_ref().and_then(|g|g.calendar.as_ref()) {
                 let period=calendar.period_at(now as u64).map_err(|_|Error::Conflict("agent_period_changed"))?;
                 if v.created_at_ms<period.start_ms as i64 || v.created_at_ms>=period.end_ms as i64 {return Err(Error::Conflict("agent_period_changed"));}
             }
+            if w.started_at_ms.is_none() && budget_retired(db,protocol,&r).await? {return Err(Error::Conflict("shared_work_definitively_not_started"));}
             if w.state=="queued" {return Err(Error::Conflict("shared_work_not_acknowledged"));}
             let newly=w.state=="acknowledged";
             if newly {let busy=sql_query("SELECT EXISTS(SELECT 1 FROM hagency_agent_v1.management_shared_work WHERE runtime_id=$1 AND (state IN('started','unknown') OR (started_at_ms IS NOT NULL AND NOT usage_complete))) AS matched").bind::<Text,_>(&r.id).get_result::<Flag>(db).await?.matched;if busy {return Err(Error::Conflict("shared_work_unsettled"));}
                 sql_query("UPDATE hagency_agent_v1.management_shared_work SET state='started',started_at_ms=$2,start_epoch=$3 WHERE id=$1").bind::<Text,_>(&w.id).bind::<BigInt,_>(now).bind::<BigInt,_>(input.authority.epoch).execute(db).await?;
+            }else if w.started_at_ms.is_none(){
+                // `newlyStarted: false` answers only work whose start was
+                // recorded; work that ended before it began is refused, as
+                // on the context route.
+                return Err(Error::Conflict("shared_work_not_started"));
             }
             Ok(SharedWorkStart {work:v,work_digest:w.digest,activity_epoch:input.authority.epoch,newly_started:newly})
-        }).await
+            }.await)
+        }).await?
     }
+}
+
+/// Where the period that `now` lies in began, for a reservation with periods,
+/// as the work poll reads it (`agent_period_changed` when `now` lies in none);
+/// `None` for one without.
+pub(super) fn period_start(scope: &RuntimeScope, now: i64) -> Result<Option<i64>> {
+    scope
+        .reserve_command
+        .pool_grant
+        .as_ref()
+        .and_then(|g| g.calendar.as_ref())
+        .map(|calendar| {
+            calendar
+                .period_at(now as u64)
+                .map(|period| period.start_ms as i64)
+                .map_err(|_| Error::Conflict("agent_period_changed"))
+        })
+        .transpose()
+}
+
+/// The answer of a step that gave work up (`lapse_unbegun`, `lapsed`) before
+/// it was refused: the refusal is answered and the record of that end is kept,
+/// as the step's transaction commits. Any other failure undoes the step.
+pub(super) fn kept<T>(lapsed: bool, answer: Result<T>) -> Result<Result<T>> {
+    match answer {
+        Err(refused @ Error::Conflict(_)) if lapsed => Ok(Err(refused)),
+        answer => answer.map(Ok),
+    }
+}
+
+/// A message is answered within 24 hours of its arrival, and in the period it
+/// arrived in, as one that still waits ends then (`intake::expire`). Work
+/// given to process `runtime` that it has not begun is given up once either
+/// is over, so that a process that lives on and never begins it does not
+/// hold the message, and the Agent's later messages, longer. No start was
+/// recorded for it, and every start route refuses it from now on, so nothing
+/// of it has run or will. Work is made at its message's arrival
+/// (`created_at_ms`). Its end is recorded with the one that came first, its
+/// hours (`day`) or its period (`period`, for a reservation with periods
+/// that began at `period_start`): its message reads as expired. Called by
+/// the work poll, both start routes and the renewal of a process's activity
+/// lease, so that its end does not wait for a work poll. Says whether it
+/// gave any work up.
+pub(super) async fn lapse_unbegun(
+    db: &mut AsyncPgConnection,
+    runtime: &str,
+    now: i64,
+    period_start: Option<i64>,
+) -> Result<bool> {
+    let day = sql_query("UPDATE hagency_agent_v1.management_shared_work SET state='cancelled' WHERE runtime_id=$1 AND state IN ('queued','acknowledged') AND started_at_ms IS NULL AND created_at_ms<=$2-86400000 AND (created_at_ms>=$3 OR created_at_ms<=$3-86400000) RETURNING id")
+        .bind::<Text, _>(runtime)
+        .bind::<BigInt, _>(now)
+        .bind::<BigInt, _>(period_start.unwrap_or(0))
+        .load::<Id>(db)
+        .await?;
+    let period = match period_start {
+        Some(start) => sql_query("UPDATE hagency_agent_v1.management_shared_work SET state='cancelled' WHERE runtime_id=$1 AND state IN ('queued','acknowledged') AND started_at_ms IS NULL AND created_at_ms<$2 RETURNING id")
+            .bind::<Text, _>(runtime)
+            .bind::<BigInt, _>(start)
+            .load::<Id>(db)
+            .await?,
+        None => Vec::new(),
+    };
+    let lapsed = !day.is_empty() || !period.is_empty();
+    for (ended, cause) in [(day, "day"), (period, "period")] {
+        if ended.is_empty() {
+            continue;
+        }
+        let ids: Vec<String> = ended.into_iter().map(|w| w.id).collect();
+        sql_query("INSERT INTO hagency_agent_v1.management_shared_work_expiries(work_id,expired_at_ms,cause) SELECT unnest($1::text[]),$2,$3")
+            .bind::<Array<Text>, _>(ids)
+            .bind::<BigInt, _>(now)
+            .bind::<Text, _>(cause)
+            .execute(db)
+            .await?;
+    }
+    Ok(lapsed)
 }
 
 async fn reply_state(db: &mut AsyncPgConnection, id: &str) -> Result<Option<String>> {
@@ -539,7 +651,10 @@ impl DomainStore {
                     if latest.state=="completed" {
                         let body=latest.body.as_ref().unwrap();let content=crate::workers::reply_content(false,&v.room_id,&v.thread_root,body);let content=wire_with_limit(&content,64*1024)?;
                         let sendable=runtime_issuing(db,policy,&r).await?&&r.state=="qualified"&&r.activity_until_ms>now&&p.device_generation==Some(original.executor_generation)&&current(db,&r,&original,&c,now).await?;
-                        sql_query("INSERT INTO hagency_agent_v1.management_shared_replies(work_id,content,content_digest,matrix_txn_id,created_at_ms,state) VALUES($1,$2,$3,$4,$5,$6) ON CONFLICT(work_id) DO NOTHING").bind::<Text,_>(id).bind::<Text,_>(&content).bind::<Text,_>(hash(&content)).bind::<Text,_>(format!("hagency_shared_{id}")).bind::<BigInt,_>(now).bind::<Text,_>(if v.encrypted {if e2ee::receipt(body,&v.room_id)?.is_some(){"sent"}else{"unknown"}} else if sendable {"pending"} else {"blocked"}).execute(db).await?;
+                        let inserted = sql_query("INSERT INTO hagency_agent_v1.management_shared_replies(work_id,content,content_digest,matrix_txn_id,created_at_ms,state) VALUES($1,$2,$3,$4,$5,$6) ON CONFLICT(work_id) DO NOTHING").bind::<Text,_>(id).bind::<Text,_>(&content).bind::<Text,_>(hash(&content)).bind::<Text,_>(format!("hagency_shared_{id}")).bind::<BigInt,_>(now).bind::<Text,_>(if v.encrypted {if e2ee::receipt(body,&v.room_id)?.is_some(){"sent"}else{"unknown"}} else if sendable {"pending"} else {"blocked"}).execute(db).await?;
+                        if inserted > 0 && !v.encrypted && sendable {
+                            crate::database::wake_after_commit(&self.shared_reply_wakeup);
+                        }
                         if v.encrypted && let Some(event)=e2ee::receipt(body,&v.room_id)? {sql_query("UPDATE hagency_agent_v1.management_shared_replies SET matrix_event_id=$2,sent_at_ms=$3 WHERE work_id=$1 AND state='sent'").bind::<Text,_>(id).bind::<Text,_>(event).bind::<BigInt,_>(now).execute(db).await?;}
                     }
                 }
@@ -562,8 +677,8 @@ impl DomainStore {
         if !(1..=16).contains(&limit) {
             return Err(Error::Invalid("invalid_shared_work_query"));
         }
-        self.db.write_transaction(async|db:&mut AsyncPgConnection| {
-            Self::authorize(db,p,0).await?;
+        self.db.read_transaction(async|db:&mut AsyncPgConnection| {
+            Self::authorize_identity(db,p,0).await?;
             // Pool requests deliberately have no project. Keep legacy queries
             // project-only; opted-in readers receive explicit pool metadata.
             let mut rows = sql_query(
@@ -610,7 +725,7 @@ impl DomainStore {
         if !(1..=16).contains(&limit) {
             return Err(Error::Invalid("invalid_shared_work_query"));
         }
-        self.db.write_transaction(async|db:&mut AsyncPgConnection| {Self::authorize(db,p,0).await?;let request=super::super::super::row(db,request).await?;super::super::super::visible(db,&request,p).await?;
+        self.db.read_transaction(async|db:&mut AsyncPgConnection| {Self::authorize_identity(db,p,0).await?;let request=super::super::super::row(db,request).await?;super::super::super::visible(db,&request,p).await?;
             let mut rows=sql_query("SELECT w.* FROM hagency_agent_v1.management_shared_work w JOIN hagency_agent_v1.management_shared_runtimes r ON r.id=w.runtime_id JOIN hagency_agent_v1.management_shared_assignments a ON a.id=r.assignment_id WHERE a.request_id=$1 AND w.id>$2 ORDER BY w.id LIMIT $3").bind::<Text,_>(&request.id).bind::<Text,_>(input.after.as_deref().unwrap_or("")).bind::<BigInt,_>(i64::from(limit)+1).load::<WorkRow>(db).await?;
             let more=rows.len()>usize::from(limit);rows.truncate(usize::from(limit));let next_after=more.then(||rows.last().unwrap().id.clone());let mut items=Vec::new();
             for w in rows {let r=runtime(db,&w.runtime_id).await?;let c=command(&r,&self.server)?;let v=item(&w,&r)?;let reply=sql_query("SELECT state AS payload FROM hagency_agent_v1.management_shared_replies WHERE work_id=$1").bind::<Text,_>(&w.id).get_result::<Json>(db).await.optional()?;
@@ -793,7 +908,7 @@ impl DomainStore {
                     sql_query("UPDATE hagency_agent_v1.management_shared_replies SET state='blocked' WHERE work_id=$1").bind::<Text,_>(&reply.work_id).execute(db).await?;return Ok(None);
                 }
                 if hash(&reply.content)!=reply.content_digest {return Err(Error::Conflict("shared_reply_changed"));}
-                let token=secret_token();sql_query("UPDATE hagency_agent_v1.management_shared_replies SET state='issued',lease_hash=$2,lease_until_ms=$3 WHERE work_id=$1").bind::<Text,_>(&reply.work_id).bind::<Text,_>(hash(&token)).bind::<BigInt,_>(now+30_000).execute(db).await?;
+                let token=secret_token();sql_query("UPDATE hagency_agent_v1.management_shared_replies SET state='issued',lease_hash=$2,lease_until_ms=$3 WHERE work_id=$1").bind::<Text,_>(&reply.work_id).bind::<Text,_>(hash(&token)).bind::<BigInt,_>(now+crate::identity::CLAIM_WINDOW_MS).execute(db).await?;
                 Ok(Some(SendClaim {work_id:reply.work_id,content:decode(&reply.content)?,content_digest:reply.content_digest,transaction:reply.matrix_txn_id,scope:m}))
             }).await?
             };

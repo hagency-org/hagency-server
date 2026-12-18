@@ -300,10 +300,27 @@ async fn shared_protocol_scope_freshness_and_encrypted_pending_visibility() {
         .route_shared_event(&f.policy, &event, now_ms(), &matrix.gateway)
         .await
         .unwrap();
+    // A message of the pool Agent's manager in the Agent's own room: about
+    // the Agent if it mentions it, or if no one else is in the room. The
+    // server reads neither, so the row says only what it would be.
+    let candidate = |status: &Value, waiting: Value| {
+        let row = &status["executions"][0];
+        assert_eq!(
+            json!([
+                row["state"],
+                row["addressing"],
+                row["canSendAgain"],
+                row.get("reason")
+            ]),
+            json!(["addressing_unknown", "mention_or_direct", false, null]),
+            "{status}"
+        );
+        assert_eq!(row["ifMentioned"], waiting);
+    };
     let status = notice(&f, &f.outsider.p, &request.room_id).await;
-    assert_eq!(
-        status["executions"][0]["reason"],
-        "owner_daemon_update_required"
+    candidate(
+        &status,
+        json!({"state": "blocked", "reason": "owner_daemon_update_required"}),
     );
     assert!(status["executions"][0].get("body").is_none());
     assert_eq!(
@@ -316,15 +333,16 @@ async fn shared_protocol_scope_freshness_and_encrypted_pending_visibility() {
         .observe_shared_daemon_protocol(&f.owner.p, true)
         .await
         .unwrap();
-    assert_eq!(
-        notice(&f, &f.outsider.p, &request.room_id).await["executions"],
-        json!([])
+    // A daemon that can read it has not confirmed it yet.
+    candidate(
+        &notice(&f, &f.outsider.p, &request.room_id).await,
+        json!({"state": "pending", "reason": null}),
     );
     sql_query("UPDATE hagency_agent_v1.management_shared_executor_protocols SET observed_at_ms=1,expires_at_ms=2 WHERE device_id=$1")
         .bind::<Text,_>(f.owner.p.device_id.as_ref().unwrap()).execute(&mut db).await.unwrap();
-    assert_eq!(
-        notice(&f, &f.outsider.p, &request.room_id).await["executions"][0]["reason"],
-        "owner_daemon_unavailable"
+    candidate(
+        &notice(&f, &f.outsider.p, &request.room_id).await,
+        json!({"state": "blocked", "reason": "owner_daemon_unavailable"}),
     );
     f.domain
         .observe_shared_daemon_protocol(&f.owner.p, true)
@@ -332,9 +350,9 @@ async fn shared_protocol_scope_freshness_and_encrypted_pending_visibility() {
         .unwrap();
     sql_query("UPDATE hagency_agent_v1.management_shared_executor_protocols SET generation=generation+1 WHERE device_id=$1")
         .bind::<Text,_>(f.owner.p.device_id.as_ref().unwrap()).execute(&mut db).await.unwrap();
-    assert_eq!(
-        notice(&f, &f.outsider.p, &request.room_id).await["executions"][0]["reason"],
-        "owner_daemon_update_required"
+    candidate(
+        &notice(&f, &f.outsider.p, &request.room_id).await,
+        json!({"state": "blocked", "reason": "owner_daemon_update_required"}),
     );
     f.domain
         .observe_shared_daemon_protocol(&f.owner.p, true)
@@ -343,9 +361,9 @@ async fn shared_protocol_scope_freshness_and_encrypted_pending_visibility() {
     db.batch_execute("INSERT INTO hagency_agent_v1.sessions(id,user_id,token_hash,client_id,valid_until_ms) SELECT id||'_protocol_old',user_id,token_hash||'_protocol_old',client_id,valid_until_ms FROM hagency_agent_v1.sessions WHERE id=(SELECT session_id FROM hagency_agent_v1.management_shared_executor_protocols LIMIT 1)").await.unwrap();
     sql_query("UPDATE hagency_agent_v1.management_shared_executor_protocols SET session_id=session_id||'_protocol_old' WHERE device_id=$1")
         .bind::<Text,_>(f.owner.p.device_id.as_ref().unwrap()).execute(&mut db).await.unwrap();
-    assert_eq!(
-        notice(&f, &f.outsider.p, &request.room_id).await["executions"][0]["reason"],
-        "owner_daemon_update_required"
+    candidate(
+        &notice(&f, &f.outsider.p, &request.room_id).await,
+        json!({"state": "blocked", "reason": "owner_daemon_update_required"}),
     );
     f.domain
         .observe_shared_daemon_protocol(&f.owner.p, true)
@@ -382,10 +400,32 @@ async fn discovery_observations_require_the_current_worker_and_a_successful_lane
         .observe_shared_daemon_protocol(&f.owner.p, false)
         .await
         .unwrap();
+    let revision = || {
+        sql_query("SELECT xmin::text AS value FROM hagency_agent_v1.management_shared_executor_protocols WHERE device_id=$1")
+        .bind::<Text,_>(f.owner.p.device_id.clone().unwrap())
+    };
+    let before = revision().get_result::<Raw>(&mut db).await.unwrap().value;
+    f.domain
+        .observe_shared_daemon_protocol(&f.owner.p, false)
+        .await
+        .unwrap();
+    assert_eq!(
+        revision().get_result::<Raw>(&mut db).await.unwrap().value,
+        before
+    );
     f.domain
         .observe_shared_daemon_protocol(&f.owner.p, true)
         .await
         .unwrap();
+    let last_seen = received(&mut db).await;
+    f.domain
+        .observe_shared_daemon_protocol(&f.owner.p, true)
+        .await
+        .unwrap();
+    let expiry = sql_query("SELECT expires_at_ms AS count FROM hagency_agent_v1.management_shared_executor_protocols WHERE device_id=$1")
+        .bind::<Text, _>(f.owner.p.device_id.as_ref().unwrap())
+        .get_result::<Count>(&mut db).await.unwrap().count;
+    assert!(expiry >= last_seen + 300_000);
     let times: Value =
         serde_json::from_str(&read().get_result::<Raw>(&mut db).await.unwrap().value).unwrap();
     assert_eq!(times, json!([null, null]));
@@ -544,9 +584,13 @@ async fn executor_isolation_requires_current_administrator_attestation() {
             .any(|d| d["deviceId"] == device.as_str() && d["isolationKind"] == "kata")
     );
 
-    // Lapsed attestations stop satisfying the gate at the next worker request.
+    // Expiry and revocation are visible before another worker poll.
     sql_query("UPDATE hagency_agent_v1.executor_isolation_attestations SET attested_at_ms=1, expires_at_ms=2 WHERE device_id=$1")
         .bind::<Text, _>(&device).execute(&mut db).await.unwrap();
+    assert!(matches!(
+        crate::domain::shared_protocol::require(&mut db, &f.owner.p, crate::api::now_ms()).await,
+        Err(crate::Error::Conflict("executor_isolation_required"))
+    ));
     assert_eq!(
         poll(StatusCode::CONFLICT).await["code"],
         "executor_isolation_required"
@@ -579,6 +623,10 @@ async fn executor_isolation_requires_current_administrator_attestation() {
     )
     .await;
     assert!(revoked["device"]["isolationKind"].is_null());
+    assert!(matches!(
+        crate::domain::shared_protocol::require(&mut db, &f.owner.p, crate::api::now_ms()).await,
+        Err(crate::Error::Conflict("executor_isolation_required"))
+    ));
     assert_eq!(
         poll(StatusCode::CONFLICT).await["code"],
         "executor_isolation_required"

@@ -16,18 +16,8 @@ use serde::{Deserialize, Serialize};
 use crate::store::Principal;
 use crate::{Error, Result, entity_id, hash, key, secret_token};
 
-#[path = "transport_attachments.rs"]
-mod attachments;
-#[path = "transport_ciphertexts.rs"]
-pub(crate) mod ciphertexts;
 #[path = "transport_e2ee.rs"]
 mod e2ee;
-#[path = "encrypted_dispatches.rs"]
-pub(crate) mod encrypted;
-#[path = "encrypted_execution.rs"]
-pub(crate) mod encrypted_execution;
-#[path = "transport_files.rs"]
-pub(crate) mod files;
 #[path = "transport_history.rs"]
 mod history;
 #[path = "pause_notices.rs"]
@@ -337,44 +327,40 @@ struct Existing {
     #[diesel(sql_type=Text)]
     digest: String,
 }
-/// Which design receives `m.room.encrypted` events for personal Agents. The
-/// two cannot both take the same event: ciphertext kept for the server-brokered
-/// design counts against the owner's queue and nothing else would consume it.
+/// Personal Agent encrypted-event routing: the executor holds the Agent's
+/// Matrix device and decrypts locally.
 #[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum EncryptedDelivery {
     /// The executor holds the Agent's Matrix device and decrypts locally.
     #[default]
     ExecutorDevice,
-    /// The server keeps the ciphertext and brokers the Agent's crypto.
-    CiphertextInbox,
 }
+const EXPIRABLE_EVENTS: &str = "state IN ('pending','offered','acknowledged','encrypted_pending','encrypted_offered','encrypted_acknowledged') AND created_at_ms<=$1 AND owner_user_id=$2";
+
 #[derive(Clone)]
 pub struct TransportStore {
+    pub(crate) wakeups: crate::worker_runtime::WorkerWakeups,
     db: Arc<crate::database::Database>,
     limits: Limits,
-    encrypted_delivery: EncryptedDelivery,
 }
 impl TransportStore {
     /// Initialize only new transport tables in the fixed new-domain database.
     pub async fn open(url: &str, limits: Limits) -> Result<Self> {
+        Self::open_shared(&crate::AgentDatabase::connect(url)?, limits).await
+    }
+    pub async fn open_shared(database: &crate::AgentDatabase, limits: Limits) -> Result<Self> {
+        let url = database.url.as_str();
         limits.validate()?;
         let db = AsyncPgConnection::establish(url)
             .await
             .map_err(|_| Error::Unavailable("database_unavailable"))?;
         crate::migrations::transport(db).await?;
         Ok(Self {
-            db: Arc::new(crate::database::Database::business(url)?),
+            wakeups: database.wakeups.clone(),
+            db: Arc::new(database.store_pool()),
             limits,
-            encrypted_delivery: EncryptedDelivery::default(),
         })
-    }
-    pub fn with_encrypted_delivery(mut self, design: EncryptedDelivery) -> Self {
-        self.encrypted_delivery = design;
-        self
-    }
-    pub fn encrypted_delivery(&self) -> EncryptedDelivery {
-        self.encrypted_delivery
     }
     async fn clock(db: &mut AsyncPgConnection, now: i64) -> Result<i64> {
         Ok(sql_query(
@@ -391,6 +377,14 @@ impl TransportStore {
         now: i64,
     ) -> Result<(i64, i64)> {
         crate::database::require_domain_writer(db).await?;
+        Self::authenticate_device(db, p, now).await
+    }
+
+    async fn authenticate_device(
+        db: &mut AsyncPgConnection,
+        p: &Principal,
+        now: i64,
+    ) -> Result<(i64, i64)> {
         let auth=sql_query("SELECT s.valid_until_ms FROM hagency_agent_v1.sessions s JOIN hagency_agent_v1.users u ON u.id=s.user_id WHERE s.id=$1 AND u.id=$2 AND u.mxid=$3 AND u.subject=$4 AND s.client_id=$5 AND u.active AND NOT s.revoked FOR SHARE OF s,u")
             .bind::<Text,_>(&p.session_id).bind::<Text,_>(&p.user_id).bind::<Text,_>(&p.mxid).bind::<Text,_>(&p.subject).bind::<Text,_>(&p.client_id).get_result::<Auth>(db).await.map_err(unauthorized)?;
         let (device, generation) = device(p)?;
@@ -423,7 +417,7 @@ impl TransportStore {
     /// Trusted gateway lookup, never directly exposed as a user HTTP endpoint.
     pub async fn binding_scope(&self, binding_id: &str) -> Result<RoutingScope> {
         self.db
-            .write_transaction(async |db: &mut AsyncPgConnection| {
+            .transaction(async |db: &mut AsyncPgConnection| {
                 let scope = Self::scope(db, binding_id).await?;
                 if !scope.active {
                     return Err(Error::Unauthorized("binding_not_running"));
@@ -434,7 +428,7 @@ impl TransportStore {
     }
     /// Trusted AS routing discovery. Actual Matrix memberships still require live facts.
     pub async fn routing_scopes(&self, room_id: &str) -> Result<Vec<RoutingScope>> {
-        self.db.write_transaction(async |db:&mut AsyncPgConnection| {
+        self.db.transaction(async |db:&mut AsyncPgConnection| {
 
             let rows=sql_query("SELECT b.id AS binding_id,a.owner_user_id,u.mxid AS owner_mxid,a.puppet_mxid,a.id AS agent_id,b.room_id,coalesce(p.space_id,'') AS space_id,b.generation AS binding_generation,b.thread_auto_reply,(u.active AND a.state='active' AND b.state='active' AND NOT b.admin_project_paused AND NOT b.admin_room_paused AND ((b.scope_kind='project' AND a.visibility='public' AND p.active AND r.active) OR (b.scope_kind='owner_direct' AND a.owner_direct_room_id=b.room_id))) AS active,(u.active AND a.state='active' AND b.state='suspended' AND b.owner_service_paused AND NOT b.admin_project_paused AND NOT b.admin_room_paused AND ((b.scope_kind='project' AND a.visibility='public' AND p.active AND r.active) OR (b.scope_kind='owner_direct' AND a.owner_direct_room_id=b.room_id))) AS service_paused FROM hagency_agent_v1.bindings b JOIN hagency_agent_v1.agents a ON a.id=b.agent_id JOIN hagency_agent_v1.users u ON u.id=a.owner_user_id LEFT JOIN hagency_agent_v1.projects p ON p.id=b.project_id LEFT JOIN hagency_agent_v1.rooms r ON r.room_id=b.room_id AND r.project_id=b.project_id WHERE b.room_id=$1")
                 .bind::<Text,_>(room_id).load::<RoutingScope>(db).await?;
@@ -451,8 +445,8 @@ impl TransportStore {
     ) -> Result<EventHeader> {
         key(id)?;
         self.db
-            .write_transaction(async |db: &mut AsyncPgConnection| {
-                Self::authenticate(db, p, now).await?;
+            .read_transaction(async |db: &mut AsyncPgConnection| {
+                Self::authenticate_device(db, p, now).await?;
                 {
                     use crate::schema::agent_tables::owner_events as q;
                     let params = (id, &p.user_id);
@@ -490,10 +484,10 @@ impl TransportStore {
         .map_err(unauthorized)?;
         Ok(())
     }
-    async fn invalidate_epoch(db: &mut AsyncPgConnection, agent: &str) -> Result<()> {
+    async fn invalidate_epoch(&self, db: &mut AsyncPgConnection, agent: &str) -> Result<()> {
         // Re-executing an in-flight tool after failover is unsafe. Retain unknown
         // state for explicit operator reconciliation; ACK alone is not execution.
-        sql_query("UPDATE hagency_agent_v1.owner_events SET state=CASE WHEN state='running' THEN 'unknown' ELSE 'pending' END WHERE agent_id=$1 AND state IN ('offered','acknowledged','running')").bind::<Text,_>(agent).execute(db).await?;
+        let changed = sql_query("UPDATE hagency_agent_v1.owner_events SET state=CASE WHEN state='running' THEN 'unknown' ELSE 'pending' END WHERE agent_id=$1 AND state IN ('offered','acknowledged','running')").bind::<Text,_>(agent).execute(db).await?;
         sql_query("UPDATE hagency_agent_v1.owner_events SET state=CASE WHEN state='encrypted_running' THEN 'encrypted_unknown' ELSE 'encrypted_pending' END WHERE agent_id=$1 AND state IN ('encrypted_offered','encrypted_acknowledged','encrypted_running')").bind::<Text,_>(agent).execute(db).await?;
         {
             use crate::schema::agent_tables::reply_outbox as q;
@@ -504,6 +498,9 @@ impl TransportStore {
                 .execute(db)
                 .await
         }?;
+        if changed > 0 {
+            crate::database::wake_after_commit(&self.wakeups.request_notices);
+        }
         Ok(())
     }
     /// `takeover` must be an explicit same-owner user action, never automatic
@@ -545,7 +542,7 @@ impl TransportStore {
             let epoch=match previous {
                 None=>1,
                 Some(old) if old.device_id==device && old.device_generation==generation && old.expires_at_ms>now=>old.epoch,
-                Some(old)=>{if old.expires_at_ms>now && !takeover {return Err(Error::Conflict("agent_leased_to_another_device"));}Self::invalidate_epoch(db,agent).await?;old.epoch.checked_add(1).ok_or(Error::Conflict("lease_epoch_exhausted"))?}
+                Some(old)=>{if old.expires_at_ms>now && !takeover {return Err(Error::Conflict("agent_leased_to_another_device"));}self.invalidate_epoch(db,agent).await?;old.epoch.checked_add(1).ok_or(Error::Conflict("lease_epoch_exhausted"))?}
             };
             let expires=now.checked_add(ttl_ms).ok_or(Error::Invalid("invalid_lease_ttl"))?.min(until);
             Ok(sql_query("INSERT INTO hagency_agent_v1.execution_leases(agent_id,owner_user_id,device_id,device_generation,epoch,expires_at_ms) VALUES($1,$2,$3,$4,$5,$6) ON CONFLICT(agent_id) DO UPDATE SET device_id=EXCLUDED.device_id,device_generation=EXCLUDED.device_generation,epoch=EXCLUDED.epoch,expires_at_ms=EXCLUDED.expires_at_ms RETURNING agent_id,owner_user_id,device_id,device_generation,epoch,expires_at_ms")
@@ -575,8 +572,8 @@ impl TransportStore {
         reference: &LeaseRef,
         now: i64,
     ) -> Result<String> {
-        self.db.write_transaction(async |db:&mut AsyncPgConnection| {
-            let (now,_)=Self::authenticate(db,p,now).await?;Self::agent_active(db,p,&reference.agent_id).await?;Self::lease(db,p,reference,now).await?;
+        self.db.read_transaction(async |db:&mut AsyncPgConnection| {
+            let (now,_)=Self::authenticate_device(db,p,now).await?;Self::agent_active(db,p,&reference.agent_id).await?;Self::lease(db,p,reference,now).await?;
             Ok(sql_query("SELECT puppet_mxid FROM hagency_agent_v1.agents WHERE id=$1 AND owner_user_id=$2 AND execution_kind='personal'").bind::<Text,_>(&reference.agent_id).bind::<Text,_>(&p.user_id).get_result::<Puppet>(db).await.map_err(unauthorized)?.puppet_mxid)
         }).await
     }
@@ -593,7 +590,7 @@ impl TransportStore {
         if generation <= 0 {
             return Err(Error::Invalid("invalid_binding_generation"));
         }
-        let (now, session_until) = Self::authenticate(db, p, now).await?;
+        let (now, session_until) = Self::authenticate_device(db, p, now).await?;
         Self::agent_active(db, p, &reference.agent_id).await?;
         let lease = Self::lease(db, p, reference, now).await?;
         let scope = Self::scope(db, binding).await?;
@@ -629,7 +626,7 @@ impl TransportStore {
         now: i64,
     ) -> Result<RoutingScope> {
         self.db
-            .write_transaction(async |db: &mut AsyncPgConnection| {
+            .read_transaction(async |db: &mut AsyncPgConnection| {
                 Ok(
                     Self::message_scope(db, p, reference, binding, generation, now)
                         .await?
@@ -696,17 +693,45 @@ impl TransportStore {
         if !(1000..=self.limits.max_lease_ms).contains(&ttl_ms) {
             return Err(Error::Invalid("invalid_lease_ttl"));
         }
-        self.db.write_transaction(async |db:&mut AsyncPgConnection| {
-            let (now,until)=Self::authenticate(db,p,now).await?;Self::agent_active(db,p,&reference.agent_id).await?;Self::lease(db,p,reference,now).await?;
-            Ok(sql_query("UPDATE hagency_agent_v1.execution_leases SET expires_at_ms=least($1,$2) WHERE agent_id=$3 RETURNING agent_id,owner_user_id,device_id,device_generation,epoch,expires_at_ms").bind::<BigInt,_>(now.saturating_add(ttl_ms)).bind::<BigInt,_>(until).bind::<Text,_>(&reference.agent_id).get_result(db).await?)
-        }).await
+        self.db
+            .write_transaction(async |db: &mut AsyncPgConnection| {
+                let (now, until) = Self::authenticate(db, p, now).await?;
+                Self::agent_active(db, p, &reference.agent_id).await?;
+                key(&reference.agent_id)?;
+                if reference.epoch <= 0 {
+                    return Err(Error::Invalid("invalid_lease_epoch"));
+                }
+                let (device, generation) = device(p)?;
+                // agent_active already checked the execution-device assignment.
+                // Check lease ownership, epoch and liveness in the update itself.
+                sql_query(
+                    "UPDATE hagency_agent_v1.execution_leases
+                     SET expires_at_ms=least($1,$2)
+                     WHERE agent_id=$3 AND owner_user_id=$4 AND device_id=$5
+                       AND device_generation=$6 AND epoch=$7
+                       AND expires_at_ms>greatest($8,(extract(epoch from clock_timestamp())*1000)::bigint)
+                     RETURNING agent_id,owner_user_id,device_id,device_generation,epoch,expires_at_ms",
+                )
+                .bind::<BigInt, _>(now.saturating_add(ttl_ms))
+                .bind::<BigInt, _>(until)
+                .bind::<Text, _>(&reference.agent_id)
+                .bind::<Text, _>(&p.user_id)
+                .bind::<Text, _>(device)
+                .bind::<BigInt, _>(generation)
+                .bind::<BigInt, _>(reference.epoch)
+                .bind::<BigInt, _>(now)
+                .get_result(db)
+                .await
+                .map_err(unauthorized)
+            })
+            .await
     }
     pub async fn release_lease(&self, p: &Principal, reference: &LeaseRef, now: i64) -> Result<()> {
         self.db
             .write_transaction(async |db: &mut AsyncPgConnection| {
                 let (now, _) = Self::authenticate(db, p, now).await?;
                 Self::lease(db, p, reference, now).await?;
-                Self::invalidate_epoch(db, &reference.agent_id).await?;
+                self.invalidate_epoch(db, &reference.agent_id).await?;
                 sql_query(
                 "UPDATE hagency_agent_v1.execution_leases SET expires_at_ms=$1 WHERE agent_id=$2",
             )
@@ -736,7 +761,6 @@ impl TransportStore {
                 if scope.owner_user_id != p.user_id { return Err(Error::Unauthorized("transport_scope_not_authorized")); }
             }
             observation(&scope, requester, facts, now)?;
-            Self::block_files_observed(db,&scope,requester,facts).await?;
             let room = crate::domain::RoomFacts {
                 owner_direct_valid:facts.owner_direct_valid,
                 owner_mxid: facts.owner_mxid.clone(), room_id: facts.room_id.clone(),
@@ -803,13 +827,18 @@ impl TransportStore {
         Ok(())
     }
     async fn expire_pending(
+        &self,
         db: &mut AsyncPgConnection,
         owner: &str,
         ttl: i64,
         now: i64,
     ) -> Result<usize> {
-        Ok(sql_query("UPDATE hagency_agent_v1.owner_events SET state=CASE WHEN state LIKE 'encrypted_%' THEN 'encrypted_cancelled' ELSE 'cancelled' END,outcome='expired' WHERE state IN ('pending','offered','acknowledged','encrypted_pending','encrypted_offered','encrypted_acknowledged') AND created_at_ms<=$1 AND owner_user_id=$2")
-            .bind::<BigInt,_>(now.saturating_sub(ttl)).bind::<Text,_>(owner).execute(db).await?)
+        let changed = sql_query(format!("UPDATE hagency_agent_v1.owner_events SET state=CASE WHEN state LIKE 'encrypted_%' THEN 'encrypted_cancelled' ELSE 'cancelled' END,outcome='expired' WHERE {EXPIRABLE_EVENTS}"))
+            .bind::<BigInt,_>(now.saturating_sub(ttl)).bind::<Text,_>(owner).execute(db).await?;
+        if changed > 0 {
+            crate::database::wake_after_commit(&self.wakeups.request_notices);
+        }
+        Ok(changed)
     }
     /// Trusted AS routing worker: durable queue insert succeeds independently of
     /// client presence. A duplicate event never creates a second dispatch.
@@ -832,19 +861,7 @@ impl TransportStore {
         received_at_ms: i64,
         now: i64,
     ) -> Result<RouteResult> {
-        self.ingest_routed_attachment_received(binding, event, None, f, received_at_ms, now)
-            .await
-    }
-    pub async fn ingest_routed_attachment_received(
-        &self,
-        binding: &str,
-        event: RoutedEvent,
-        attachment: Option<crate::attachments::Attachment>,
-        f: &DeliveryFacts,
-        received_at_ms: i64,
-        now: i64,
-    ) -> Result<RouteResult> {
-        self.ingest_routed_inner(binding, event, attachment, f, received_at_ms, now, false)
+        self.ingest_routed_inner(binding, event, f, received_at_ms, now, false)
             .await
     }
     /// `confirmed`: the executor holding the Agent's Matrix device has decrypted
@@ -858,23 +875,18 @@ impl TransportStore {
         now: i64,
         confirmed: bool,
     ) -> Result<RouteResult> {
-        self.ingest_routed_inner(binding, event, None, f, received_at_ms, now, confirmed)
+        self.ingest_routed_inner(binding, event, f, received_at_ms, now, confirmed)
             .await
     }
-    #[allow(clippy::too_many_arguments)]
     async fn ingest_routed_inner(
         &self,
         binding: &str,
         event: RoutedEvent,
-        attachment: Option<crate::attachments::Attachment>,
         f: &DeliveryFacts,
         received_at_ms: i64,
         now: i64,
         confirmed: bool,
     ) -> Result<RouteResult> {
-        if let Some(a) = &attachment {
-            a.validate()?;
-        }
         self.observe_delivery_authority(None, binding, &event.sender_mxid, None, f, now)
             .await?;
         key(binding)?;
@@ -895,20 +907,14 @@ impl TransportStore {
         if event.is_edit {
             return Ok(RouteResult::Ignored);
         }
-        let digest = if let Some(a) = &attachment {
-            hash(
-                &serde_json::to_string(&(&event, a))
-                    .map_err(|_| Error::Invalid("invalid_event"))?,
-            )
-        } else {
-            hash(&serde_json::to_string(&event).map_err(|_| Error::Invalid("invalid_event"))?)
-        };
+        let digest =
+            hash(&serde_json::to_string(&event).map_err(|_| Error::Invalid("invalid_event"))?);
         self.db.write_transaction(async |db:&mut AsyncPgConnection| {
             let now=Self::clock(db,now).await?;let scope=Self::scope(db,binding).await?;
             if received_at_ms < 0 { return Err(Error::Invalid("invalid_event_received_time")); }
             if received_at_ms > now { return Err(Error::Unavailable("event_received_clock_changed")); }
             if received_at_ms <= now.saturating_sub(self.limits.event_ttl_ms) { return Err(Error::Conflict("event_expired")); }
-            Self::expire_pending(db,&scope.owner_user_id,self.limits.event_ttl_ms,now).await?;
+            self.expire_pending(db,&scope.owner_user_id,self.limits.event_ttl_ms,now).await?;
             pause_notices::routing_facts(&scope,&event.sender_mxid,f,now)?;if event.room_id!=scope.room_id {return Err(Error::Unauthorized("event_room_mismatch"));}
             let existing={
                 use crate::schema::agent_tables::owner_events as q;
@@ -937,7 +943,7 @@ impl TransportStore {
             if scope.service_paused {
                 return self.queue_pause_notice(db,&scope,&event,&digest,received_at_ms,now).await;
             }
-            let count=sql_query("SELECT (SELECT count(*) FROM hagency_agent_v1.owner_events WHERE owner_user_id=$1 AND state IN ('pending','offered','acknowledged','running','unknown','encrypted_pending','encrypted_offered','encrypted_acknowledged','encrypted_running','encrypted_unknown'))+(SELECT count(*) FROM hagency_agent_v1.ciphertext_inbox c WHERE c.owner_user_id=$1 AND c.state='pending' AND NOT EXISTS(SELECT 1 FROM hagency_agent_v1.encrypted_dispatches d WHERE d.inbox_id=c.id)) AS total").bind::<Text,_>(&scope.owner_user_id).get_result::<Count>(db).await?;
+            let count=sql_query("SELECT count(*) AS total FROM hagency_agent_v1.owner_events WHERE owner_user_id=$1 AND state IN ('pending','offered','acknowledged','running','unknown','encrypted_pending','encrypted_offered','encrypted_acknowledged','encrypted_running','encrypted_unknown')").bind::<Text,_>(&scope.owner_user_id).get_result::<Count>(db).await?;
             if count.total>=self.limits.max_owner_events {return Err(Error::Unavailable("owner_queue_full"));}
             // A top-level owner DM uses its immutable Room ID as the context key.
             // Explicit Matrix threads and Project messages retain event roots.
@@ -983,24 +989,6 @@ impl TransportStore {
                     .execute(db)
                     .await
             }?;
-            if let Some(a)=&attachment {
-                {
-                    use crate::schema::agent_tables::event_attachments as q;
-                    let params = (
-                        &id,
-                        serde_json::to_value(a).map_err(|_| Error::Invalid("invalid_agent_attachment"))?,
-                        &a.descriptor_digest,
-                    );
-                    diesel::insert_into(q::table)
-                        .values((
-                            q::dispatch_id.eq(&params.0),
-                            q::descriptor.eq(&params.1),
-                            q::descriptor_digest.eq(&params.2),
-                        ))
-                        .execute(db)
-                        .await
-                }?;
-            }
             {
                 use crate::schema::agent_tables::agent_threads as q;
                 let params = (binding, root);
@@ -1010,6 +998,7 @@ impl TransportStore {
                     .execute(db)
                     .await
             }?;
+            crate::database::wake_after_commit(&self.wakeups.request_notices);
             Ok(RouteResult::Queued{dispatch_id:id})
         }).await
     }
@@ -1022,7 +1011,7 @@ impl TransportStore {
         limit: usize,
         now: i64,
     ) -> Result<Vec<EventHeader>> {
-        self.event_candidates_scoped(p, reference, None, false, limit, now)
+        self.event_candidates_scoped(p, reference, None, limit, now)
             .await
     }
     pub async fn event_candidates_for_binding(
@@ -1034,19 +1023,7 @@ impl TransportStore {
         now: i64,
     ) -> Result<Vec<EventHeader>> {
         key(binding)?;
-        self.event_candidates_scoped(p, reference, Some(binding), false, limit, now)
-            .await
-    }
-    pub async fn event_candidates_with_attachments(
-        &self,
-        p: &Principal,
-        reference: &LeaseRef,
-        binding: &str,
-        limit: usize,
-        now: i64,
-    ) -> Result<Vec<EventHeader>> {
-        key(binding)?;
-        self.event_candidates_scoped(p, reference, Some(binding), true, limit, now)
+        self.event_candidates_scoped(p, reference, Some(binding), limit, now)
             .await
     }
     async fn event_candidates_scoped(
@@ -1054,24 +1031,48 @@ impl TransportStore {
         p: &Principal,
         reference: &LeaseRef,
         binding: Option<&str>,
-        accept_files: bool,
         limit: usize,
         now: i64,
     ) -> Result<Vec<EventHeader>> {
         if limit == 0 || limit > self.limits.max_batch {
             return Err(Error::Invalid("invalid_batch_limit"));
         }
-        self.db.write_transaction(async |db:&mut AsyncPgConnection| {
-            let (now,_)=Self::authenticate(db,p,now).await?;Self::lease(db,p,reference,now).await?;Self::agent_active(db,p,&reference.agent_id).await?;
+        let authorize = async |db: &mut AsyncPgConnection| {
+            let (now, _) = Self::authenticate_device(db, p, now).await?;
+            Self::lease(db, p, reference, now).await?;
+            Self::agent_active(db, p, &reference.agent_id).await?;
             if let Some(binding) = binding {
-                let scope = Self::scope(db,binding).await?;
-                if scope.owner_user_id!=p.user_id || scope.agent_id!=reference.agent_id || !scope.active {
+                let scope = Self::scope(db, binding).await?;
+                if scope.owner_user_id != p.user_id
+                    || scope.agent_id != reference.agent_id
+                    || !scope.active
+                {
                     return Err(Error::Unauthorized("dispatch_scope_revoked"));
                 }
             }
-            Self::expire_pending(db,&p.user_id,self.limits.event_ttl_ms,now).await?;
-            Ok(sql_query("SELECT e.id,e.binding_id,e.event_id,e.room_id,e.requester_mxid,e.thread_root FROM hagency_agent_v1.owner_events e JOIN hagency_agent_v1.bindings b ON b.id=e.binding_id WHERE e.owner_user_id=$1 AND e.agent_id=$2 AND e.state IN ('pending','offered','acknowledged') AND e.binding_generation=b.generation AND b.state='active' AND e.created_at_ms>$4 AND ($5::text IS NULL OR e.binding_id=$5) AND ($6 OR NOT EXISTS(SELECT 1 FROM hagency_agent_v1.event_attachments a WHERE a.dispatch_id=e.id)) ORDER BY e.created_at_ms,e.id LIMIT $3").bind::<Text,_>(&p.user_id).bind::<Text,_>(&reference.agent_id).bind::<BigInt,_>(limit as i64).bind::<BigInt,_>(now.saturating_sub(self.limits.event_ttl_ms)).bind::<Nullable<Text>,_>(binding).bind::<Bool,_>(accept_files).load(db).await?)
-        }).await
+            Ok::<_, Error>(now)
+        };
+        let candidates = async |db: &mut AsyncPgConnection, now: i64| {
+            Ok(sql_query("SELECT e.id,e.binding_id,e.event_id,e.room_id,e.requester_mxid,e.thread_root FROM hagency_agent_v1.owner_events e JOIN hagency_agent_v1.bindings b ON b.id=e.binding_id WHERE e.owner_user_id=$1 AND e.agent_id=$2 AND e.state IN ('pending','offered','acknowledged') AND e.binding_generation=b.generation AND b.state='active' AND e.created_at_ms>$4 AND ($5::text IS NULL OR e.binding_id=$5) ORDER BY e.created_at_ms,e.id LIMIT $3").bind::<Text,_>(&p.user_id).bind::<Text,_>(&reference.agent_id).bind::<BigInt,_>(limit as i64).bind::<BigInt,_>(now.saturating_sub(self.limits.event_ttl_ms)).bind::<Nullable<Text>,_>(binding).load(db).await?)
+        };
+        let fresh = self.db.read_transaction(async |db| {
+            let now = authorize(db).await?;
+            let expired = sql_query(format!("SELECT EXISTS(SELECT 1 FROM hagency_agent_v1.owner_events WHERE {EXPIRABLE_EVENTS}) AS matched"))
+                .bind::<BigInt,_>(now.saturating_sub(self.limits.event_ttl_ms)).bind::<Text,_>(&p.user_id).get_result::<Flag>(db).await?;
+            if expired.matched { return Ok(None); }
+            candidates(db, now).await.map(Some)
+        }).await?;
+        if let Some(events) = fresh {
+            return Ok(events);
+        }
+        self.db
+            .write_transaction(async |db| {
+                let now = authorize(db).await?;
+                self.expire_pending(db, &p.user_id, self.limits.event_ttl_ms, now)
+                    .await?;
+                candidates(db, now).await
+            })
+            .await
     }
     async fn dispatch(db: &mut AsyncPgConnection, p: &Principal, id: &str) -> Result<Dispatch> {
         {
@@ -1285,6 +1286,7 @@ impl TransportStore {
                             .execute(db)
                             .await
                     }?;
+                    crate::database::wake_after_commit(&self.wakeups.request_notices);
                     return Ok(());
                 }
                 if matches!(e.state.as_str(), "completed" | "unknown")
@@ -1313,6 +1315,7 @@ impl TransportStore {
                         .execute(db)
                         .await
                 }?;
+                crate::database::wake_after_commit(&self.wakeups.request_notices);
                 Ok(())
             })
             .await
@@ -1409,6 +1412,7 @@ impl TransportStore {
                         .execute(db)
                         .await
                 }?;
+                crate::database::wake_after_commit(&self.wakeups.replies);
                 Self::reply(db, &id).await
             })
             .await
@@ -1500,6 +1504,7 @@ impl TransportStore {
                         .await
                 }?;
                 let checked_now=Self::clock(db,now).await?;Self::lease(db,p,reference,checked_now).await?;
+                crate::database::wake_after_commit(&self.wakeups.replies);
                 return Self::reply(db,&old.id).await;
             }
             if event.state!="unknown" {return Err(Error::Conflict("execution_not_reconcilable"));}
@@ -1571,6 +1576,7 @@ impl TransportStore {
                     .await
             }?;
             let checked_now=Self::clock(db,now).await?;Self::lease(db,p,reference,checked_now).await?;
+            crate::database::wake_after_commit(&self.wakeups.replies);
             Self::reply(db,&id).await
         }).await
     }
@@ -1620,7 +1626,9 @@ impl TransportStore {
             let scope=Self::scope(db,&e.binding_id).await?;observation(&scope,&e.requester_mxid,f,now)?;
             let denied=scope.binding_generation!=e.binding_generation||facts_in_room(&scope,&e.requester_mxid,f,now).is_err();
             if !denied||!matches!(e.state.as_str(),"pending"|"offered"|"acknowledged"|"running") {return Ok(false);}
-            sql_query("UPDATE hagency_agent_v1.owner_events SET state=CASE WHEN state='running' THEN 'unknown' ELSE 'cancelled' END WHERE id=$1").bind::<Text,_>(id).execute(db).await?;Ok(true)
+            sql_query("UPDATE hagency_agent_v1.owner_events SET state=CASE WHEN state='running' THEN 'unknown' ELSE 'cancelled' END WHERE id=$1").bind::<Text,_>(id).execute(db).await?;
+            crate::database::wake_after_commit(&self.wakeups.request_notices);
+            Ok(true)
         }).await
     }
     /// Trusted sender only. Preserve unknown/sending network evidence, fixed txn,
@@ -1708,6 +1716,10 @@ impl TransportStore {
             })
             .await;
         match result {
+            Ok(count) if count > 0 => {
+                self.wakeups.request_notices.notify_one();
+                Ok(count)
+            }
             Err(Error::Unavailable("domain_writer_busy")) => Ok(0),
             outcome => outcome,
         }
@@ -2035,18 +2047,7 @@ fn observation(scope: &RoutingScope, requester: &str, f: &DeliveryFacts, now: i6
     Ok(())
 }
 fn facts(scope: &RoutingScope, requester: &str, f: &DeliveryFacts, now: i64) -> Result<()> {
-    facts_mode(scope, requester, f, now, false)
-}
-/// `encrypted = true` is the server-brokered ciphertext pipeline. It serves the
-/// owner's own conversation only, so there the requester must be the owner.
-fn facts_mode(
-    scope: &RoutingScope,
-    requester: &str,
-    f: &DeliveryFacts,
-    now: i64,
-    encrypted: bool,
-) -> Result<()> {
-    delivery_facts(scope, requester, f, now, encrypted, encrypted)
+    delivery_facts(scope, requester, f, now, false, false)
 }
 /// The executor holds the Agent's Matrix device, so the Room's own encryption
 /// state is accepted; whoever addressed the Agent there may be the requester.

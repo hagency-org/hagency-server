@@ -73,8 +73,9 @@ curl -sS -X POST https://<server>/hagency/api/v1/management/executor-isolation/<
 ```
 
 `kind` is `kata` or `firecracker`. `validForDays` (1-365, default 90) sets the
-attestation lifetime; an expired attestation stops satisfying the gate at the
-worker's next request, so re-attest before it lapses. Review history with:
+attestation lifetime. Admission checks the current device generation and
+attestation expiry. Revocation and expiry take effect without waiting for
+another poll. Re-attest before the deadline. To review the audit history, run
 
 ```sh
 curl -sS -X POST https://<server>/hagency/api/v1/management/executor-isolation/audit -H "authorization: Bearer $ADMIN" -H 'content-type: application/json' -d '{}'

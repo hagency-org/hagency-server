@@ -30,6 +30,11 @@ pub struct HostConfig {
     pub authorization_window_ms: Option<i64>,
     #[serde(default)]
     pub read_timeout_ms: Option<u64>,
+    /// Reverse proxies (IP addresses or CIDR networks) whose X-Forwarded-For
+    /// names the browser client for sign-in rate limits. Empty by default:
+    /// only the direct socket peer is used.
+    #[serde(default)]
+    pub trusted_proxies: Vec<String>,
     #[serde(default)]
     pub queue: QueueConfig,
     #[serde(default)]
@@ -91,6 +96,12 @@ pub struct ManagementConfig {
     /// until the owners' desktops support succession.
     #[serde(default)]
     pub enable_pool_grant_succession: bool,
+    /// Give a message back to the queue when its process ends before its
+    /// turn began, for an executor that says it takes messages back
+    /// (`shared-demand-retry-v2`). Off by default; it takes effect only with
+    /// the demand retry gates, which keep working when it is off.
+    #[serde(default)]
+    pub enable_shared_demand_reoffers: bool,
 }
 impl ManagementConfig {
     fn apply_pool_defaults(&mut self, enabled: bool) {
@@ -176,6 +187,25 @@ impl HostConfig {
             "authorization_window_ms must be between thirty seconds and two minutes"
         );
         Ok(window)
+    }
+    /// Parsed `trusted_proxies`; a bare address trusts exactly that address.
+    pub(crate) fn trusted_proxy_networks(&self) -> anyhow::Result<Vec<ipnet::IpNet>> {
+        self.trusted_proxies
+            .iter()
+            .map(|value| {
+                let network = value
+                    .parse::<ipnet::IpNet>()
+                    .or_else(|_| value.parse::<std::net::IpAddr>().map(ipnet::IpNet::from))
+                    .map_err(|_| {
+                        anyhow::anyhow!("trusted_proxies entry {value:?} is not an IP or CIDR")
+                    })?;
+                anyhow::ensure!(
+                    network.prefix_len() > 0,
+                    "trusted_proxies entry {value:?} would trust every client address"
+                );
+                Ok(network.trunc())
+            })
+            .collect()
     }
 }
 fn board_enabled() -> bool {
@@ -310,6 +340,7 @@ impl Config {
         self.queue.validate()?;
         self.browser_session_ttl_ms()?;
         self.identity_window_ms()?;
+        self.trusted_proxy_networks()?;
         anyhow::ensure!(
             self.read_timeout_ms.unwrap_or(8000) > 0,
             "timeouts must be positive"
@@ -485,7 +516,33 @@ mod encrypted_delivery_tests {
     }
 
     #[test]
-    fn personal_encrypted_delivery_defaults_to_executor_and_accepts_brokered_mode() {
+    fn trusted_proxies_default_to_none_and_accept_only_bounded_networks() {
+        let base = "listen='127.0.0.1:8088'\npublic_origin='http://127.0.0.1:8088'\ndatabase_url='postgres://localhost/hagency'\npalpo_config='palpo.toml'\n";
+        let config: HostConfig = toml::from_str(base).unwrap();
+        assert!(config.trusted_proxy_networks().unwrap().is_empty());
+        let config: HostConfig = toml::from_str(&format!(
+            "{base}trusted_proxies=['10.0.0.7', '172.16.5.9/12', '::1', 'fd00::/8']\n"
+        ))
+        .unwrap();
+        let networks: Vec<String> = config
+            .trusted_proxy_networks()
+            .unwrap()
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        assert_eq!(
+            networks,
+            ["10.0.0.7/32", "172.16.0.0/12", "::1/128", "fd00::/8"]
+        );
+        for rejected in ["0.0.0.0/0", "::/0", "proxy.internal", "10.0.0.1/33", ""] {
+            let config: HostConfig =
+                toml::from_str(&format!("{base}trusted_proxies=['{rejected}']\n")).unwrap();
+            assert!(config.trusted_proxy_networks().is_err(), "{rejected}");
+        }
+    }
+
+    #[test]
+    fn personal_encrypted_delivery_defaults_to_executor_and_rejects_retired_modes() {
         let config = r#"
 listen = "127.0.0.1:8088"
 public_origin = "http://127.0.0.1:8088"
@@ -497,19 +554,21 @@ palpo_config = "palpo.toml"
             default.personal_encrypted_delivery,
             EncryptedDelivery::ExecutorDevice
         );
-        let brokered: HostConfig = toml::from_str(&format!(
-            "{config}personal_encrypted_delivery = \"ciphertext_inbox\"\n"
+        let explicit: HostConfig = toml::from_str(&format!(
+            "{config}personal_encrypted_delivery = \"executor_device\"\n"
         ))
         .unwrap();
         assert_eq!(
-            brokered.personal_encrypted_delivery,
-            EncryptedDelivery::CiphertextInbox
+            explicit.personal_encrypted_delivery,
+            EncryptedDelivery::ExecutorDevice
         );
-        assert!(
-            toml::from_str::<HostConfig>(&format!(
-                "{config}personal_encrypted_delivery = \"invalid\"\n"
-            ))
-            .is_err()
-        );
+        for rejected in ["ciphertext_inbox", "invalid"] {
+            assert!(
+                toml::from_str::<HostConfig>(&format!(
+                    "{config}personal_encrypted_delivery = \"{rejected}\"\n"
+                ))
+                .is_err()
+            );
+        }
     }
 }

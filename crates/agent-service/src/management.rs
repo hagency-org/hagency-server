@@ -67,6 +67,53 @@ async fn clock(db: &mut AsyncPgConnection) -> Result<i64> {
             .now,
     )
 }
+/// The end of an activity lease issued now to this session's device.
+///
+/// An activity lease is what a host holds for a process that exists. Losing
+/// it cannot be made good: the run becomes unknown. So it lasts as long as
+/// the authorization the host holds, the window its session was granted,
+/// once its client says it follows that window, and never past the proof the
+/// session holds. Everything else a host is issued for pooled work is an
+/// offer, which is made again when it runs out (a command's start window, a
+/// ticket, a delivery lease), and keeps thirty seconds.
+///
+/// `held` is the end of the lease being renewed, or zero. A session that
+/// follows a window is never given an end before the one it holds: its
+/// window may have been made shorter since, down to thirty seconds, and
+/// lowering a window shortens nothing that was already given. A session
+/// that follows none is an older client, which checks each end against
+/// thirty seconds and would refuse a longer one: it gets thirty seconds
+/// from now as it always did, also when that is before the end it holds.
+async fn activity_until(
+    db: &mut AsyncPgConnection,
+    p: &Principal,
+    now: i64,
+    held: i64,
+) -> Result<i64> {
+    Ok(sql_query(
+        "SELECT least(valid_until_ms,CASE WHEN activity_window_ms IS NULL \
+         THEN $2+$3 ELSE greatest($2+activity_window_ms,$4) END) AS now \
+         FROM hagency_agent_v1.sessions WHERE id=$1",
+    )
+    .bind::<Text, _>(&p.session_id)
+    .bind::<BigInt, _>(now)
+    .bind::<BigInt, _>(crate::identity::DEFAULT_AUTHORIZATION_WINDOW_MS)
+    .bind::<BigInt, _>(held)
+    .get_result::<Clock>(db)
+    .await?
+    .now)
+}
+/// The start of a statement that fences Agent reservations. It names the part
+/// of the service that fences, `source`, for the record of each reservation
+/// the statement fences (migration `2026-11-27-000158`), and for no later
+/// statement: the statement reads it as `... SET state='fenced' FROM
+/// fence_source WHERE ...`.
+fn fence_source(source: &str) -> String {
+    debug_assert!(source.bytes().all(|b| b.is_ascii_lowercase() || b == b'_'));
+    format!(
+        "WITH fence_source AS (SELECT set_config('hagency.fence_source','{source}@'||statement_timestamp(),true)) "
+    )
+}
 fn wire<T: Serialize>(value: &T) -> Result<String> {
     wire_with_limit(value, MAX_BYTES)
 }
@@ -368,7 +415,15 @@ impl DomainStore {
             return Err(Error::Unavailable("pool_publication_first_unavailable"));
         }
         let (executor, generation) = device(p)?;
-        let payload_digest = digest("", &input)?;
+        // The account key is left out, so a command first sent without it
+        // replays the same receipt when it is sent again with it.
+        let payload_digest = digest(
+            "",
+            &ContributionInput {
+                account_key: None,
+                ..input.clone()
+            },
+        )?;
         self.db.write_transaction(async |db: &mut AsyncPgConnection| {
             Self::authorize(db,p,crate::api::now_ms()).await?;
             let now=clock(db).await?;
@@ -379,10 +434,19 @@ impl DomainStore {
             let duplicate=sql_query("SELECT EXISTS(SELECT 1 FROM hagency_agent_v1.management_contributions WHERE owner_user_id=$1 AND executor_device_id=$2 AND resource_id=$3 AND ledger_replaced_epoch IS NULL) AS matched")
                 .bind::<Text,_>(&p.user_id).bind::<Text,_>(executor).bind::<Text,_>(&input.resource_id).get_result::<Flag>(db).await?.matched;
             if duplicate { return Err(Error::Conflict("contribution_already_exists")); }
+            // The pools of one provider account of an owner are offered from
+            // one device. A pool offered from another device holds the account
+            // there until it is withdrawn or rejected, its admission request
+            // expires, its device is revoked or its ledger is replaced.
+            if let Some(account)=&input.account_key {
+                let elsewhere=sql_query("SELECT EXISTS(SELECT 1 FROM hagency_agent_v1.management_contributions c JOIN hagency_agent_v1.management_requests r ON r.id=c.request_id JOIN hagency_agent_v1.devices d ON d.id=c.executor_device_id AND d.user_id=c.owner_user_id WHERE c.owner_user_id=$1 AND c.account_key=$2 AND c.executor_device_id<>$3 AND c.ledger_replaced_epoch IS NULL AND c.state IN ('draft','pending_admission','admitted') AND NOT (r.state='pending' AND r.expires_at_ms<=$4) AND NOT d.revoked) AS matched")
+                    .bind::<Text,_>(&p.user_id).bind::<Text,_>(account).bind::<Text,_>(executor).bind::<BigInt,_>(now).get_result::<Flag>(db).await?.matched;
+                if elsewhere { return Err(Error::Conflict("contribution_account_on_another_device")); }
+            }
             let id=format!("con_{}",entity_id()?); let request_id=format!("req_{}",entity_id()?);
-            let runtime=match input.runtime { Runtime::Codex=>"codex",Runtime::Claude=>"claude",Runtime::Octos=>"octos" };
-            sql_query("INSERT INTO hagency_agent_v1.management_contributions(id,owner_user_id,executor_device_id,executor_generation,resource_id,resource_revision,label,runtime,capabilities,coordinator_mxid,state,request_id,created_at_ms,updated_at_ms,publication_first) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$13,$11,$12,$12,$14)")
-                .bind::<Text,_>(&id).bind::<Text,_>(&p.user_id).bind::<Text,_>(executor).bind::<BigInt,_>(generation).bind::<Text,_>(&input.resource_id).bind::<Text,_>(&input.resource_revision).bind::<Text,_>(&input.label).bind::<Text,_>(runtime).bind::<Text,_>(encode(&input.capabilities)?).bind::<Text,_>(&input.coordinator_mxid).bind::<Text,_>(&request_id).bind::<BigInt,_>(now).bind::<Text,_>(if input.publication_first {"draft"} else {"pending_admission"}).bind::<Bool,_>(input.publication_first).execute(db).await?;
+            let runtime=match input.runtime { Runtime::Codex=>"codex",Runtime::Claude=>"claude",Runtime::Octos=>"octos",Runtime::Antigravity=>"antigravity" };
+            sql_query("INSERT INTO hagency_agent_v1.management_contributions(id,owner_user_id,executor_device_id,executor_generation,resource_id,resource_revision,label,runtime,capabilities,coordinator_mxid,state,request_id,created_at_ms,updated_at_ms,publication_first,account_key) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$13,$11,$12,$12,$14,$15)")
+                .bind::<Text,_>(&id).bind::<Text,_>(&p.user_id).bind::<Text,_>(executor).bind::<BigInt,_>(generation).bind::<Text,_>(&input.resource_id).bind::<Text,_>(&input.resource_revision).bind::<Text,_>(&input.label).bind::<Text,_>(runtime).bind::<Text,_>(encode(&input.capabilities)?).bind::<Text,_>(&input.coordinator_mxid).bind::<Text,_>(&request_id).bind::<BigInt,_>(now).bind::<Text,_>(if input.publication_first {"draft"} else {"pending_admission"}).bind::<Bool,_>(input.publication_first).bind::<Nullable<Text>,_>(input.account_key.as_deref()).execute(db).await?;
             sql_query("INSERT INTO hagency_agent_v1.management_requests(id,kind,contribution_id,requester_user_id,approver_mxid,state,created_at_ms,expires_at_ms) VALUES($1,'resource_admission',$2,$3,$4,$7,$5,$6)")
                 .bind::<Text,_>(&request_id).bind::<Text,_>(&id).bind::<Text,_>(&p.user_id).bind::<Text,_>(policy.assigned_administrator()).bind::<BigInt,_>(now).bind::<BigInt,_>(now+TTL).bind::<Text,_>(if input.publication_first {"draft"} else {"pending"}).execute(db).await?;
             let result=admission(db,&id,p,policy,now).await?;

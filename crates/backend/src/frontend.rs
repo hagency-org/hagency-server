@@ -528,12 +528,13 @@ mod tests {
         frontend.preserve_assets().await.unwrap();
         assert!(!archive.join("index.html").exists());
         assert!(!archive.join("assets/private.json").exists());
-        let mut service = Service::new(frontend.clone().router()).hoop(
-            salvo::cors::Cors::new()
-                .allow_origin("http://example.test")
-                .into_handler(),
-        );
-        service.hoops.insert(0, std::sync::Arc::new(frontend_vary));
+        let service = Service::new(frontend.clone().router())
+            .hoop(frontend_vary)
+            .hoop(
+                salvo::cors::Cors::new()
+                    .allow_origin("http://example.test")
+                    .into_handler(),
+            );
         let url = format!("http://example.test/assets/{file}");
         let mut etags = Vec::new();
         for (accept, encoding, body) in [

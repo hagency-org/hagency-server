@@ -8,6 +8,7 @@ use diesel::{OptionalExtension, QueryableByName};
 pub(crate) const HEADER: &str = "x-hagency-shared-protocol";
 pub(crate) const CURRENT: &str = "native-context-v3;claude-v4";
 const FRESH_MS: i64 = 300_000;
+const UNQUALIFIED_REFRESH_INTERVAL_MS: i64 = 15_000;
 
 /// true: new worker admission; false: activity of already admitted work.
 /// History, settlement, cleanup and GUI projections do not need a declaration
@@ -17,7 +18,7 @@ pub(crate) fn worker_route(parts: &[&str]) -> Option<bool> {
         [
             "shared-execution",
             "runtime" | "attempts" | "demands" | "budget-attempts" | "budget-demands",
-            "poll" | "poll-v4" | "poll-v5",
+            "poll" | "poll-v4" | "poll-v5" | "poll-v6",
         ]
         | ["shared-execution", "attempts" | "budget-attempts", "start"]
         | ["shared-execution", "demands" | "budget-demands", _, "start"]
@@ -96,40 +97,53 @@ impl DomainStore {
     /// Only called after device authentication, for actual worker requests.
     /// An obsolete worker invalidates its former declaration even if a newer
     /// worker used the same installation recently. This grants no work.
+    #[cfg(test)]
     pub(crate) async fn observe_shared_daemon_protocol(
         &self,
         p: &Principal,
         qualified: bool,
     ) -> Result<()> {
-        self.db.write_transaction(async |db: &mut AsyncPgConnection| {
-            Self::authorize(db,p,0).await?;
-            let device = p.device_id.as_deref().ok_or(Error::Unauthorized("device_required"))?;
-            let generation = p.device_generation.ok_or(Error::Unauthorized("device_required"))?;
-            #[derive(QueryableByName)] struct Clock { #[diesel(sql_type=BigInt)] now:i64 }
-            let now=sql_query("SELECT (extract(epoch from clock_timestamp())*1000)::bigint AS now").get_result::<Clock>(db).await?.now;
-            sql_query("INSERT INTO hagency_agent_v1.management_shared_executor_protocols AS prev(device_id,owner_user_id,generation,session_id,qualified,observed_at_ms,expires_at_ms) VALUES($1,$2,$3,$4,$5,$6,$7) ON CONFLICT(device_id) DO UPDATE SET owner_user_id=excluded.owner_user_id,generation=excluded.generation,session_id=excluded.session_id,qualified=excluded.qualified,observed_at_ms=excluded.observed_at_ms,expires_at_ms=excluded.expires_at_ms,
-                ordinary_poll_at_ms=CASE WHEN excluded.qualified AND (prev.owner_user_id,prev.generation,prev.session_id)=(excluded.owner_user_id,excluded.generation,excluded.session_id) THEN prev.ordinary_poll_at_ms END,
-                budget_poll_at_ms=CASE WHEN excluded.qualified AND (prev.owner_user_id,prev.generation,prev.session_id)=(excluded.owner_user_id,excluded.generation,excluded.session_id) THEN prev.budget_poll_at_ms END")
-                .bind::<Text,_>(device).bind::<Text,_>(&p.user_id).bind::<BigInt,_>(generation)
-                .bind::<Text,_>(&p.session_id).bind::<Bool,_>(qualified).bind::<BigInt,_>(now)
-                .bind::<BigInt,_>(now+FRESH_MS).execute(db).await?;
-            Ok(())
-        }).await
+        self.observe_worker_policy(p, qualified, false)
+            .await
+            .map(|_| ())
     }
-    /// Stores the admission verdict for the protocol row this request just observed.
-    pub(crate) async fn observe_executor_isolation(
+
+    // Commit the policy and declaration together. Readers check the actual
+    // attestation so that expiry and revocation need no subsequent poll.
+    pub(crate) async fn observe_worker_policy(
         &self,
         p: &Principal,
-        required: bool,
+        qualified: bool,
+        isolation_required: bool,
     ) -> Result<bool> {
         self.db.write_transaction(async |db: &mut AsyncPgConnection| {
             Self::authorize(db,p,0).await?;
             let device = p.device_id.as_deref().ok_or(Error::Unauthorized("device_required"))?;
-            #[derive(QueryableByName)] struct Satisfied { #[diesel(sql_type=Bool)] matched:bool }
-            let row=sql_query("UPDATE hagency_agent_v1.management_shared_executor_protocols e SET isolation_satisfied = NOT $3 OR EXISTS(SELECT 1 FROM hagency_agent_v1.executor_isolation_attestations a WHERE a.device_id=e.device_id AND a.owner_user_id=e.owner_user_id AND a.generation=e.generation AND a.expires_at_ms>(extract(epoch from clock_timestamp())*1000)::bigint) WHERE e.device_id=$1 AND e.owner_user_id=$2 RETURNING e.isolation_satisfied AS matched")
-                .bind::<Text,_>(device).bind::<Text,_>(&p.user_id).bind::<Bool,_>(required)
-                .get_result::<Satisfied>(db).await.optional()?;
-            Ok(row.map_or(!required,|r|r.matched))
+            let generation = p.device_generation.ok_or(Error::Unauthorized("device_required"))?;
+            // Qualified declarations must stay fresh for five minutes from every observation.
+            sql_query("WITH sample AS (SELECT (extract(epoch from clock_timestamp())*1000)::bigint AS now)
+                INSERT INTO hagency_agent_v1.management_shared_executor_protocols AS prev(device_id,owner_user_id,generation,session_id,qualified,observed_at_ms,expires_at_ms,isolation_required)
+                SELECT $1,$2,$3,$4,$5,now,now+$6,$8 FROM sample WHERE true ON CONFLICT(device_id) DO UPDATE SET isolation_required=excluded.isolation_required,owner_user_id=excluded.owner_user_id,generation=excluded.generation,session_id=excluded.session_id,qualified=excluded.qualified,observed_at_ms=excluded.observed_at_ms,expires_at_ms=excluded.expires_at_ms,
+                ordinary_poll_at_ms=CASE WHEN excluded.qualified AND (prev.owner_user_id,prev.generation,prev.session_id)=(excluded.owner_user_id,excluded.generation,excluded.session_id) THEN prev.ordinary_poll_at_ms END,
+                budget_poll_at_ms=CASE WHEN excluded.qualified AND (prev.owner_user_id,prev.generation,prev.session_id)=(excluded.owner_user_id,excluded.generation,excluded.session_id) THEN prev.budget_poll_at_ms END
+                WHERE excluded.qualified OR (prev.owner_user_id,prev.generation,prev.session_id,prev.qualified)
+                      IS DISTINCT FROM (excluded.owner_user_id,excluded.generation,excluded.session_id,excluded.qualified)
+                   OR prev.observed_at_ms > excluded.observed_at_ms
+                   OR prev.expires_at_ms <= excluded.expires_at_ms - $7")
+                .bind::<Text,_>(device).bind::<Text,_>(&p.user_id).bind::<BigInt,_>(generation)
+                .bind::<Text,_>(&p.session_id).bind::<Bool,_>(qualified).bind::<BigInt,_>(FRESH_MS)
+                .bind::<BigInt,_>(UNQUALIFIED_REFRESH_INTERVAL_MS).bind::<Bool,_>(isolation_required).execute(db).await?;
+            if !isolation_required || !qualified {
+                return Ok(true);
+            }
+            #[derive(QueryableByName)]
+            struct Satisfied { #[diesel(sql_type=Bool)] matched: bool }
+            let row = sql_query("SELECT EXISTS(SELECT 1 FROM hagency_agent_v1.executor_isolation_attestations
+                WHERE device_id=$1 AND owner_user_id=$2 AND generation=$3
+                AND expires_at_ms>(extract(epoch from clock_timestamp())*1000)::bigint) AS matched")
+                .bind::<Text,_>(device).bind::<Text,_>(&p.user_id).bind::<BigInt,_>(generation)
+                .get_result::<Satisfied>(db).await?;
+            Ok(row.matched)
         }).await
     }
 }
@@ -143,10 +157,12 @@ mod tests {
             "runtime/poll",
             "runtime/poll-v4",
             "runtime/poll-v5",
+            "runtime/poll-v6",
             "attempts/start",
             "demands/d/start",
             "budget-demands/poll-v4",
             "budget-demands/poll-v5",
+            "budget-demands/poll-v6",
             "work/ack",
             "budget-work/ack",
             "work/w/context/start",

@@ -13,6 +13,53 @@ pub const SHARED_CLAUDE_POLICY: &str = "claude_text_v1";
 /// a Codex or Claude command. Issuance remains separately capability-gated.
 pub const SHARED_OCTOS_CAPABILITY: &str = "hagency.managed_agents.execution.v5";
 pub const SHARED_OCTOS_POLICY: &str = "octos_text_v1";
+/// Antigravity has its own root so an older executor can never interpret it as
+/// a Codex, Claude, or Octos command. Issuance remains separately capability-gated.
+pub const SHARED_ANTIGRAVITY_CAPABILITY: &str = "hagency.managed_agents.execution.v6";
+pub const SHARED_ANTIGRAVITY_POLICY: &str = "antigravity_text_v1";
+
+/// The same signed provider definitions govern issuance, validation and work
+/// eligibility. Versions 2 and 3 are successor envelopes, never providers.
+#[derive(Clone, Copy)]
+pub(crate) struct OriginalRuntime {
+    pub name: &'static str,
+    pub version: u16,
+    pub capability: &'static str,
+    pub policy: &'static str,
+}
+pub(crate) const ORIGINAL_RUNTIMES: &[OriginalRuntime] = &[
+    OriginalRuntime {
+        name: "codex",
+        version: 1,
+        capability: SHARED_EXECUTION_CAPABILITY,
+        policy: SHARED_TEXT_POLICY,
+    },
+    OriginalRuntime {
+        name: "claude",
+        version: 4,
+        capability: SHARED_CLAUDE_CAPABILITY,
+        policy: SHARED_CLAUDE_POLICY,
+    },
+    OriginalRuntime {
+        name: "octos",
+        version: 5,
+        capability: SHARED_OCTOS_CAPABILITY,
+        policy: SHARED_OCTOS_POLICY,
+    },
+    OriginalRuntime {
+        name: "antigravity",
+        version: 6,
+        capability: SHARED_ANTIGRAVITY_CAPABILITY,
+        policy: SHARED_ANTIGRAVITY_POLICY,
+    },
+];
+
+pub(crate) fn is_original_runtime(version: u64) -> bool {
+    ORIGINAL_RUNTIMES
+        .iter()
+        .any(|r| u64::from(r.version) == version)
+}
+
 pub const MAX_SHARED_TEXT: usize = 4096;
 pub const MAX_SHARED_REPLY: usize = 32 * 1024;
 fn exact(n: i64) -> bool {
@@ -43,12 +90,15 @@ impl SharedRuntimeCommand {
     /// V1 is permanently Codex. Claude uses a distinct signed root command;
     /// existing command IDs, payload bytes and retry digests remain unchanged.
     pub fn runtime(&self) -> Result<&'static str> {
-        match (self.version, self.capability.as_str(), self.policy.as_str()) {
-            (1, SHARED_EXECUTION_CAPABILITY, SHARED_TEXT_POLICY) => Ok("codex"),
-            (4, SHARED_CLAUDE_CAPABILITY, SHARED_CLAUDE_POLICY) => Ok("claude"),
-            (5, SHARED_OCTOS_CAPABILITY, SHARED_OCTOS_POLICY) => Ok("octos"),
-            _ => Err(invalid()),
-        }
+        ORIGINAL_RUNTIMES
+            .iter()
+            .find(|r| {
+                r.version == self.version
+                    && r.capability == self.capability
+                    && r.policy == self.policy
+            })
+            .map(|r| r.name)
+            .ok_or_else(invalid)
     }
     pub fn execution_policy(&self, web: bool, mode: Option<&str>) -> Result<&'static str> {
         match (self.runtime()?, mode, web) {
@@ -70,10 +120,27 @@ impl SharedRuntimeCommand {
             ("octos", Some("standard"), true) => Ok("octos_tools_standard_web_v1"),
             ("octos", Some("yolo"), false) => Ok("octos_tools_yolo_v1"),
             ("octos", Some("yolo"), true) => Ok("octos_tools_yolo_web_v1"),
+            ("antigravity", None, false) => Ok(SHARED_ANTIGRAVITY_POLICY),
+            ("antigravity", None, true) => Ok("antigravity_text_live_web_v1"),
+            ("antigravity", Some("standard"), false) => Ok("antigravity_tools_standard_v1"),
+            ("antigravity", Some("standard"), true) => Ok("antigravity_tools_standard_web_v1"),
+            ("antigravity", Some("yolo"), false) => Ok("antigravity_tools_yolo_v1"),
+            ("antigravity", Some("yolo"), true) => Ok("antigravity_tools_yolo_web_v1"),
             _ => Err(invalid()),
         }
     }
     pub fn validate(&self, server: &str) -> Result<()> {
+        self.checked(server, true)
+    }
+    /// `validate` for a command kept as it was issued, bound by its digest,
+    /// but for the calendar of the pool grant its reserve command carries,
+    /// which the time zone database built into this server may no longer read
+    /// as it was validated: a command that grants no execution (a fence, a
+    /// cleanup or history delivery, a stop receipt) is read with it.
+    pub(crate) fn validate_kept(&self, server: &str) -> Result<()> {
+        self.checked(server, false)
+    }
+    fn checked(&self, server: &str, calendar: bool) -> Result<()> {
         for id in [
             &self.command_id,
             &self.assignment_id,
@@ -81,7 +148,11 @@ impl SharedRuntimeCommand {
         ] {
             key(id)?;
         }
-        self.reserve_command.validate(server)?;
+        if calendar {
+            self.reserve_command.validate(server)?;
+        } else {
+            self.reserve_command.validate_kept(server)?;
+        }
         if self.runtime().is_err()
             || self.operation != "agent.execution.provision"
             || self.assignment_generation != 1
@@ -91,7 +162,7 @@ impl SharedRuntimeCommand {
             || !exact(self.issued_at_ms)
             || !exact(self.expires_at_ms)
             || self.expires_at_ms <= self.issued_at_ms
-            || self.expires_at_ms - self.issued_at_ms > 30_000
+            || self.expires_at_ms - self.issued_at_ms > crate::identity::CLAIM_WINDOW_MS
             // A pool Agent's lifetime follows its pool's capacity chain; its issuer
             // caps this command by that lifetime instead (E8).
             || (self.reserve_command.pool_grant.is_none()

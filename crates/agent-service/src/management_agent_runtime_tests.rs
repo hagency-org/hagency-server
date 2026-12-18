@@ -160,6 +160,30 @@ async fn runtime_roles_default_off_closed_body_and_exact_receipt_replay() {
             .is_err()
     );
     let d = poll_runtime(&f).await;
+    let mut writer = AsyncPgConnection::establish(&f.url).await.unwrap();
+    writer
+        .batch_execute("BEGIN; SELECT pg_advisory_xact_lock(5210750088328904)")
+        .await
+        .unwrap();
+    tokio::time::timeout(std::time::Duration::from_millis(500), async {
+        assert!(
+            f.domain
+                .managed_runtime(&f.owner.p, &f.policy, &r.id)
+                .await
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            f.domain
+                .poll_managed_runtime(&admin.p, &f.policy, ExecutorPollInput::default())
+                .await
+                .unwrap()
+                .is_none()
+        );
+    })
+    .await
+    .expect("current readiness and an empty poll must not wait for a writer");
+    writer.batch_execute("ROLLBACK").await.unwrap();
     for p in [&f.admin.p, &f.coordinator.p, &f.outsider.p, &admin.p] {
         assert!(
             f.domain

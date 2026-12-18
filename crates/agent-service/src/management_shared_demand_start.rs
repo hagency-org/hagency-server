@@ -11,17 +11,12 @@ async fn fresh(
     let o = offer(d, q)?;
     input.validate_for(&o)?;
     let original = authorize(db, p, q, server, now, true).await?;
-    if has_applied_budget(db, &original.request_id).await? {
-        return Err(Error::Conflict("shared_budget_execution_required"));
-    }
-    if q.state != "pending"
-        || q.expires_at_ms <= now
-        || oldest(db, &q.assignment_id, q.control_revision)
-            .await?
-            .is_none_or(|v| v.id != q.id)
-        || binding(db, &d.id).await?.is_some()
-    {
-        return Err(Error::Conflict("shared_demand_not_current"));
+    // Before the message's state is read: a host relies on this order
+    // (Hagency Desktop #280). With a budget applied to its Agent, a saved
+    // first start of a message blocked on allowance is refused here, not as
+    // `shared_demand_not_current` (`start_refusal` checks the budget first).
+    if let Some(code) = start_refusal(db, d, q, &original, now).await? {
+        return Err(Error::Conflict(code));
     }
     let state = status(db, d).await?.state;
     match input.retry {
@@ -137,6 +132,11 @@ impl DomainStore {
                 let o = offer(&d, &q)?;
                 let now = clock(db).await?;
                 let w = authorize(db, p, &q, &self.server, now, true).await?;
+                // The ends a poll would record now are recorded first, as a
+                // stop records them: a message whose end the chat status
+                // already reads keeps it, and is no longer current here.
+                intake::expire(db, &q.assignment_id, now).await?;
+                let q = queued(db, &d.intake_id).await?;
                 if d.digest != input.demand_digest
                     || o.control_revision != input.expected_control_revision
                     || started(db, id).await?.is_some()
@@ -163,7 +163,7 @@ impl DomainStore {
                     _ => return Err(Error::Invalid("invalid_shared_demand_block")),
                 }
                 block(db, &d, &q, &input.reason, &wire(&input)?).await?;
-                visible(db, &d, input.retries).await
+                visible(db, &d, input.retries, input.reoffers).await
             })
             .await
     }

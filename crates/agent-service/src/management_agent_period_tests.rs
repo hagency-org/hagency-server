@@ -1594,13 +1594,21 @@ async fn automatic_renewal_isolates_invalid_agents_and_rotates_beyond_one_thousa
     db.batch_execute("SET session_replication_role=origin")
         .await
         .unwrap();
-    assert!(
-        f.domain
-            .poll_managed_agent_executor(&f.owner.p, &f.policy, ExecutorPollInput { after: None })
-            .await
-            .unwrap()
-            .is_none()
-    );
+    // The first 960 invalid intents span fifteen full maintenance pages.
+    // No call can spend 1,000 savepoints under the global writer.
+    for _ in 0..15 {
+        assert!(
+            f.domain
+                .poll_managed_agent_executor(
+                    &f.owner.p,
+                    &f.policy,
+                    ExecutorPollInput { after: None }
+                )
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
     let d = f
         .domain
         .poll_managed_agent_executor(&f.owner.p, &f.policy, ExecutorPollInput { after: None })

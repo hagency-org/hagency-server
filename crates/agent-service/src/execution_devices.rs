@@ -159,8 +159,8 @@ async fn isolation_device(
 impl DomainStore {
     pub async fn owner_devices(&self, p: &Principal, now: i64) -> Result<Vec<OwnerDevice>> {
         self.db
-            .write_transaction(async |db: &mut AsyncPgConnection| {
-                Self::authorize(db, p, now).await?;
+            .read_transaction(async |db: &mut AsyncPgConnection| {
+                Self::authorize_identity(db, p, now).await?;
                 Ok(sql_query("SELECT d.id,d.name,d.generation,d.revoked,a.kind AS isolation_kind,a.host_label AS isolation_host FROM hagency_agent_v1.devices d LEFT JOIN hagency_agent_v1.executor_isolation_attestations a ON a.device_id=d.id AND a.owner_user_id=d.user_id AND a.generation=d.generation AND a.expires_at_ms>(extract(epoch from clock_timestamp())*1000)::bigint WHERE d.user_id=$1 ORDER BY d.id")
                     .bind::<Text,_>(&p.user_id)
                     .load::<OwnerDevice>(db)
@@ -181,8 +181,8 @@ impl DomainStore {
             return Err(Error::Invalid("invalid_management_payload"));
         }
         self.db
-            .write_transaction(async |db: &mut AsyncPgConnection| {
-                Self::authorize(db, p, crate::api::now_ms()).await?;
+            .read_transaction(async |db: &mut AsyncPgConnection| {
+                Self::authorize_identity(db, p, crate::api::now_ms()).await?;
                 let mut devices = sql_query(format!(
                     "{ISOLATION_VIEW} WHERE ($1::text IS NULL OR d.id>$1) ORDER BY d.id LIMIT {}",
                     crate::management_types::MAX_PAGE + 1
@@ -215,8 +215,8 @@ impl DomainStore {
             return Err(Error::Invalid("invalid_management_payload"));
         }
         self.db
-            .write_transaction(async |db: &mut AsyncPgConnection| {
-                Self::authorize(db, p, crate::api::now_ms()).await?;
+            .read_transaction(async |db: &mut AsyncPgConnection| {
+                Self::authorize_identity(db, p, crate::api::now_ms()).await?;
                 let mut entries = sql_query(format!("SELECT a.sequence, u.mxid AS actor_mxid, a.operation, a.object_id AS device_id, a.at_ms FROM hagency_agent_v1.domain_audit a JOIN hagency_agent_v1.users u ON u.id=a.actor_user_id WHERE a.operation LIKE 'executor_isolation.%' AND ($1::bigint IS NULL OR a.sequence<$1) ORDER BY a.sequence DESC LIMIT {}", crate::management_types::MAX_PAGE + 1))
                     .bind::<Nullable<BigInt>,_>(q.before)
                     .load::<ExecutorIsolationAuditEntry>(db)
@@ -327,7 +327,7 @@ impl DomainStore {
             .device_id
             .as_deref()
             .ok_or(Error::Unauthorized("device_authorization_required"))?;
-        crate::database::retry_crypto_write(|| self.db.write_transaction(async |db:&mut AsyncPgConnection| {
+        self.db.write_transaction(async |db:&mut AsyncPgConnection| {
  Self::authorize(db,p,now).await?;let current=Self::agent_db(db,p,agent).await?;
  if !matches!(current.state.as_str(),"creating"|"active"|"suspended") {return Err(Error::Conflict("agent_retired"));}
  if current.generation!=input.expected_generation {return Err(Error::Conflict("execution_device_changed"));}
@@ -366,6 +366,6 @@ impl DomainStore {
  }?;
  Self::audit(db,p,"agent.execution_device",agent,now).await?;
  Self::agent_db(db,p,agent).await
- })).await
+ }).await
     }
 }

@@ -69,7 +69,7 @@ curl -sS -X POST https://<server>/hagency/api/v1/management/executor-isolation/<
 ```
 
 `kind` 为 `kata` 或 `firecracker`。`validForDays`（1-365，默认 90）设置证明有效期；
-过期的证明会在 worker 下一次请求时不再满足准入，请在到期前重新证明。查看历史：
+准入时会核对设备代次和证明有效期。证明过期或被撤销后立即失效，无需等待下一次轮询。请在到期前重新证明。可用以下命令查看历史。
 
 ```sh
 curl -sS -X POST https://<server>/hagency/api/v1/management/executor-isolation/audit -H "authorization: Bearer $ADMIN" -H 'content-type: application/json' -d '{}'

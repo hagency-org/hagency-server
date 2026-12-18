@@ -6,7 +6,7 @@ pub(super) async fn call(
     domain: &DomainStore,
     policy: &ManagementPolicy,
     p: &crate::store::Principal,
-    _gateway: &crate::gateway::Gateway,
+    shared_encryption: bool,
     parts: &[&str],
 ) -> Result<Option<Value>> {
     Ok(Some(match (req.method(), parts) {
@@ -53,7 +53,19 @@ pub(super) async fn call(
             if policy.require_isolated_executor() {
                 features.push("executor-isolation-required-v1");
             }
-            json!({"protocol":PROTOCOL,"account":p.mxid,"device":p.device_id,"deviceGeneration":p.device_generation,"administrator":policy.session_administrator(p),"canAdmitResources":policy.can_administer(p),"canApproveProjects":false,"features":features})
+            // Older clients strictly decode assignment readiness. Publish the
+            // host setting on the extensible management session instead.
+            json!({
+                "protocol": PROTOCOL,
+                "account": p.mxid,
+                "device": p.device_id,
+                "deviceGeneration": p.device_generation,
+                "administrator": policy.session_administrator(p),
+                "canAdmitResources": policy.can_administer(p),
+                "canApproveProjects": false,
+                "encryptedDeliveryEnabled": shared_encryption,
+                "features": features,
+            })
         }
         _ => return Ok(None),
     }))

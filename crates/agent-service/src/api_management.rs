@@ -31,11 +31,11 @@ async fn body_with_limit<T: DeserializeOwned>(req: &mut Request, max_bytes: usiz
 pub(crate) async fn call(
     req: &mut Request,
     store: &Store,
-    domain: &DomainStore,
+    (domain, gateway): &(DomainStore, crate::gateway::Gateway),
     policy: Option<&ManagementPolicy>,
     credential: &str,
-    gateway: &crate::gateway::Gateway,
     matrix: Option<&crate::matrix_client::MatrixClient>,
+    shared_encryption: bool,
 ) -> Result<Option<Value>> {
     let path = req.uri().path().to_owned();
     let Some(suffix) = path.strip_prefix("/hagency/api/v1/management/") else {
@@ -51,6 +51,17 @@ pub(crate) async fn call(
     let policy = policy.resolve().await?;
     let policy = policy.as_ref();
     let parts = suffix.split('/').collect::<Vec<_>>();
+    // A disabled crypto poll or device grant must not refresh a worker's
+    // readiness. In-flight sends and confirmations keep their own checks.
+    if req.method() == Method::POST
+        && matches!(
+            parts.as_slice(),
+            ["shared-execution", "crypto", "poll" | "device"]
+        )
+        && !shared_encryption
+    {
+        return Err(Error::Unavailable("shared_encryption_unavailable"));
+    }
     if req.method() == Method::POST
         && let Some(required) = crate::domain::shared_protocol::worker_route(&parts)
     {
@@ -62,23 +73,27 @@ pub(crate) async fn call(
             value.as_bytes() == crate::domain::shared_protocol::CURRENT.as_bytes()
         }) && values.next().is_none();
         if current || required {
-            domain.observe_shared_daemon_protocol(&p, current).await?;
-        }
-        if required && !current {
-            return Err(Error::Conflict("owner_daemon_update_required"));
-        }
-        if current {
             let satisfied = domain
-                .observe_executor_isolation(&p, policy.require_isolated_executor())
+                .observe_worker_policy(&p, current, policy.require_isolated_executor())
                 .await?;
+            if required && !current {
+                return Err(Error::Conflict("owner_daemon_update_required"));
+            }
             if required && !satisfied {
                 return Err(Error::Conflict("executor_isolation_required"));
             }
         }
     }
     // Separate protocol groups keep the debug poll stack bounded as routes grow.
-    let mut result = if let Some(value) =
-        Box::pin(session::call(req, domain, policy, &p, gateway, &parts)).await?
+    let mut result = if let Some(value) = Box::pin(session::call(
+        req,
+        domain,
+        policy,
+        &p,
+        shared_encryption,
+        &parts,
+    ))
+    .await?
     {
         value
     } else if let Some(value) =

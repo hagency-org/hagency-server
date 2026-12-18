@@ -209,6 +209,18 @@ fn zero_revision(value: &i64) -> bool {
 }
 impl ManagedAgentReserveCommand {
     pub fn validate(&self, server: &str) -> Result<()> {
+        self.checked(server, true)
+    }
+    /// `validate` for a command kept as it was validated, bound by its
+    /// digest, but for the calendar of its pool grant, which the time zone
+    /// database built into a newer server may no longer read
+    /// (`NativeGrantReceipt::validate_kept`). Only a read of whether its
+    /// reservation stands takes it (`intake::retainable`); each step of the
+    /// Agent's own processes validates it in full.
+    pub(crate) fn validate_kept(&self, server: &str) -> Result<()> {
+        self.checked(server, false)
+    }
+    fn checked(&self, server: &str, calendar: bool) -> Result<()> {
         for value in [
             &self.command_id,
             &self.request_id,
@@ -250,7 +262,11 @@ impl ManagedAgentReserveCommand {
                 }
             }
             (2, Some(grant)) => {
-                grant.validate(server)?;
+                if calendar {
+                    grant.validate(server)?;
+                } else {
+                    grant.validate_kept(server)?;
+                }
                 if self.room_id.is_empty()
                     || self.capability != "hagency.pool_agents.v1"
                     || !self.project_id.is_empty()

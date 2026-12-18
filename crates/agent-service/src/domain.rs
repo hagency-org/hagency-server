@@ -20,8 +20,6 @@ mod discovery;
 #[path = "management.rs"]
 mod management;
 pub use discovery::RoomAgent;
-#[path = "agent_crypto.rs"]
-pub(crate) mod agent_crypto;
 #[path = "execution_configuration.rs"]
 mod execution_configuration;
 #[path = "execution_devices.rs"]
@@ -37,6 +35,7 @@ mod shared_rooms;
 pub(crate) use execution_devices::require_assigned;
 pub use execution_devices::{OwnerDevice, SetExecutionDevice};
 pub use project_folders::{PROJECT_FOLDER_CAPABILITY, ProjectFolder, validate_project_folder};
+pub(crate) use shared_rooms::is_shared_room_binding;
 
 #[path = "project_board/mod.rs"]
 pub mod project_board;
@@ -451,6 +450,7 @@ struct Flag {
 
 #[derive(Clone)]
 pub struct DomainStore {
+    pub(crate) shared_reply_wakeup: Arc<tokio::sync::Notify>,
     pub(crate) board: project_board::BoardStore,
     db: Arc<crate::database::Database>,
     controller_db: Arc<crate::database::DedicatedDatabase>,
@@ -471,6 +471,14 @@ impl DomainStore {
     pub fn set_pool_grant_succession(&self, enabled: bool) {
         self.db.set_pool_chain_lifetime(enabled);
     }
+    /// [management] enable_shared_demand_reoffers, with every gate of demand
+    /// retries (`ManagementPolicy::shared_demand_reoffers`): the database
+    /// gives a message back to the queue at its process's fence only in a
+    /// transaction of a store where this is on. Applied to every database
+    /// session of this store.
+    pub fn set_shared_demand_reoffers(&self, enabled: bool) {
+        self.db.set_shared_demand_reoffers(enabled);
+    }
     /// Trusted Appservice existence query; cannot allocate an ownerless puppet.
     pub async fn known_puppet(&self, mxid: &str) -> Result<bool> {
         self.db
@@ -487,6 +495,14 @@ impl DomainStore {
     }
     /// Authentication schema must be initialized first. Fixed server identity is never rewritten.
     pub async fn open(url: &str, server: &str, namespace: &str) -> Result<Self> {
+        Self::open_shared(&crate::AgentDatabase::connect(url)?, server, namespace).await
+    }
+    pub async fn open_shared(
+        database: &crate::AgentDatabase,
+        server: &str,
+        namespace: &str,
+    ) -> Result<Self> {
+        let url = database.url.as_str();
         matrix_id(&format!("@service:{server}"), '@')?;
 
         if !namespace.starts_with("_hagency_")
@@ -505,9 +521,10 @@ impl DomainStore {
         let db = crate::migrations::domain(db, server, namespace).await?;
 
         Ok(Self {
+            shared_reply_wakeup: database.wakeups.shared_replies.clone(),
             controller_db: Arc::new(crate::database::DedicatedDatabase::new(db, url)),
-            board: project_board::BoardStore::open(url).await?,
-            db: Arc::new(crate::database::Database::business(url)?),
+            board: project_board::BoardStore::open_with_pool(url, database.store_pool()).await?,
+            db: Arc::new(database.store_pool()),
             server: server.into(),
             namespace: namespace.into(),
         })
@@ -925,8 +942,8 @@ impl DomainStore {
         }
         key(command_key)?;
         self.db
-            .write_transaction(async |db: &mut AsyncPgConnection| {
-                Self::authorize(db, p, now).await?;
+            .read_transaction(async |db: &mut AsyncPgConnection| {
+                Self::authorize_identity(db, p, now).await?;
                 if operation == "agent.bind"
                     && let Some(saved) = Self::shared_room_command(db, p, command_key).await?
                 {
@@ -1307,7 +1324,7 @@ impl DomainStore {
         if limit == 0 || limit > 1000 {
             return Err(Error::Invalid("invalid_cleanup_limit"));
         }
-        self.db.write_transaction(async |db:&mut AsyncPgConnection| {
+        self.db.with_readonly_connection(async |db:&mut AsyncPgConnection| {
 
             Ok(sql_query("SELECT a.id AS agent_id,a.owner_user_id,u.mxid AS owner_mxid,a.puppet_mxid,a.state AS agent_state,a.generation AS agent_generation,b.id AS binding_id,b.state AS binding_state,b.generation AS binding_generation,b.room_id,coalesce(p.space_id,'') AS space_id FROM hagency_agent_v1.agents a JOIN hagency_agent_v1.users u ON u.id=a.owner_user_id LEFT JOIN hagency_agent_v1.bindings b ON b.agent_id=a.id AND b.state IN ('leaving','revoked') LEFT JOIN hagency_agent_v1.projects p ON p.id=b.project_id WHERE (b.id IS NOT NULL OR (a.state='retiring' AND NOT EXISTS(SELECT 1 FROM hagency_agent_v1.bindings pending WHERE pending.agent_id=a.id AND pending.state<>'left'))) AND (a.id,coalesce(b.id,''))>($2,$3) ORDER BY a.id,coalesce(b.id,'') LIMIT $1").bind::<BigInt,_>(limit as i64).bind::<Text,_>(agent_cursor).bind::<Text,_>(binding_cursor).load(db).await?)
         }).await
@@ -1870,8 +1887,8 @@ impl DomainStore {
     /// before exposing project metadata or policy exception lists.
     pub async fn project(&self, p: &Principal, id: &str, now: i64) -> Result<Project> {
         self.db
-            .write_transaction(async move |db: &mut AsyncPgConnection| {
-                Self::authorize(db, p, now).await?;
+            .transaction(async move |db: &mut AsyncPgConnection| {
+                Self::authorize_identity(db, p, now).await?;
 
                 Self::project_db(db, id).await
             })
@@ -1887,8 +1904,8 @@ impl DomainStore {
         now: i64,
     ) -> Result<Room> {
         self.db
-            .write_transaction(async move |db: &mut AsyncPgConnection| {
-                Self::authorize(db, p, now).await?;
+            .transaction(async move |db: &mut AsyncPgConnection| {
+                Self::authorize_identity(db, p, now).await?;
 
                 Self::room_db(db, room_id, project_id).await
             })
@@ -1912,8 +1929,8 @@ impl DomainStore {
     /// before returning it to clients; authentication alone is not discoverability.
     pub async fn projects(&self, p: &Principal, now: i64) -> Result<Vec<Project>> {
         self.db
-            .write_transaction(async move |db: &mut AsyncPgConnection| {
-                Self::authorize(db, p, now).await?;
+            .transaction(async move |db: &mut AsyncPgConnection| {
+                Self::authorize_identity(db, p, now).await?;
                 Ok({
                     use crate::schema::agent_tables::projects as q;
                     q::table
@@ -1929,8 +1946,8 @@ impl DomainStore {
 
     pub async fn agent(&self, p: &Principal, id: &str, now: i64) -> Result<Agent> {
         self.db
-            .write_transaction(async move |db: &mut AsyncPgConnection| {
-                Self::authorize(db, p, now).await?;
+            .transaction(async move |db: &mut AsyncPgConnection| {
+                Self::authorize_identity(db, p, now).await?;
 
                 Self::agent_db(db, p, id).await
             })
@@ -1938,9 +1955,12 @@ impl DomainStore {
     }
 
     pub async fn binding(&self, p: &Principal, id: &str, now: i64) -> Result<Binding> {
+        if shared_rooms::is_shared_room_binding(id) {
+            return self.shared_room_binding(p, id, now).await;
+        }
         self.db
-            .write_transaction(async move |db: &mut AsyncPgConnection| {
-                Self::authorize(db, p, now).await?;
+            .transaction(async move |db: &mut AsyncPgConnection| {
+                Self::authorize_identity(db, p, now).await?;
 
                 Self::binding_db(db, p, id).await
             })
@@ -1982,8 +2002,8 @@ impl DomainStore {
 
     pub async fn agents(&self, p: &Principal, now: i64) -> Result<Vec<Agent>> {
         self.db
-            .write_transaction(async move |db: &mut AsyncPgConnection| {
-                Self::authorize(db, p, now).await?;
+            .transaction(async move |db: &mut AsyncPgConnection| {
+                Self::authorize_identity(db, p, now).await?;
                 Ok({
                     use crate::schema::agent_tables::agents as q;
                     let params = (&p.user_id,);
@@ -2044,10 +2064,14 @@ impl DomainStore {
 
     pub async fn bindings(&self, p: &Principal, agent_id: &str, now: i64) -> Result<Vec<Binding>> {
         self.db
-            .write_transaction(async move |db: &mut AsyncPgConnection| {
-                Self::authorize(db, p, now).await?;
-                Self::agent_db(db, p, agent_id).await?;
-                Ok({
+            .transaction(async move |db: &mut AsyncPgConnection| {
+                Self::authorize_identity(db, p, now).await?;
+                // Pool Agents keep their additional rooms in shared_agent_rooms.
+                let shared = Self::shared_room_bindings_db(db, p, agent_id).await?;
+                if shared.is_none() {
+                    Self::agent_db(db, p, agent_id).await?;
+                }
+                let mut bindings: Vec<Binding> = {
                     use crate::schema::agent_tables::bindings as q;
                     let params = (agent_id,);
                     q::table
@@ -2056,7 +2080,9 @@ impl DomainStore {
                         .order((q::id.asc(),))
                         .load(db)
                         .await
-                }?)
+                }?;
+                bindings.extend(shared.unwrap_or_default());
+                Ok(bindings)
             })
             .await
     }
@@ -2276,8 +2302,8 @@ impl DomainStore {
         room_id: Option<&str>,
         now: i64,
     ) -> Result<serde_json::Value> {
-        self.db.write_transaction(async |db:&mut AsyncPgConnection| {
-            Self::authorize(db,p,now).await?;
+        self.db.read_transaction(async |db:&mut AsyncPgConnection| {
+            Self::authorize_identity(db,p,now).await?;
             let project=Self::project_db(db,project_id).await?;
             let mut revision=project.revision;
             let mut creation_policy=project.creation_policy;
@@ -2415,48 +2441,45 @@ impl DomainStore {
     }
 
     pub async fn retire_agent(&self, p: &Principal, id: &str, now: i64) -> Result<Agent> {
-        crate::database::retry_crypto_write(|| {
-            self.db
-                .write_transaction(async |db: &mut AsyncPgConnection| {
-                    Self::authorize(db, p, now).await?;
-                    let a = Self::agent_db(db, p, id).await?;
-                    if matches!(a.state.as_str(), "retiring" | "retired") {
-                        return Ok(a);
-                    }
+        self.db
+            .write_transaction(async |db: &mut AsyncPgConnection| {
+                Self::authorize(db, p, now).await?;
+                let a = Self::agent_db(db, p, id).await?;
+                if matches!(a.state.as_str(), "retiring" | "retired") {
+                    return Ok(a);
+                }
 
-                    let a = {
-                        use crate::schema::agent_tables::agents as q;
-                        let params = (id,);
-                        diesel::update(q::table)
-                            .filter((q::id).eq(&params.0))
-                            .set((q::state.eq("retiring"), q::generation.eq(q::generation + 1)))
-                            .returning(crate::domain::Agent::as_select())
-                            .get_result(db)
-                            .await
-                    }?;
+                let a = {
+                    use crate::schema::agent_tables::agents as q;
+                    let params = (id,);
+                    diesel::update(q::table)
+                        .filter((q::id).eq(&params.0))
+                        .set((q::state.eq("retiring"), q::generation.eq(q::generation + 1)))
+                        .returning(crate::domain::Agent::as_select())
+                        .get_result(db)
+                        .await
+                }?;
 
-                    {
-                        use crate::schema::agent_tables::bindings as q;
-                        let params = (id,);
-                        diesel::update(q::table)
-                            .filter(
-                                ((q::agent_id).eq(&params.0)).and(diesel::dsl::not(
-                                    q::state.eq_any(vec!["left", "revoked"]),
-                                )),
-                            )
-                            .set((
-                                q::state.eq("revoked"),
-                                q::owner_service_paused.eq(false),
-                                q::generation.eq(q::generation + 1),
-                            ))
-                            .execute(db)
-                            .await
-                    }?;
-                    Self::audit(db, p, "agent.retire", id, now).await?;
-                    Ok(a)
-                })
-        })
-        .await
+                {
+                    use crate::schema::agent_tables::bindings as q;
+                    let params = (id,);
+                    diesel::update(q::table)
+                        .filter(
+                            ((q::agent_id).eq(&params.0))
+                                .and(diesel::dsl::not(q::state.eq_any(vec!["left", "revoked"]))),
+                        )
+                        .set((
+                            q::state.eq("revoked"),
+                            q::owner_service_paused.eq(false),
+                            q::generation.eq(q::generation + 1),
+                        ))
+                        .execute(db)
+                        .await
+                }?;
+                Self::audit(db, p, "agent.retire", id, now).await?;
+                Ok(a)
+            })
+            .await
     }
 
     /// Trusted lifecycle worker uses observed departure of the exact puppet; no

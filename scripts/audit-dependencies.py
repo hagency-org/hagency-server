@@ -31,7 +31,10 @@ def findings(report):
         records.extend((kind, entry) for entry in entries)
     result = {}
     for kind, entry in records:
-        key = (entry["advisory"]["id"], kind, entry["package"]["name"], entry["package"]["version"])
+        package = entry["package"]
+        if kind == "yanked" and entry.get("advisory") is None:
+            raise ValueError(f"yanked dependency: {package['name']} {package['version']}; update Cargo.lock")
+        key = (entry["advisory"]["id"], kind, package["name"], package["version"])
         if key in result:
             raise ValueError("duplicate audit finding")
         # An unchanged ID/version does not imply unchanged risk. RustSec can

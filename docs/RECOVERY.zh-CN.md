@@ -18,7 +18,7 @@ Palpo 与 Pasion 分别使用自己的备份机制，并记录三者恢复点。
 4. 核对 owner/Agent/MXID、binding/generation、原 dispatch/execution、原回复 digest/transaction ID、AS transaction digest。schema 不匹配时停止，不手改版本或触发兼容迁移。
 5. 原设备会话与租约视为不可信，撤销旧设备并显式 takeover，或等待旧租约实际到期；撤销设备本身不缩短已记录的旧租约 TTL。原 owner 重新通过 Pasion 登录并取得新设备授权。后台状态将失去执行权的 running 封存为 unknown；不能将 unknown 改回队列或清除成本保留。
 6. 已知持久回复通过 `execution/replies/reconcile-known`，在新的有效设备租约下提交原 dispatch/execution、相同内容及相同 transaction ID。已发送记录保留 event ID；未知发送复用原 transaction。不可逆投递禁止状态不能借恢复清除。
-7. 逐 scope 核对当前 Matrix Space/Room 关联、双方成员和暂停状态，再由 owner 明确恢复绑定。测试启动探测事件往返，并分别检查设备在线、模型登录和任务结果；`/readyz` 只代表本次启动曾完成 AS 往返。
+7. 逐 scope 核对当前 Matrix Space/Room 关联、双方成员和暂停状态，再由 owner 明确恢复绑定。测试启动探测事件往返，并分别检查设备在线、模型登录和任务结果；`/readyz` 只代表本次启动曾完成 AS 往返且数据库当前可达，不代表 Matrix 传输或任务健康。
 
 已完成同机隔离环境下三个完整数据库的离线 dump/restore、原部署身份重启、重新登录与新设备接管，以及 unknown 不重执行、已发送回复身份保留和新请求往返验证，见[实际演练记录](BACKUP_RESTORE_VALIDATION.zh-CN.md)。追加独立文件系统恢复也已通过：原目录移走使旧路径不可达，从备份恢复新私有目录及三库，AS/Matrix/Pasion 密钥、配置 pepper 保持原字节，真实 Matrix 媒体重新下载一致。整机/异机、外部对象存储、Pasion 媒体 API 和发布环境灾难恢复仍需独立验收。
 
