@@ -228,6 +228,19 @@ pub mod hagency_agent_v1 {
     }
 
     diesel::table! {
+        hagency_agent_v1.executor_isolation_attestations (device_id) {
+            device_id -> Text,
+            owner_user_id -> Text,
+            generation -> Int8,
+            kind -> Text,
+            host_label -> Text,
+            attested_by_user_id -> Text,
+            attested_at_ms -> Int8,
+            expires_at_ms -> Int8,
+        }
+    }
+
+    diesel::table! {
         hagency_agent_v1.executor_matrix_devices (scope_id, device_id) {
             scope_id -> Text,
             puppet_mxid -> Text,
@@ -1160,6 +1173,7 @@ pub mod hagency_agent_v1 {
             expires_at_ms -> Int8,
             ordinary_poll_at_ms -> Nullable<Int8>,
             budget_poll_at_ms -> Nullable<Int8>,
+            isolation_required -> Bool,
         }
     }
 
@@ -1462,6 +1476,28 @@ pub mod hagency_agent_v1 {
     }
 
     diesel::table! {
+        hagency_agent_v1.progress_status (id) {
+            id -> Text,
+            owner_event_id -> Text,
+            execution_id -> Text,
+            binding_id -> Text,
+            binding_generation -> Int8,
+            started_at_ms -> Int8,
+            recent -> Jsonb,
+            step_count -> Int8,
+            final_body -> Nullable<Text>,
+            revision -> Int8,
+            sent_revision -> Int8,
+            matrix_txn_id -> Text,
+            status_event_id -> Nullable<Text>,
+            state -> Text,
+            worker_token -> Nullable<Text>,
+            worker_until_ms -> Int8,
+            last_sent_ms -> Int8,
+        }
+    }
+
+    diesel::table! {
         hagency_agent_v1.project_folders (project_id) {
             project_id -> Text,
             folder -> Text,
@@ -1555,7 +1591,7 @@ pub mod hagency_agent_v1 {
     }
 
     diesel::table! {
-        hagency_agent_v1.rooms (room_id) {
+        hagency_agent_v1.rooms (room_id, project_id) {
             room_id -> Text,
             project_id -> Text,
             active -> Bool,
@@ -1661,6 +1697,7 @@ pub mod hagency_agent_v1 {
     diesel::joinable!(execution_leases -> agents (agent_id));
     diesel::joinable!(execution_leases -> devices (device_id));
     diesel::joinable!(execution_leases -> users (owner_user_id));
+    diesel::joinable!(executor_isolation_attestations -> users (attested_by_user_id));
     diesel::joinable!(file_chunks -> file_outbox (file_id));
     diesel::joinable!(file_delivery_denials -> owner_events (owner_event_id));
     diesel::joinable!(file_outbox -> owner_events (owner_event_id));
@@ -1790,6 +1827,7 @@ pub mod hagency_agent_v1 {
     diesel::joinable!(processing_outbox -> devices (dispatch_device_id));
     diesel::joinable!(processing_outbox -> owner_events (owner_event_id));
     diesel::joinable!(processing_outbox -> users (owner_user_id));
+    diesel::joinable!(progress_status -> owner_events (owner_event_id));
     diesel::joinable!(project_folders -> projects (project_id));
     diesel::joinable!(project_folders -> users (set_by_user_id));
     diesel::joinable!(reply_outbox -> agents (agent_id));
@@ -1827,6 +1865,7 @@ pub mod hagency_agent_v1 {
         event_attachments,
         execution_history_snapshots,
         execution_leases,
+        executor_isolation_attestations,
         executor_matrix_devices,
         file_chunks,
         file_delivery_denials,
@@ -1922,6 +1961,7 @@ pub mod hagency_agent_v1 {
         pause_notice_outbox,
         personal_e2ee_candidates,
         processing_outbox,
+        progress_status,
         project_folders,
         projects,
         readiness_receipts,

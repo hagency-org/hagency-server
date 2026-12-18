@@ -73,10 +73,15 @@ pub(crate) async fn call(
             value.as_bytes() == crate::domain::shared_protocol::CURRENT.as_bytes()
         }) && values.next().is_none();
         if current || required {
-            domain.observe_shared_daemon_protocol(&p, current).await?;
-        }
-        if required && !current {
-            return Err(Error::Conflict("owner_daemon_update_required"));
+            let satisfied = domain
+                .observe_worker_policy(&p, current, policy.require_isolated_executor())
+                .await?;
+            if required && !current {
+                return Err(Error::Conflict("owner_daemon_update_required"));
+            }
+            if required && !satisfied {
+                return Err(Error::Conflict("executor_isolation_required"));
+            }
         }
     }
     // Separate protocol groups keep the debug poll stack bounded as routes grow.

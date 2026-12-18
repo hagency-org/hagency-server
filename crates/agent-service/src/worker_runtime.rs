@@ -15,6 +15,7 @@ pub(crate) struct WorkerWakeups {
     pub(crate) routing: Arc<Notify>,
     pub(crate) replies: Arc<Notify>,
     pub(crate) processing: Arc<Notify>,
+    pub(crate) progress: Arc<Notify>,
     pub(crate) pause_notices: Arc<Notify>,
     pub(crate) request_notices: Arc<Notify>,
     pub(crate) shared_replies: Arc<Notify>,

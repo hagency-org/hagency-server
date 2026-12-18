@@ -50,6 +50,9 @@ pub(super) async fn call(
                 features.push(crate::management_shared_work_types::SHARED_WORK_HISTORY_FEATURE);
                 features.push(crate::management_shared_work_types::POOL_WORK_HISTORY_FEATURE);
             }
+            if policy.require_isolated_executor() {
+                features.push("executor-isolation-required-v1");
+            }
             // Older clients strictly decode assignment readiness. Publish the
             // host setting on the extensible management session instead.
             json!({

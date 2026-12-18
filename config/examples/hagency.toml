@@ -31,6 +31,7 @@ event_ttl_ms = 86400000
 # enabled = false                        # Optional management opt-out.
 # enable_project_reservations = true     # Pool discovery requires both flags.
 # enable_agent_admission = true
+# require_isolated_executor = true        # Only attested Kata/Firecracker executors get shared work.
 # Encrypted pool rooms also require the delivery worker and all these options.
 # enable_agent_executor = true
 # enable_agent_matrix_provisioning = true
