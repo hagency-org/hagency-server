@@ -17712,7 +17712,7 @@
     "crates/agent-service/src/transport_history.rs": "94304dc22c09950731ab3dfbbdef23902eb1c3705a3eed2f145f24c062ca26df",
     "crates/agent-service/src/api_configuration.rs": "300a8bc39ea2de23d653b7492787d7392323cc37c2fb979d6a60c83d6fa6c81f",
     "crates/agent-service/src/api_project_board.rs": "e28504c9036e9a070e5481c85267e74d602fdb3e18185dd227b95b7effd82160",
-    "crates/agent-service/src/workers.rs": "d4e0c4f58cc751105bad01586838634f3c05f9e445bc1a522508b7dbc98cb8c3",
+    "crates/agent-service/src/workers.rs": "33bf918960828c3cabf3aa5a7debadce08a08a37fbe2b6ee7bda97dc5e4c0407",
     "crates/agent-service/src/transport.rs": "67219a466ef4f1d096b5727e87bb590ea6b5935327642793c370622d3a26dc39",
     "crates/agent-service/src/owner_direct.rs": "8b00c34274b1cc100c347cb46f96fd88dbee9f1611aa6eedfe3501dc31bf58fa",
     "crates/agent-service/src/domain.rs": "c31be4dab8c7d61b4fb83851c24bac681179a108f96bc4fc5f9f996122a73f7b",

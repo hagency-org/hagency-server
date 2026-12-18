@@ -61,6 +61,17 @@ fixes for upstream sign-in. The reviewed JOSE changes migrate claim checks
 from Jiff to time while retaining integer epoch seconds and the five-minute
 default leeway. The keystore source is unchanged.
 
+The 2026-12-18 integration updates Pasion to `76ec42b8` and Palpo to
+`2e378db3` (upstream main after the Salvo 2.0.0-rc.2 upgrade). Pasion's JOSE
+and keystore trees are identical to the previous reviewed revision. The Palpo
+update includes stricter identifier validation, a common registration policy
+and delegated identity caching. The embedded host continues to configure
+delegated introspection with a zero cache TTL and invalidates the local
+appservice registration cache after directly modifying its registration.
+The complete lockfile audit reports zero vulnerability records and the same
+five informational warnings with unchanged advisory fingerprints. The review
+dispositions and expiration date are unchanged.
+
 ## Automated review policy
 
 `python3 scripts/audit-dependencies.py` runs cargo-audit against a fresh RustSec

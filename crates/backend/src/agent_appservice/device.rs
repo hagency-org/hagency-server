@@ -45,7 +45,10 @@ pub(super) async fn prepare(expected: &Registration) -> anyhow::Result<()> {
         }
         Ok(())
     })
-    .await
+    .await?;
+    // Refresh Palpo's in-process registration cache after the direct database write commits.
+    palpo::data::appservice::invalidate_registrations();
+    Ok(())
 }
 
 #[cfg(test)]
