@@ -61,7 +61,7 @@ fixes for upstream sign-in. The reviewed JOSE changes migrate claim checks
 from Jiff to time while retaining integer epoch seconds and the five-minute
 default leeway. The keystore source is unchanged.
 
-The 2026-12-18 integration updates Pasion to `c027173d` and Palpo to
+The 2026-12-18 integration updates Pasion to `76ec42b8` and Palpo to
 `2e378db3` (upstream main after the Salvo 2.0.0-rc.2 upgrade). Pasion's JOSE
 and keystore trees are identical to the previous reviewed revision. The Palpo
 update includes stricter identifier validation, a common registration policy
