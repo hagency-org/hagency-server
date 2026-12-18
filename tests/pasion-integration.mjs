@@ -102,6 +102,16 @@ try{
     const end=Date.now()+1200000;while(Date.now()<end) {try{await readFile(process.env.HAGENCY_BROWSER_HOLD+'.stop');break;}catch{}await pause(500);}
  }
  await stop();
+ // A missing designated administrator warns without preventing startup.
+ const originalConfig=await readFile(config,'utf8');
+ for(const username of ['serveradmin','missingadmin']){
+   const before=logs.length;
+   await writeFile(config,originalConfig+`\n[management]\nadministrator = "@${username}:localhost:${port}"\n`);
+   await start();
+   await stop();
+   assert.equal(logs.slice(before).includes('configured management administrator has no matching Pasion account'),username==='missingadmin');
+ }
+ await writeFile(config,originalConfig);
  console.log('PASS Pasion: three component config files and isolated databases, same listener, prefixed discovery/SPA/JS/WASM/API, browser registration/login, delegated Matrix password/token introspection, stable keys on restart, graceful shutdown');
  if(process.env.HAGENCY_KEEP_TEST_CONFIG)await writeFile(process.env.HAGENCY_KEEP_TEST_CONFIG,await readFile(config),{mode:0o600});
 }catch(error){console.error(logs.slice(-10000));throw error;}finally{await stop();if(!process.env.HAGENCY_KEEP_TEST_CONFIG)await rm(dir,{recursive:true,force:true});}
