@@ -35,8 +35,8 @@ ipnet = "2.12"
 js-sys = "0.3.95"
 libc = "0.2"
 log = "0.4.29"
-palpo = { git = "https://github.com/palpo-im/palpo.git", rev = "52322a1974697328c610eab3df89f7b72c5866ec" }
-palpo-core = { git = "https://github.com/palpo-im/palpo.git", rev = "52322a1974697328c610eab3df89f7b72c5866ec", features = ["markdown", "html"] }
+palpo = { git = "https://github.com/palpo-im/palpo.git", rev = "0ed15e81e2276add65fac8581be8c5c2abc8467e" }
+palpo-core = { git = "https://github.com/palpo-im/palpo.git", rev = "0ed15e81e2276add65fac8581be8c5c2abc8467e", features = ["markdown", "html"] }
 pasion-backend = { git = "https://github.com/meldry-com/pasion.git", rev = "c027173d7d953c6cc78b5d9dfe90fcbfb58b05f9", features = ["cedar"] }
 pasion-config = { git = "https://github.com/meldry-com/pasion.git", rev = "c027173d7d953c6cc78b5d9dfe90fcbfb58b05f9" }
 pasion-data = { git = "https://github.com/meldry-com/pasion.git", rev = "c027173d7d953c6cc78b5d9dfe90fcbfb58b05f9" }
@@ -50,7 +50,7 @@ regex-lite = "0.1.9"
 reqwest = { version = "0.13", features = ["json"] }
 rustls = { version = "0.23", features = ["aws_lc_rs"] }
 ryu-js = "1.0.3"
-salvo = { version = "1.2.2", features = ["serve-static", "test", "affix-state", "size-limiter"] }
+salvo = { version = "=2.0.0-rc.2", features = ["serve-static", "test", "affix-state", "size-limiter"] }
 serde = { version = "1.0.228", features = ["derive"] }
 serde-saphyr = "3.0.0"
 serde_json = "1.0.149"
