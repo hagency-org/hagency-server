@@ -47,6 +47,36 @@ fn main() -> anyhow::Result<()> {
         .build()?
         .block_on(run())
 }
+// An explicit MXID stays authoritative even when its account has not been
+// provisioned yet. A failed diagnostic must never change the policy.
+async fn check_management_account(pasion: &hagency_server::PasionServer, administrator: &str) {
+    use pasion_data::{RepositoryAccess, RepositoryFactory};
+
+    // ManagementPolicy has already validated this as a local MXID.
+    let Some((username, _)) = administrator
+        .strip_prefix('@')
+        .and_then(|id| id.split_once(':'))
+    else {
+        return;
+    };
+    let lookup = async {
+        let mut repo = pasion.state().repository_factory.create().await?;
+        let user = repo.user().find_by_username(username).await?;
+        Ok::<_, anyhow::Error>(user.is_some_and(|u| u.username == username))
+    };
+    match tokio::time::timeout(Duration::from_secs(5), lookup).await {
+        Ok(Ok(true)) => {}
+        Ok(Ok(false)) => tracing::warn!(
+            administrator,
+            "configured management administrator has no matching Pasion account"
+        ),
+        Ok(Err(_)) | Err(_) => tracing::warn!(
+            administrator,
+            "could not verify the management administrator in Pasion"
+        ),
+    }
+}
+
 async fn run() -> anyhow::Result<()> {
     let args = Args::parse();
     if args.list_config_files {
@@ -273,19 +303,30 @@ async fn run() -> anyhow::Result<()> {
             .with_project_board_enabled(conf.project_board_enabled);
         let management = &conf.management;
         if management.enabled.unwrap_or(true) {
+            let pasion = pasion
+                .as_ref()
+                .ok_or_else(|| anyhow::anyhow!("agent service requires Pasion"))?;
             let policy = match &management.administrator {
                 Some(administrator) => {
-                    hagency_agent_service::management_types::ManagementPolicy::new(
+                    let policy = hagency_agent_service::management_types::ManagementPolicy::new(
                         administrator.clone(),
                         conf.matrix.server_name.as_str(),
-                    )?
+                    )?;
+                    check_management_account(pasion, administrator).await;
+                    policy
                 }
-                None => hagency_server::pasion::management_policy(
-                    pasion
-                        .as_ref()
-                        .ok_or_else(|| anyhow::anyhow!("agent service requires Pasion"))?,
-                    conf.matrix.server_name.to_string(),
-                ),
+                None => {
+                    if let Some(username) = &args.bootstrap_admin {
+                        tracing::info!(
+                            username,
+                            "bootstrap account has Hagency management access through its Pasion administrator role"
+                        );
+                    }
+                    hagency_server::pasion::management_policy(
+                        pasion,
+                        conf.matrix.server_name.to_string(),
+                    )
+                }
             };
             app = app.with_management(
                 policy

@@ -57,8 +57,11 @@ For later starts, use `just db-up` and `just dev`, without initialization or boo
 Agent management is enabled by default. Active Pasion administrators share the
 resource admission inbox. A new deployment can start before an administrator
 exists. The first account to claim Pasion administration can review existing
-requests on its next management call. To designate one Matrix account, set
-`[management].administrator` to its full local MXID. Set `[management].enabled`
+requests on its next management call. This includes the account created by
+`--bootstrap-admin` with delegated authentication. To designate a single account
+instead, set `[management].administrator` to its full local MXID. If the MXID
+has no matching Pasion account, startup logs a warning and keeps the override.
+Remove the setting to restore role-based access. Set `[management].enabled`
 to `false` to disable the management protocol.
 
 `HAGENCY_ENABLE_RESOURCE_POOLS=true` enables the defaults for
