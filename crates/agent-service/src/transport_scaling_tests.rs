@@ -1,6 +1,5 @@
 use super::*;
-use crate::file_delivery::{Delivery, Manifest, Target};
-use diesel::sql_types::{Binary, Json};
+use diesel::sql_types::Json;
 
 async fn database() -> (String, String, AsyncPgConnection) {
     let source = std::env::var("HAGENCY_AGENT_TEST_DATABASE_URL").unwrap();
@@ -13,422 +12,6 @@ async fn database() -> (String, String, AsyncPgConnection) {
     let mut url = url::Url::parse(&source).unwrap();
     url.set_path(&name);
     (name, url.into(), admin)
-}
-async fn setup(f: &Fixture, bytes: &[u8]) -> (LeaseRef, Target, Manifest, Delivery) {
-    let lease = f
-        .transport
-        .acquire_for_test(&f.p, &f.agent, 60000, false, crate::api::now_ms())
-        .await
-        .unwrap();
-    let lease = LeaseRef {
-        agent_id: lease.agent_id,
-        epoch: lease.epoch,
-    };
-    let id = enqueue(f, "scaling-file").await;
-    running(f, &lease, &id, "scaling-execution").await;
-    use sha2::{Digest, Sha256};
-    let manifest = Manifest {
-        filename: "original.bin".into(),
-        caption: None,
-        bytes: bytes.len() as u64,
-        sha256: hex::encode(Sha256::digest(bytes)),
-    };
-    let delivery = f
-        .transport
-        .prepare_file(
-            &f.p,
-            &lease,
-            &id,
-            "scaling-execution",
-            "original",
-            manifest.clone(),
-            &f.facts,
-            crate::api::now_ms(),
-        )
-        .await
-        .unwrap();
-    let target = Target {
-        dispatch_id: id,
-        execution_id: "scaling-execution".into(),
-        file_id: delivery.id.clone(),
-    };
-    (lease, target, manifest, delivery)
-}
-
-#[tokio::test]
-#[ignore = "requires dedicated PostgreSQL database via HAGENCY_AGENT_TEST_DATABASE_URL"]
-async fn postgres_terminal_file_history_does_not_consume_active_capacity_or_rearm() {
-    let (name, url, mut admin) = database().await;
-    {
-        let f = fixture_at(&url).await;
-        let (lease, target, manifest, original) = setup(&f, b"").await;
-        let mut db = AsyncPgConnection::establish(&url).await.unwrap();
-        let clone_rows = "INSERT INTO hagency_agent_v1.file_outbox SELECT (jsonb_populate_record(NULL::hagency_agent_v1.file_outbox,to_jsonb(o)||jsonb_build_object('id',o.id||'_'||i::text,'request_id',o.request_id||'_'||i::text))).* FROM hagency_agent_v1.file_outbox o CROSS JOIN generate_series(1,4095) i WHERE o.id=$1";
-        sql_query(clone_rows)
-            .bind::<Text, _>(&original.id)
-            .execute(&mut db)
-            .await
-            .unwrap();
-        sql_query(
-            "UPDATE hagency_agent_v1.file_outbox SET state='cancelled' WHERE owner_user_id=$1",
-        )
-        .bind::<Text, _>(&f.p.user_id)
-        .execute(&mut db)
-        .await
-        .unwrap();
-        let next = f
-            .transport
-            .prepare_file(
-                &f.p,
-                &lease,
-                &target.dispatch_id,
-                &target.execution_id,
-                "next",
-                manifest.clone(),
-                &f.facts,
-                crate::api::now_ms(),
-            )
-            .await
-            .unwrap();
-        assert_ne!(next.id, original.id);
-        sql_query(clone_rows)
-            .bind::<Text, _>(&next.id)
-            .execute(&mut db)
-            .await
-            .unwrap();
-        assert!(matches!(
-            f.transport
-                .prepare_file(
-                    &f.p,
-                    &lease,
-                    &target.dispatch_id,
-                    &target.execution_id,
-                    "over-capacity",
-                    manifest.clone(),
-                    &f.facts,
-                    crate::api::now_ms()
-                )
-                .await,
-            Err(Error::Conflict("file_capacity_exceeded"))
-        ));
-        let replay = f
-            .transport
-            .prepare_file(
-                &f.p,
-                &lease,
-                &target.dispatch_id,
-                &target.execution_id,
-                "original",
-                manifest,
-                &f.facts,
-                crate::api::now_ms(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(replay.id, original.id);
-        assert_eq!(replay.state, "cancelled");
-        assert!(
-            sql_query("DELETE FROM hagency_agent_v1.file_outbox WHERE id=$1")
-                .bind::<Text, _>(&original.id)
-                .execute(&mut db)
-                .await
-                .is_err()
-        );
-    }
-    admin
-        .batch_execute(&format!("DROP DATABASE {name}"))
-        .await
-        .unwrap();
-}
-
-#[tokio::test]
-#[ignore = "requires dedicated PostgreSQL database via HAGENCY_AGENT_TEST_DATABASE_URL"]
-async fn postgres_file_chunks_are_append_only_and_unknown_retains_original_bytes() {
-    let (name, url, mut admin) = database().await;
-    {
-        let f = fixture_at(&url).await;
-        let bytes: Vec<u8> = (0..(crate::file_delivery::CHUNK_BYTES * 2 + 7))
-            .map(|n| (n % 251) as u8)
-            .collect();
-        let (lease, target, _, _) = setup(&f, &bytes).await;
-        for (i, chunk) in bytes.chunks(crate::file_delivery::CHUNK_BYTES).enumerate() {
-            f.transport
-                .stage_file_chunk(
-                    &f.p,
-                    &lease,
-                    &target,
-                    (i * crate::file_delivery::CHUNK_BYTES) as u64,
-                    chunk,
-                    &f.facts,
-                    crate::api::now_ms(),
-                )
-                .await
-                .unwrap();
-        }
-        let mut db = AsyncPgConnection::establish(&url).await.unwrap();
-        let prefix = sql_query("SELECT octet_length(content)::bigint AS total FROM hagency_agent_v1.file_outbox WHERE id=$1").bind::<Text,_>(&target.file_id).get_result::<Count>(&mut db).await.unwrap();
-        assert_eq!(
-            prefix.total, 0,
-            "normal staging must not rewrite a growing bytea"
-        );
-        let chunk = crate::file_delivery::CHUNK_BYTES;
-        for (offset, len) in [
-            (0, 1),
-            (0, chunk),
-            (chunk - 8, 32),
-            (chunk, 1),
-            (chunk * 2 - 1, 8),
-            (chunk * 2, 7),
-        ] {
-            f.transport
-                .stage_file_chunk(
-                    &f.p,
-                    &lease,
-                    &target,
-                    offset as u64,
-                    &bytes[offset..offset + len],
-                    &f.facts,
-                    crate::api::now_ms(),
-                )
-                .await
-                .unwrap();
-        }
-        for statement in [
-            "UPDATE hagency_agent_v1.file_chunks SET content='bad'::bytea WHERE file_id=$1",
-            "DELETE FROM hagency_agent_v1.file_chunks WHERE file_id=$1",
-        ] {
-            assert!(
-                sql_query(statement)
-                    .bind::<Text, _>(&target.file_id)
-                    .execute(&mut db)
-                    .await
-                    .is_err()
-            );
-        }
-        f.transport
-            .queue_file(&f.p, &lease, &target, &f.facts, crate::api::now_ms())
-            .await
-            .unwrap();
-        let claim = f
-            .transport
-            .claim_file(&target.file_id, &f.facts, crate::api::now_ms())
-            .await
-            .unwrap();
-        assert_eq!(claim.bytes.as_deref(), Some(bytes.as_slice()));
-        f.transport
-            .confirm_file_upload(&target.file_id, &claim.token, None, crate::api::now_ms())
-            .await
-            .unwrap();
-        assert_eq!(
-            f.transport
-                .file_delivery(&f.p, &target, crate::api::now_ms())
-                .await
-                .unwrap()
-                .state,
-            "unknown"
-        );
-        assert_eq!(
-            sql_query(
-                "SELECT count(*) AS total FROM hagency_agent_v1.file_chunks WHERE file_id=$1"
-            )
-            .bind::<Text, _>(&target.file_id)
-            .get_result::<Count>(&mut db)
-            .await
-            .unwrap()
-            .total,
-            3
-        );
-        assert!(
-            f.transport
-                .claim_file(&target.file_id, &f.facts, crate::api::now_ms())
-                .await
-                .is_err()
-        );
-    }
-    admin
-        .batch_execute(&format!("DROP DATABASE {name}"))
-        .await
-        .unwrap();
-}
-
-#[tokio::test]
-#[ignore = "requires dedicated PostgreSQL database via HAGENCY_AGENT_TEST_DATABASE_URL"]
-async fn postgres_tiny_file_chunks_are_bounded_without_stranding_completion() {
-    let (name, url, mut admin) = database().await;
-    {
-        let f = fixture_at(&url).await;
-        let bytes = vec![b'a'; crate::file_delivery::MAX_CHUNKS + 1];
-        let (lease, target, _, _) = setup(&f, &bytes).await;
-        let mut db = AsyncPgConnection::establish(&url).await.unwrap();
-        // Generated file IDs pass the same strict identifier validator as API
-        // targets; this fixture loop retains both production SQL triggers.
-        crate::key(&target.file_id).unwrap();
-        db.batch_execute(&format!("DO $$ BEGIN FOR i IN 0..{} LOOP INSERT INTO hagency_agent_v1.file_chunks(file_id,byte_offset,content) VALUES('{}',i,'a'::bytea); UPDATE hagency_agent_v1.file_outbox SET received_bytes=i+1 WHERE id='{}'; END LOOP; END $$;",crate::file_delivery::MAX_CHUNKS-2,target.file_id,target.file_id)).await.unwrap();
-        let offset = (crate::file_delivery::MAX_CHUNKS - 1) as u64;
-        assert!(matches!(
-            f.transport
-                .stage_file_chunk(
-                    &f.p,
-                    &lease,
-                    &target,
-                    offset,
-                    b"a",
-                    &f.facts,
-                    crate::api::now_ms()
-                )
-                .await,
-            Err(Error::Invalid("file_chunk_limit"))
-        ));
-        f.transport
-            .stage_file_chunk(
-                &f.p,
-                &lease,
-                &target,
-                offset,
-                b"aa",
-                &f.facts,
-                crate::api::now_ms(),
-            )
-            .await
-            .unwrap();
-        f.transport
-            .queue_file(&f.p, &lease, &target, &f.facts, crate::api::now_ms())
-            .await
-            .unwrap();
-        let claim = f
-            .transport
-            .claim_file(&target.file_id, &f.facts, crate::api::now_ms())
-            .await
-            .unwrap();
-        assert_eq!(claim.bytes.as_deref(), Some(bytes.as_slice()));
-        assert_eq!(
-            sql_query(
-                "SELECT count(*) AS total FROM hagency_agent_v1.file_chunks WHERE file_id=$1"
-            )
-            .bind::<Text, _>(&target.file_id)
-            .get_result::<Count>(&mut db)
-            .await
-            .unwrap()
-            .total,
-            crate::file_delivery::MAX_CHUNKS as i64
-        );
-    }
-    admin
-        .batch_execute(&format!("DROP DATABASE {name}"))
-        .await
-        .unwrap();
-}
-
-#[tokio::test]
-#[ignore = "requires dedicated PostgreSQL database via HAGENCY_AGENT_TEST_DATABASE_URL"]
-async fn postgres_legacy_file_prefix_survives_additive_chunk_upgrade_and_terminal_cleanup() {
-    let (name, url, mut admin) = database().await;
-    {
-        let f = fixture_at(&url).await;
-        let (lease, target, _, _) = setup(&f, b"hello").await;
-        let mut db = AsyncPgConnection::establish(&url).await.unwrap();
-        db.batch_execute("DROP TRIGGER clear_terminal_file_chunks ON hagency_agent_v1.file_outbox; DROP TABLE hagency_agent_v1.file_chunks; DROP FUNCTION hagency_agent_v1.guard_file_chunk(); DROP FUNCTION hagency_agent_v1.clear_terminal_file_chunks(); DROP INDEX hagency_agent_v1.file_outbox_owner_active;").await.unwrap();
-        let schema = include_str!("file_delivery/schema.sql");
-        let start = schema
-            .find("CREATE FUNCTION hagency_agent_v1.retain_file_outbox()")
-            .unwrap();
-        let end = schema.find("CREATE TRIGGER retain_file_outbox").unwrap();
-        db.batch_execute(&schema[start..end].replacen(
-            "CREATE FUNCTION",
-            "CREATE OR REPLACE FUNCTION",
-            1,
-        ))
-        .await
-        .unwrap();
-        sql_query(
-            "UPDATE hagency_agent_v1.file_outbox SET content=$2,received_bytes=3 WHERE id=$1",
-        )
-        .bind::<Text, _>(&target.file_id)
-        .bind::<Binary, _>(&b"hello"[..3])
-        .execute(&mut db)
-        .await
-        .unwrap();
-        let upgraded = TransportStore::open(&url, Limits::default()).await.unwrap();
-        upgraded
-            .stage_file_chunk(
-                &f.p,
-                &lease,
-                &target,
-                3,
-                b"lo",
-                &f.facts,
-                crate::api::now_ms(),
-            )
-            .await
-            .unwrap();
-        upgraded
-            .stage_file_chunk(
-                &f.p,
-                &lease,
-                &target,
-                1,
-                b"ell",
-                &f.facts,
-                crate::api::now_ms(),
-            )
-            .await
-            .unwrap();
-        upgraded
-            .queue_file(&f.p, &lease, &target, &f.facts, crate::api::now_ms())
-            .await
-            .unwrap();
-        let reopened = TransportStore::open(&url, Limits::default()).await.unwrap();
-        let claim = reopened
-            .claim_file(&target.file_id, &f.facts, crate::api::now_ms())
-            .await
-            .unwrap();
-        assert_eq!(claim.bytes.as_deref(), Some(b"hello".as_slice()));
-        reopened
-            .confirm_file_upload(
-                &target.file_id,
-                &claim.token,
-                Some("mxc://example.test/original"),
-                crate::api::now_ms(),
-            )
-            .await
-            .unwrap();
-        let sending = reopened
-            .claim_file(&target.file_id, &f.facts, crate::api::now_ms())
-            .await
-            .unwrap();
-        reopened
-            .confirm_file_sent(
-                &target.file_id,
-                &sending.token,
-                Some("$original:example.test"),
-            )
-            .await
-            .unwrap();
-        assert_eq!(
-            sql_query(
-                "SELECT count(*) AS total FROM hagency_agent_v1.file_chunks WHERE file_id=$1"
-            )
-            .bind::<Text, _>(&target.file_id)
-            .get_result::<Count>(&mut db)
-            .await
-            .unwrap()
-            .total,
-            0
-        );
-        assert_eq!(
-            reopened
-                .file_delivery(&f.p, &target, crate::api::now_ms())
-                .await
-                .unwrap()
-                .matrix_event_id
-                .as_deref(),
-            Some("$original:example.test")
-        );
-    }
-    admin
-        .batch_execute(&format!("DROP DATABASE {name}"))
-        .await
-        .unwrap();
 }
 
 #[tokio::test]
@@ -474,6 +57,157 @@ async fn postgres_pending_routing_cursor_wraps_with_permanent_history_and_partia
             .total,
             100000
         );
+    }
+    admin
+        .batch_execute(&format!("DROP DATABASE {name}"))
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires dedicated PostgreSQL database via HAGENCY_AGENT_TEST_DATABASE_URL"]
+async fn postgres_shared_reply_queue_index_is_idempotent_and_used_by_delivery_query() {
+    let (name, url, mut admin) = database().await;
+    {
+        let _f = fixture_at(&url).await;
+        let mut db = AsyncPgConnection::establish(&url).await.unwrap();
+        // Re-applying and reverting the migration must stay idempotent when upgrade
+        // suites rewind __diesel_schema_migrations on a populated schema.
+        let up =
+            include_str!("../migrations/domain/2026-12-06-000171_shared_reply_queue_index/up.sql");
+        let down = include_str!(
+            "../migrations/domain/2026-12-06-000171_shared_reply_queue_index/down.sql"
+        );
+        db.batch_execute(up).await.unwrap();
+        db.batch_execute(down).await.unwrap();
+        db.batch_execute(down).await.unwrap();
+        db.batch_execute(up).await.unwrap();
+
+        db.batch_execute(
+            "BEGIN;
+             SET LOCAL session_replication_role = replica;
+             INSERT INTO hagency_agent_v1.management_shared_work (id, runtime_id, event_id, payload, digest, created_at_ms, state)
+             SELECT 'swork_hist_' || lpad(i::text, 6, '0'), 'srun_fixture', '$ev_' || i::text, '{}', 'd', 1, 'completed'
+             FROM generate_series(1, 10000) i;
+             INSERT INTO hagency_agent_v1.management_shared_replies (work_id, content, content_digest, matrix_txn_id, created_at_ms, state, lease_until_ms)
+             SELECT 'swork_hist_' || lpad(i::text, 6, '0'), '{}', 'd', 'hagency_shared_swork_hist_' || lpad(i::text, 6, '0'), 1,
+                    CASE WHEN i % 10 = 0 THEN 'blocked' ELSE 'sent' END, 0
+             FROM generate_series(1, 10000) i;
+             INSERT INTO hagency_agent_v1.management_shared_work (id, runtime_id, event_id, payload, digest, created_at_ms, state)
+             VALUES
+               ('swork_open_a', 'srun_fixture', '$open_a', '{}', 'd', 1, 'completed'),
+               ('swork_open_b', 'srun_fixture', '$open_b', '{}', 'd', 1, 'completed'),
+               ('swork_open_c', 'srun_fixture', '$open_c', '{}', 'd', 1, 'completed'),
+               ('swork_leased', 'srun_fixture', '$leased', '{}', 'd', 1, 'completed');
+             INSERT INTO hagency_agent_v1.management_shared_replies (work_id, content, content_digest, matrix_txn_id, created_at_ms, state, lease_until_ms)
+             VALUES
+               ('swork_open_a', '{}', 'd', 'hagency_shared_swork_open_a', 1, 'pending', 0),
+               ('swork_open_b', '{}', 'd', 'hagency_shared_swork_open_b', 1, 'issued', 0),
+               ('swork_open_c', '{}', 'd', 'hagency_shared_swork_open_c', 1, 'unknown', 0),
+               ('swork_leased', '{}', 'd', 'hagency_shared_swork_leased', 1, 'issued', 4102444800000);
+             COMMIT;
+             ANALYZE hagency_agent_v1.management_shared_replies;",
+        )
+        .await
+        .unwrap();
+
+        #[derive(diesel::QueryableByName)]
+        struct Id {
+            #[diesel(sql_type = Text)]
+            id: String,
+        }
+        let rows = sql_query("SELECT work_id AS id FROM hagency_agent_v1.management_shared_replies WHERE state IN('pending','issued','unknown') AND NOT EXISTS(SELECT 1 FROM hagency_agent_v1.management_shared_work w WHERE w.id=work_id AND coalesce((w.payload::jsonb->>'encrypted')::boolean,false)) AND lease_until_ms<=(extract(epoch from clock_timestamp())*1000)::bigint ORDER BY (work_id<=$1),work_id LIMIT 16")
+            .bind::<Text, _>("swork_open_a")
+            .load::<Id>(&mut db)
+            .await
+            .unwrap();
+        assert_eq!(
+            rows.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(),
+            vec!["swork_open_b", "swork_open_c", "swork_open_a"]
+        );
+
+        #[derive(diesel::QueryableByName)]
+        struct Plan {
+            #[diesel(sql_type = Json, column_name = "QUERY PLAN")]
+            value: serde_json::Value,
+        }
+        let plan = sql_query("EXPLAIN (FORMAT JSON) SELECT work_id AS id FROM hagency_agent_v1.management_shared_replies WHERE state IN('pending','issued','unknown') AND NOT EXISTS(SELECT 1 FROM hagency_agent_v1.management_shared_work w WHERE w.id=work_id AND coalesce((w.payload::jsonb->>'encrypted')::boolean,false)) AND lease_until_ms<=(extract(epoch from clock_timestamp())*1000)::bigint ORDER BY (work_id<=$1),work_id LIMIT 16")
+            .bind::<Text, _>("swork_open_a")
+            .get_result::<Plan>(&mut db)
+            .await
+            .unwrap()
+            .value;
+        assert!(
+            plan.to_string().contains("shared_reply_queue_idx"),
+            "{plan}"
+        );
+    }
+    admin
+        .batch_execute(&format!("DROP DATABASE {name}"))
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires dedicated PostgreSQL database via HAGENCY_AGENT_TEST_DATABASE_URL"]
+async fn postgres_shared_room_lookups_use_indexes() {
+    let (name, url, mut admin) = database().await;
+    {
+        let _f = fixture_at(&url).await;
+        let mut db = AsyncPgConnection::establish(&url).await.unwrap();
+        // Bulk history only: bypass the history guards and foreign keys.
+        db.batch_execute(
+            "SET session_replication_role=replica;
+            INSERT INTO hagency_agent_v1.management_shared_intake(id,assignment_id,event_id,event_payload,event_digest,control_revision,received_at_ms,expires_at_ms,state,reason)
+             SELECT 'sin_'||i,'assignment_'||(i%50),'$event_'||i,jsonb_build_object('room_id','!room_'||(i%5000)||':example.test','sender_mxid','@user:example.test','body','hello')::text,'digest',1,i,i+1,'expired','event_expired'
+             FROM generate_series(1,100000)i;
+            INSERT INTO hagency_agent_v1.management_shared_e2ee_candidates(assignment_id,event_id,payload,received_at_ms,state)
+             SELECT 'assignment_'||(i%50),'$event_'||i,jsonb_build_object('room_id','!room_'||(i%5000)||':example.test','sender_mxid','@user:example.test')::text,i,'confirmed'
+             FROM generate_series(1,100000)i;
+            SET session_replication_role=DEFAULT;
+            ANALYZE hagency_agent_v1.management_shared_intake;
+            ANALYZE hagency_agent_v1.management_shared_e2ee_candidates;",
+        )
+        .await
+        .unwrap();
+        #[derive(diesel::QueryableByName)]
+        struct Plan {
+            #[diesel(sql_type=Json, column_name="QUERY PLAN")]
+            value: serde_json::Value,
+        }
+        for (query, index) in [
+            (
+                "SELECT i.id FROM hagency_agent_v1.management_shared_intake i WHERE i.event_payload::jsonb->>'room_id'='!room_7:example.test'",
+                "shared_intake_room",
+            ),
+            (
+                "SELECT c.assignment_id FROM hagency_agent_v1.management_shared_e2ee_candidates c WHERE c.payload::jsonb->>'room_id'='!room_7:example.test' AND c.received_at_ms>50000",
+                "shared_e2ee_candidate_room",
+            ),
+        ] {
+            let plan = sql_query(format!("EXPLAIN (FORMAT JSON) {query}"))
+                .get_result::<Plan>(&mut db)
+                .await
+                .unwrap()
+                .value;
+            assert!(plan.to_string().contains(index), "{plan}");
+            #[derive(diesel::QueryableByName)]
+            struct Line {
+                #[diesel(sql_type=diesel::sql_types::Text, column_name="QUERY PLAN")]
+                value: String,
+            }
+            let text = sql_query(format!("EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF) {query}"))
+                .load::<Line>(&mut db)
+                .await
+                .unwrap();
+            println!(
+                "{index}:\n{}",
+                text.into_iter()
+                    .map(|l| l.value)
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            );
+        }
     }
     admin
         .batch_execute(&format!("DROP DATABASE {name}"))

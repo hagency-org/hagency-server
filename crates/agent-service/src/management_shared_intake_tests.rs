@@ -3,7 +3,7 @@ use crate::management_shared_intake_types::*;
 
 pub(super) async fn remove_migration(db: &mut AsyncPgConnection) {
     demand_tests::remove_migration(db).await;
-    db.batch_execute("DROP TRIGGER guard_shared_pause ON hagency_agent_v1.management_shared_runtimes;DROP TABLE hagency_agent_v1.management_shared_control_commands,hagency_agent_v1.management_shared_intake,hagency_agent_v1.management_shared_controls;DROP FUNCTION hagency_agent_v1.guard_shared_pause(),hagency_agent_v1.apply_shared_pause(),hagency_agent_v1.retain_shared_intake();ALTER TABLE hagency_agent_v1.management_deployment DROP CONSTRAINT management_deployment_version_check;UPDATE hagency_agent_v1.management_deployment SET version=15;ALTER TABLE hagency_agent_v1.management_deployment ADD CONSTRAINT management_deployment_version_check CHECK(version=15)").await.unwrap();
+    db.batch_execute("DROP TRIGGER guard_shared_pause ON hagency_agent_v1.management_shared_runtimes;DROP TABLE hagency_agent_v1.management_shared_control_commands,hagency_agent_v1.management_shared_intake,hagency_agent_v1.management_shared_controls;DROP FUNCTION hagency_agent_v1.guard_shared_pause(),hagency_agent_v1.apply_shared_pause(),hagency_agent_v1.retain_shared_intake();ALTER TABLE hagency_agent_v1.management_deployment DROP CONSTRAINT management_deployment_version_check;DROP TABLE IF EXISTS public.__diesel_schema_migrations; UPDATE hagency_agent_v1.management_deployment SET version=15;ALTER TABLE hagency_agent_v1.management_deployment ADD CONSTRAINT management_deployment_version_check CHECK(version=15)").await.unwrap();
 }
 pub(super) fn change(command: &str, revision: i64, mode: &str) -> SharedControlInput {
     SharedControlInput {
@@ -76,7 +76,15 @@ async fn shared_intake_retains_without_process_after_natural_stop_and_exact_repl
             .await
             .unwrap();
     }
-    let page = rows(&f, &a).await;
+    let mut writer = AsyncPgConnection::establish(&f.url).await.unwrap();
+    writer
+        .batch_execute("BEGIN; SELECT pg_advisory_xact_lock(5210750088328904)")
+        .await
+        .unwrap();
+    let page = tokio::time::timeout(std::time::Duration::from_millis(500), rows(&f, &a))
+        .await
+        .expect("fresh intake history must not wait for the domain writer");
+    writer.batch_execute("ROLLBACK").await.unwrap();
     assert_eq!(page.items.len(), 1);
     assert_eq!(page.items[0].state, "pending");
     assert_eq!(page.items[0].received_at_ms, received);

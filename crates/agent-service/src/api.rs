@@ -1,16 +1,28 @@
-use crate::{
-    Error, Result,
-    identity::Verifier,
-    store::{RegisterDevice, Store},
-};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use salvo::prelude::*;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::sync::{
-    Arc,
-    atomic::{AtomicBool, Ordering},
-};
 use url::Url;
+
+use crate::identity::Verifier;
+use crate::store::{RegisterDevice, Store};
+use crate::{Error, Result};
+
+pub fn validate_native_request(req: &Request, public: &Url) -> Result<()> {
+    let hosts = req.headers().get_all("host").iter().collect::<Vec<_>>();
+    let expected = &public[url::Position::BeforeHost..url::Position::AfterPort];
+    if hosts.len() != 1
+        || hosts[0].to_str().ok() != Some(expected)
+        || req.headers().contains_key("origin")
+        || req.headers().contains_key("cookie")
+        || req.headers().get_all("authorization").iter().count() > 1
+    {
+        return Err(Error::Unauthorized("native_origin_required"));
+    }
+    Ok(())
+}
 
 #[derive(Clone)]
 pub struct App {
@@ -26,6 +38,8 @@ pub struct App {
     transport: Option<crate::transport::TransportStore>,
     management: Option<crate::management_types::ManagementPolicy>,
     board_enabled: bool,
+    pasion_queue_healthy: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
+    readiness_checks: Vec<(&'static str, crate::readiness::DependencyCheck)>,
 }
 impl App {
     pub fn new(
@@ -35,6 +49,7 @@ impl App {
         issuer: Url,
         server_name: String,
     ) -> Self {
+        let database = store.clone();
         Self {
             store,
             verifier,
@@ -48,11 +63,20 @@ impl App {
             transport: None,
             management: None,
             board_enabled: true,
+            pasion_queue_healthy: None,
+            readiness_checks: vec![(
+                "database",
+                Arc::new(move || {
+                    let database = database.clone();
+                    Box::pin(async move { database.ping().await })
+                }),
+            )],
         }
     }
     pub fn with_management(mut self, policy: crate::management_types::ManagementPolicy) -> Self {
         if let Some((domain, _)) = &self.domain {
             domain.set_pool_grant_succession(policy.pool_grant_succession());
+            domain.set_shared_demand_reoffers(policy.shared_demand_reoffers());
         }
         self.management = Some(policy);
         self
@@ -73,6 +97,15 @@ impl App {
     /// Existing configurations can use the feature without new Cloud inputs.
     pub fn with_project_board_enabled(mut self, enabled: bool) -> Self {
         self.board_enabled = enabled;
+        self
+    }
+    /// Another dependency `/readyz` requires once startup is confirmed.
+    pub fn with_readiness_check(
+        mut self,
+        name: &'static str,
+        check: crate::readiness::DependencyCheck,
+    ) -> Self {
+        self.readiness_checks.push((name, check));
         self
     }
     pub fn with_transport(mut self, transport: crate::transport::TransportStore) -> Self {
@@ -108,24 +141,35 @@ impl App {
     pub fn worker_runtime(&self) -> crate::worker_runtime::WorkerRuntime {
         self.workers.clone()
     }
+    pub fn with_pasion_queue_health(
+        mut self,
+        check: impl Fn() -> bool + Send + Sync + 'static,
+    ) -> Self {
+        self.pasion_queue_healthy = Some(Arc::new(check));
+        self
+    }
     pub fn worker_health_router(&self) -> Router {
         Router::with_path("workers-healthz").get(WorkerHealth {
             startup: self.startup_ready.clone(),
             workers: self.workers.clone(),
+            pasion_queue_healthy: self.pasion_queue_healthy.clone(),
         })
     }
     pub fn router(&self) -> Router {
+        let upload = |path| {
+            Router::with_path(path)
+                .hoop(salvo::size_limiter::max_size(
+                    crate::api_project_board::UPLOAD_BODY_LIMIT as u64,
+                ))
+                .goal(self.clone())
+        };
         Router::new()
-            .push(
-                Router::with_path("hagency/agent-crypto/{**path}")
-                    .hoop(salvo::size_limiter::max_size(131072))
-                    .goal(self.clone()),
-            )
-            .push(
-                Router::with_path("hagency/api/v1/projects/{project}/tasks/{task}/attachments")
-                    .hoop(salvo::size_limiter::max_size(3 * 1024 * 1024))
-                    .goal(self.clone()),
-            )
+            .push(upload(
+                "hagency/api/v1/projects/{project}/tasks/{task}/attachments",
+            ))
+            .push(upload(
+                "hagency/api/v1/projects/{project}/boards/{board}/tasks/{task}/attachments",
+            ))
             .push(
                 Router::with_path("hagency/api/v1/{**path}")
                     .hoop(salvo::size_limiter::max_size(131072))
@@ -133,7 +177,12 @@ impl App {
             )
     }
     pub fn readiness_router(&self) -> Router {
-        Router::with_path("readyz").get(StartupReadiness(self.startup_ready.clone()))
+        Router::with_path("readyz").get(crate::readiness::Readiness::new(
+            self.startup_ready.clone(),
+            self.readiness_checks.clone(),
+            crate::readiness::CACHE_TTL,
+            crate::readiness::CHECK_TIMEOUT,
+        ))
     }
     pub fn startup_ready(&self) -> bool {
         self.startup_ready.load(Ordering::Acquire)
@@ -256,109 +305,19 @@ impl App {
             _ => Err(Error::Invalid("unsupported_operation")),
         }
     }
-    fn native_request(&self, req: &Request) -> Result<()> {
-        let hosts = req.headers().get_all("host").iter().collect::<Vec<_>>();
-        let expected = self.public[url::Position::BeforeHost..url::Position::AfterPort].to_owned();
-        if hosts.len() != 1
-            || hosts[0].to_str().ok() != Some(expected.as_str())
-            || req.headers().contains_key("origin")
-            || req.headers().contains_key("cookie")
-            || req.headers().get_all("authorization").iter().count() > 1
-        {
-            return Err(Error::Unauthorized("native_origin_required"));
-        }
-        Ok(())
+    // Desktop uses this capability before creating an encrypted pool room.
+    // The executor obtains device keys through the budget-demand worker.
+    fn shared_encryption_available(&self) -> bool {
+        self.domain.is_some()
+            && self.transport.is_some()
+            && self.matrix_client.is_some()
+            && self.management.as_ref().is_some_and(|policy| {
+                policy.shared_automatic_delivery() && policy.shared_budget_execution()
+            })
     }
-    async fn crypto_call(&self, req: &mut Request) -> Result<(u16, Value)> {
-        use crate::domain::agent_crypto::{MAX_BYTES, Operation, PREFIX};
-        self.native_request(req)?;
-        let query = req.uri().query().map(str::to_owned);
-        let path = req
-            .uri()
-            .path()
-            .strip_prefix(PREFIX)
-            .ok_or(Error::Invalid("invalid_agent_crypto_request"))?
-            .to_owned();
-        let (agent, remaining) = path
-            .split_once('/')
-            .ok_or(Error::Invalid("invalid_agent_crypto_request"))?;
-        let (generation, tail) = remaining
-            .split_once('/')
-            .ok_or(Error::Invalid("invalid_agent_crypto_request"))?;
-        let parsed = generation
-            .parse::<i64>()
-            .map_err(|_| Error::Invalid("invalid_agent_crypto_request"))?;
-        if parsed < 1 || generation != parsed.to_string() {
-            return Err(Error::Invalid("invalid_agent_crypto_request"));
-        }
-        crate::key(agent)?;
-        let receive = tail == "receive" || tail.starts_with("receive/");
-        let provision =
-            (tail == "provision" || tail == "receive") && req.method() == salvo::http::Method::POST;
-        let operation = if provision {
-            Operation::Provision
-        } else if receive {
-            crate::domain::agent_crypto::receive::route(
-                req.method().as_str(),
-                &format!("/{}", tail.strip_prefix("receive/").unwrap_or_default()),
-            )?
-        } else {
-            Operation::route(req.method().as_str(), &format!("/{tail}"))?
-        };
-        if query.is_some() && !matches!(operation, Operation::ReceiveSync) {
-            return Err(Error::Invalid("invalid_agent_crypto_request"));
-        }
-        let credential = req
-            .headers()
-            .get("authorization")
-            .and_then(|v| v.to_str().ok())
-            .and_then(|v| v.strip_prefix("Bearer "))
-            .ok_or(Error::Unauthorized("authentication_required"))?
-            .to_owned();
-        let p = self.store.authenticate(&credential, now_ms(), true).await?;
-        let payload = req
-            .payload()
-            .await
-            .map_err(|_| Error::Invalid("invalid_agent_crypto_request"))?;
-        if payload.len() > MAX_BYTES {
-            return Err(Error::Invalid("invalid_agent_crypto_request"));
-        }
-        let body = if matches!(operation, Operation::ReceiveSync) {
-            if !payload.is_empty() {
-                return Err(Error::Invalid("invalid_agent_crypto_request"));
-            }
-            crate::domain::agent_crypto::receive::sync_query(query.as_deref())?
-        } else if payload.is_empty() {
-            Value::Null
-        } else {
-            serde_json::from_slice(payload)
-                .map_err(|_| Error::Invalid("invalid_agent_crypto_request"))?
-        };
-        let (domain, _) = self
-            .domain
-            .as_ref()
-            .ok_or(Error::Unavailable("domain_unavailable"))?;
-        let matrix = self
-            .matrix_client
-            .as_ref()
-            .ok_or(Error::Unavailable("matrix_unavailable"))?;
-        let (status, value, device) = domain
-            .crypto_request(matrix, &p, agent, parsed, operation, body)
-            .await?;
-        if provision && (200..300).contains(&status) {
-            let a = domain.agent(&p, agent, now_ms()).await?;
-            if a.generation != parsed || a.execution_device_id != p.device_id {
-                return Err(Error::Conflict("stale_agent_generation"));
-            }
-            return Ok((
-                200,
-                json!({"agentId":agent,"agentGeneration":parsed,"executionDeviceId":p.device_id,"deviceGeneration":p.device_generation,"matrixUserId":a.puppet_mxid,"matrixDeviceId":device,"serverVersions":value["versions"],"homeserver":self.public.join(&format!("{PREFIX}{agent}/{parsed}{}",if receive {"/receive"}else{""})).map_err(|_|Error::Unavailable("invalid_matrix_origin"))?}),
-            ));
-        }
-        Ok((status, value))
-    }
+
     async fn call(&self, req: &mut Request) -> Result<Value> {
-        self.native_request(req)?;
+        validate_native_request(req, &self.public)?;
         // Proxies may add X-Forwarded-Host. Ignore it: only the actual Host
         // above can establish the configured public authority.
         let path = req.uri().path().to_owned();
@@ -377,54 +336,51 @@ impl App {
                 "execution-device-v1",
                 "owner-direct-v1",
                 "agent-e2ee-device-v1",
-                "shared-agent-e2ee-v1",
+            ];
+            if self.shared_encryption_available() {
+                capabilities.push(crate::management_types::SHARED_AGENT_E2EE);
+            }
+            capabilities.extend([
                 "processing-reaction-v1",
                 "execution-configuration-v1",
                 "shared-durable-demand-v1",
-                "shared-native-context-v3",
-                "managed-agent-budget-delta-v1",
-                "shared-budget-execution-v1",
-                "shared-claude-execution-v1",
-                "shared-octos-execution-v1",
-                "agent-settlement-v1",
-            ];
+            ]);
             if self
                 .management
                 .as_ref()
                 .is_some_and(|p| p.shared_demand_retries())
             {
-                capabilities.insert(13, "shared-demand-retry-v1");
+                capabilities.push("shared-demand-retry-v1");
             }
-            let transport = self.transport.is_some();
-            let transport_matrix = transport && self.matrix_client.is_some();
-            let domain_matrix = self.domain.is_some() && self.matrix_client.is_some();
-            // Only the design that receives encrypted events for personal
-            // Agents is advertised; the other one would never see an event.
-            let inbox = self.transport.as_ref().is_some_and(|t| {
-                t.encrypted_delivery() == crate::transport::EncryptedDelivery::CiphertextInbox
-            });
-            if inbox {
-                capabilities.retain(|c| *c != "agent-e2ee-device-v1");
+            // A retry may also be asked for with the evidence that a process
+            // stopped before a turn began for the event. Its own switch: off,
+            // v1 retries stay.
+            if self
+                .management
+                .as_ref()
+                .is_some_and(|p| p.shared_demand_reoffers())
+            {
+                capabilities.push("shared-demand-retry-v2");
             }
+            capabilities.extend([
+                "shared-native-context-v3",
+                "managed-agent-budget-delta-v1",
+                "shared-budget-execution-v1",
+                "shared-claude-execution-v1",
+                "shared-octos-execution-v1",
+                "shared-antigravity-execution-v1",
+                "agent-settlement-v1",
+                // An offer may name its provider account (`accountKey`).
+                "contribution-account-v1",
+            ]);
             capabilities.extend(
-                transport
-                    .then_some(crate::attachments::CAPABILITY)
+                (self.board_enabled && self.domain.is_some())
+                    .then_some(crate::project_board::CAPABILITY)
                     .into_iter()
-                    .chain(inbox.then_some(crate::transport::ciphertexts::CAPABILITY))
-                    .chain(inbox.then_some(crate::transport::encrypted::CAPABILITY))
                     .chain(
-                        (inbox && transport_matrix)
-                            .then_some(crate::transport::encrypted_execution::CAPABILITY),
-                    )
-                    .chain(transport_matrix.then_some(crate::file_delivery::CAPABILITY))
-                    .chain(transport.then_some(crate::file_delivery::HISTORY_CAPABILITY))
-                    .chain(domain_matrix.then_some(crate::domain::agent_crypto::CAPABILITY))
-                    .chain(
-                        domain_matrix.then_some(crate::domain::agent_crypto::receive::CAPABILITY),
-                    )
-                    .chain(
-                        (self.board_enabled && self.domain.is_some())
-                            .then_some(crate::project_board::CAPABILITY),
+                        self.domain
+                            .is_some()
+                            .then_some(crate::domain::PROJECT_FOLDER_CAPABILITY),
                     ),
             );
             return Ok(
@@ -449,13 +405,21 @@ impl App {
                 .await
                 .map_err(|_| Error::Invalid("invalid_arguments"))?;
             let started = std::time::Instant::now();
-            let identity = self.verifier.verify(&body.access_token, now_ms()).await?;
+            let window = self.verifier.window_for(requested_window(req));
+            let activity_window = activity_window(req, window);
+            let identity = self
+                .verifier
+                .verify_within(&body.access_token, now_ms(), window)
+                .await?;
             tracing::debug!(
                 stage = "session_create_store",
                 elapsed_ms = started.elapsed().as_millis() as u64,
                 "OAuth proof verified; creating owner session"
             );
-            let grant = self.store.sign_in(identity, now_ms()).await?;
+            let grant = self
+                .store
+                .sign_in_with_window(identity, activity_window, now_ms())
+                .await?;
             tracing::debug!(
                 stage = "session_create_store",
                 elapsed_ms = started.elapsed().as_millis() as u64,
@@ -476,19 +440,30 @@ impl App {
                 .await
                 .map_err(|_| Error::Invalid("invalid_arguments"))?;
             let started = std::time::Instant::now();
-            let identity = self.verifier.verify(&body.access_token, now_ms()).await?;
+            let window = self.verifier.window_for(requested_window(req));
+            let activity_window = activity_window(req, window);
+            let identity = self
+                .verifier
+                .verify_within(&body.access_token, now_ms(), window)
+                .await?;
             tracing::debug!(
                 stage = "session_renew_store",
                 elapsed_ms = started.elapsed().as_millis() as u64,
                 "OAuth proof verified; renewing owner session"
             );
-            let until = self.store.renew(&credential, identity, now).await?;
+            let until = self
+                .store
+                .renew_with_window(&credential, identity, activity_window, now)
+                .await?;
             tracing::debug!(
                 stage = "session_renew_store",
                 elapsed_ms = started.elapsed().as_millis() as u64,
                 "Owner session renewed"
             );
-            return Ok(json!({"validUntilMs":until}));
+            // The server's time on the clock that counted the end, read after
+            // it (design rule 5): a host counts the end from its request with
+            // it, also behind a proxy that drops the `Date` header.
+            return Ok(json!({"validUntilMs":until,"observedAtMs":now_ms()}));
         }
         if path == "/hagency/api/v1/sessions/current" && method == salvo::http::Method::DELETE {
             self.store.sign_out(&credential).await?;
@@ -497,7 +472,7 @@ impl App {
         if path == "/hagency/api/v1/identity" && method == salvo::http::Method::GET {
             let p = self.store.authenticate(&credential, now, false).await?;
             return Ok(
-                json!({"userId":p.user_id,"mxid":p.mxid,"subject":p.subject,"clientId":p.client_id,"validUntilMs":p.valid_until_ms,"issuer":self.issuer}),
+                json!({"userId":p.user_id,"mxid":p.mxid,"subject":p.subject,"clientId":p.client_id,"validUntilMs":p.valid_until_ms,"issuer":self.issuer,"observedAtMs":now_ms()}),
             );
         }
         if path == "/hagency/api/v1/devices/current" && method == salvo::http::Method::GET {
@@ -569,15 +544,15 @@ impl App {
             )
             .await;
         }
-        if let Some((domain, gateway)) = &self.domain
+        if let Some(domain) = &self.domain
             && let Some(value) = Box::pin(crate::api_management::call(
                 req,
                 &self.store,
                 domain,
                 self.management.as_ref(),
                 &credential,
-                gateway,
                 self.matrix_client.as_ref(),
+                self.shared_encryption_available(),
             ))
             .await?
         {
@@ -600,6 +575,26 @@ impl App {
         {
             return Ok(value);
         }
+        if path == "/hagency/api/v1/room-project-folder"
+            && method == salvo::http::Method::GET
+            && let Some((domain, _)) = &self.domain
+        {
+            // A hosting daemon asks with its execution device bearer, the one it
+            // uses for shared execution; an owner may use the user session. The
+            // caller is that credential's user either way.
+            let principal = match self.store.authenticate(&credential, now_ms(), true).await {
+                Err(Error::Unauthorized(_)) => {
+                    self.store
+                        .authenticate(&credential, now_ms(), false)
+                        .await?
+                }
+                principal => principal?,
+            };
+            let room = room_query(req)?;
+            return Ok(
+                json!({"projectFolder":domain.room_project_folder(&principal,&room,now_ms()).await?}),
+            );
+        }
         let device_management = (path == "/hagency/api/v1/agents"
             && method == salvo::http::Method::POST)
             || (path.ends_with("/execution-device") && method == salvo::http::Method::PUT);
@@ -615,19 +610,12 @@ impl App {
                 return Ok(json!({"agents":domain.agents(&principal,now).await?}));
             }
             if path == "/hagency/api/v1/projects" && method == salvo::http::Method::GET {
-                let mut projects = Vec::new();
-                for project in domain.projects(&principal, now).await? {
-                    if let Some(metadata) = gateway
-                        .member_metadata(&project.space_id, &principal.mxid)
-                        .await?
-                    {
-                        let mut value = serde_json::to_value(project)
-                            .map_err(|_| Error::Unavailable("invalid_project_response"))?;
-                        value["name"] = metadata["name"].clone();
-                        value["topic"] = metadata["topic"].clone();
-                        projects.push(value);
-                    }
-                }
+                let projects = joined_project_views(
+                    gateway,
+                    domain.projects(&principal, now).await?,
+                    &principal.mxid,
+                )
+                .await?;
                 self.store
                     .authenticate(&credential, now_ms(), false)
                     .await?;
@@ -638,15 +626,31 @@ impl App {
                 #[serde(rename_all = "camelCase", deny_unknown_fields)]
                 struct Adopt {
                     space_id: String,
+                    #[serde(default)]
+                    project_folder: Option<String>,
                 }
                 let body: Adopt = req
                     .parse_json()
                     .await
                     .map_err(|_| Error::Invalid("invalid_arguments"))?;
+                if let Some(folder) = &body.project_folder {
+                    crate::domain::validate_project_folder(folder)?;
+                }
                 let facts = gateway.admin(&body.space_id, &principal.mxid, None).await?;
-                return Ok(
-                    json!({"project":domain.register_project(&principal,&body.space_id,&facts,now_ms()).await?}),
-                );
+                let (project, folder) = domain
+                    .adopt_project(
+                        &principal,
+                        &body.space_id,
+                        body.project_folder.as_deref(),
+                        &facts,
+                        now_ms(),
+                    )
+                    .await?;
+                // Without the opt-in field the reply keeps its original shape.
+                return Ok(match folder {
+                    Some(folder) => json!({"project":project,"projectFolder":folder}),
+                    None => json!({"project":project}),
+                });
             }
             if path == "/hagency/api/v1/devices" && method == salvo::http::Method::GET {
                 return Ok(json!({"devices":domain.owner_devices(&principal,now_ms()).await?}));
@@ -666,7 +670,18 @@ impl App {
                 );
             }
             if path == "/hagency/api/v1/agents/discover" && method == salvo::http::Method::GET {
-                return Ok(json!({"agents":domain.discover_agents(&principal,now_ms()).await?}));
+                let mut after = None;
+                for (key, value) in
+                    url::form_urlencoded::parse(req.uri().query().unwrap_or("").as_bytes())
+                {
+                    if key != "after" || after.replace(value.into_owned()).is_some() {
+                        return Err(Error::Invalid("invalid_discovery_query"));
+                    }
+                }
+                let (agents, next_after) = domain
+                    .discover_agents_page(&principal, after.as_deref(), now_ms())
+                    .await?;
+                return Ok(json!({"agents":agents,"nextAfter":next_after}));
             }
             let parts = path.split('/').collect::<Vec<_>>();
             if parts.len() == 7
@@ -839,6 +854,22 @@ impl App {
                 let binding = domain.binding(&principal, parts[5], now_ms()).await?;
                 if parts.len() == 6 && method == salvo::http::Method::GET {
                     return Ok(json!({"binding":binding}));
+                }
+                // Additional pool Agent rooms have no owner pause or reply policy:
+                // the owner can only leave them, which the reconciler completes.
+                if crate::domain::is_shared_room_binding(&binding.id) {
+                    if parts.len() == 6 && method == salvo::http::Method::DELETE {
+                        return Ok(
+                            json!({"binding":domain.leave_shared_room(&principal,&binding.id,now_ms()).await?}),
+                        );
+                    }
+                    if parts.len() == 7
+                        && ((parts[6] == "reply-policy" && method == salvo::http::Method::PUT)
+                            || (matches!(parts[6], "pause" | "resume")
+                                && method == salvo::http::Method::POST))
+                    {
+                        return Err(Error::Conflict("shared_room_binding_operation_unsupported"));
+                    }
                 }
                 if parts.len() == 7
                     && parts[6] == "reply-policy"
@@ -1183,6 +1214,92 @@ impl App {
         Err(Error::Invalid("unsupported_operation"))
     }
 }
+/// The authorization window a client asks for when it presents its proof.
+///
+/// Only the second header asks for more than the default window. A client
+/// sends it to declare that it shares one local session per server session,
+/// so that a longer window costs it nothing. The first header,
+/// `x-hagency-authorization-window-ms`, is what the first clients sent while
+/// they still made one local session per call, and under a longer window
+/// they refuse their own calls: it is accepted and not read, so it keeps the
+/// default window. When both are sent, the second decides. A client that
+/// sends nothing readable in it keeps the default window.
+fn requested_window(req: &Request) -> Option<i64> {
+    req.headers()
+        .get("x-hagency-authorization-window-v2-ms")?
+        .to_str()
+        .ok()?
+        .parse()
+        .ok()
+}
+/// A client that sends `x-hagency-activity-window: session` takes an activity
+/// lease issued to its device as long as the authorization window it was
+/// granted, and follows that window: the answer is the window. That window is
+/// longer than the default only for a client that asked for one with the
+/// second header (`requested_window`), so a client that sends this header
+/// alone follows thirty seconds. Any other client checks each lease against
+/// thirty seconds and follows none.
+fn activity_window(req: &Request, granted: i64) -> Option<i64> {
+    req.headers()
+        .get("x-hagency-activity-window")
+        .is_some_and(|value| value.as_bytes() == b"session")
+        .then_some(granted)
+}
+/// The one `roomId` parameter of a Room lookup; any other query is malformed.
+fn room_query(req: &Request) -> Result<String> {
+    let mut room = None;
+    for (key, value) in url::form_urlencoded::parse(req.uri().query().unwrap_or("").as_bytes()) {
+        if key != "roomId" || room.replace(value.into_owned()).is_some() {
+            return Err(Error::Invalid("invalid_room_id"));
+        }
+    }
+    room.ok_or(Error::Invalid("invalid_room_id"))
+}
+/// Projects whose Space the actor has joined, decorated with Space metadata.
+/// Candidates still require a current membership check. One unreadable Space must
+/// not take the endpoint down for everyone. A failed read is treated like a
+/// non-member snapshot: the project is omitted (never shown), keeping the
+/// listing fail-closed. If every candidate read fails, report the outage.
+async fn joined_project_views(
+    gateway: &crate::gateway::Gateway,
+    mut projects: Vec<crate::domain::Project>,
+    actor: &str,
+) -> Result<Vec<Value>> {
+    if projects.is_empty() {
+        return Ok(vec![]);
+    }
+    if let Some(joined) = gateway.project_candidates(actor, &projects).await {
+        projects.retain(|project| joined.contains(&project.space_id));
+    }
+    let mut failed_reads = 0;
+    let candidate_count = projects.len();
+    let mut views = Vec::new();
+    for project in projects {
+        let metadata = match gateway.member_metadata(&project.space_id, actor).await {
+            Ok(Some(metadata)) => metadata,
+            Ok(None) => continue,
+            Err(error) => {
+                failed_reads += 1;
+                tracing::warn!(
+                    project_id = %project.id,
+                    space_id = %project.space_id,
+                    %error,
+                    "skipping project whose Matrix Space state could not be read"
+                );
+                continue;
+            }
+        };
+        let mut value = serde_json::to_value(project)
+            .map_err(|_| Error::Unavailable("invalid_project_response"))?;
+        value["name"] = metadata["name"].clone();
+        value["topic"] = metadata["topic"].clone();
+        views.push(value);
+    }
+    if candidate_count > 0 && failed_reads == candidate_count {
+        return Err(Error::Unavailable("matrix_state_unavailable"));
+    }
+    Ok(views)
+}
 pub fn now_ms() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -1193,25 +1310,10 @@ pub fn now_ms() -> i64 {
 impl App {
     async fn handle(&self, req: &mut Request, res: &mut Response) {
         res.add_header("cache-control", "no-store", true).unwrap();
-        if req
-            .uri()
-            .path()
-            .starts_with(crate::domain::agent_crypto::PREFIX)
-        {
-            match self.crypto_call(req).await {
-                Ok((status, value)) => {
-                    res.status_code(
-                        StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_GATEWAY),
-                    );
-                    res.render(Json(value));
-                }
-                Err(error) => {
-                    res.status_code(StatusCode::from_u16(error.status()).unwrap());
-                    res.render(Json(json!({"errcode":if error.status()==401{"M_UNKNOWN_TOKEN"}else{"M_FORBIDDEN"},"error":error.to_string()})));
-                }
-            }
-            return;
-        }
+        // Bodies embed user-supplied content (e.g. base64 board attachments);
+        // they must only ever be interpreted as the declared JSON.
+        res.add_header("x-content-type-options", "nosniff", true)
+            .unwrap();
         match self.call(req).await {
             Ok(value) => {
                 if value["commandState"] == "pending" {
@@ -1220,6 +1322,13 @@ impl App {
                 res.render(Json(value));
             }
             Err(error) => {
+                if let Error::Database(source) = &error {
+                    tracing::warn!(
+                        code = "storage_unavailable",
+                        category = crate::storage_diagnostics::category(source),
+                        "Agent API database request failed"
+                    );
+                }
                 res.status_code(StatusCode::from_u16(error.status()).unwrap());
                 res.render(Json(json!({"code":error.to_string()})));
             }
@@ -1228,57 +1337,52 @@ impl App {
 }
 
 #[derive(Clone)]
-struct StartupReadiness(Arc<AtomicBool>);
-#[handler]
-impl StartupReadiness {
-    async fn handle(&self, res: &mut Response) {
-        let ready = self.0.load(Ordering::Acquire);
-        res.status_code(if ready {
-            StatusCode::OK
-        } else {
-            StatusCode::SERVICE_UNAVAILABLE
-        });
-        res.render(Json(json!({"startupRoundtripConfirmed":ready})));
-    }
-}
-
-#[derive(Clone)]
 struct WorkerHealth {
     startup: Arc<AtomicBool>,
     workers: crate::worker_runtime::WorkerRuntime,
+    pasion_queue_healthy: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
 }
 #[handler]
 impl WorkerHealth {
     async fn handle(&self, res: &mut Response) {
         let health = self.workers.health();
         let startup = self.startup.load(Ordering::Acquire);
-        res.status_code(if startup && health.healthy {
-            StatusCode::OK
-        } else {
-            StatusCode::SERVICE_UNAVAILABLE
-        });
+        let pasion_queue = self.pasion_queue_healthy.as_ref().map(|check| check());
+        res.status_code(
+            if startup && health.healthy && pasion_queue.unwrap_or(true) {
+                StatusCode::OK
+            } else {
+                StatusCode::SERVICE_UNAVAILABLE
+            },
+        );
         res.add_header("cache-control", "no-store", true).ok();
-        res.render(Json(
-            json!({"startupRoundtripConfirmed":startup,"workers":health}),
-        ));
+        let mut body = json!({"startupRoundtripConfirmed":startup,"workers":health});
+        if let Some(healthy) = pasion_queue {
+            body["pasionQueue"] = json!(if healthy { "ok" } else { "unavailable" });
+        }
+        res.render(Json(body));
     }
 }
 
 #[cfg(test)]
 mod worker_health_tests {
+    use salvo::Service;
+    use salvo::test::{ResponseExt, TestClient};
+
     use super::*;
-    use salvo::{
-        Service,
-        test::{ResponseExt, TestClient},
-    };
     #[tokio::test]
     async fn runtime_health_http_preserves_startup_latch_and_rejects_failed_or_stopping_workers() {
         let startup = Arc::new(AtomicBool::new(false));
         let workers = crate::worker_runtime::WorkerRuntime::default();
         let ctx = workers.queue("fixture");
+        let queue_health = Arc::new(AtomicBool::new(true));
         let service = Service::new(Router::with_path("workers-healthz").get(WorkerHealth {
             startup: startup.clone(),
             workers: workers.clone(),
+            pasion_queue_healthy: Some(Arc::new({
+                let queue_health = queue_health.clone();
+                move || queue_health.load(Ordering::Acquire)
+            })),
         }));
         let mut response = TestClient::get("http://localhost/workers-healthz")
             .send(&service)
@@ -1296,6 +1400,16 @@ mod worker_health_tests {
                 .status_code,
             Some(StatusCode::OK)
         );
+        queue_health.store(false, Ordering::Release);
+        let mut response = TestClient::get("http://localhost/workers-healthz")
+            .send(&service)
+            .await;
+        assert_eq!(response.status_code, Some(StatusCode::SERVICE_UNAVAILABLE));
+        assert_eq!(
+            response.take_json::<Value>().await.unwrap()["pasionQueue"],
+            "unavailable"
+        );
+        queue_health.store(true, Ordering::Release);
         for _ in 0..3 {
             ctx.finish(&Err(Error::Unavailable("fixture_outage")));
         }
@@ -1323,5 +1437,173 @@ mod worker_health_tests {
             Some(StatusCode::SERVICE_UNAVAILABLE)
         );
         assert!(startup.load(Ordering::Acquire));
+    }
+}
+
+#[cfg(test)]
+mod project_list_tests {
+    use super::*;
+    use crate::domain::Project;
+    use crate::gateway::Gateway;
+
+    const ACTOR: &str = "@alice:example.test";
+
+    fn project(id: &str, space: &str) -> Project {
+        Project {
+            archived: false,
+            id: id.into(),
+            space_id: space.into(),
+            active: true,
+            creation_policy: "{}".into(),
+            revision: 1,
+        }
+    }
+    fn space(name: &str, members: &[&str]) -> Vec<Value> {
+        let mut state = vec![
+            json!({"type":"m.room.create","state_key":"","content":{"type":"m.space"}}),
+            json!({"type":"m.room.name","state_key":"","content":{"name":name}}),
+        ];
+        state.extend(members.iter().map(
+            |m| json!({"type":"m.room.member","state_key":m,"content":{"membership":"join"}}),
+        ));
+        state
+    }
+    fn gateway() -> Gateway {
+        Gateway::new(
+            Arc::new(|room: String| {
+                Box::pin(async move {
+                    match room.as_str() {
+                        "!joined:example.test" => Ok(space("Joined", &[ACTOR])),
+                        "!other:example.test" => Ok(space("Other", &["@bob:example.test"])),
+                        "!also:example.test" => Ok(space("Also", &[ACTOR, "@bob:example.test"])),
+                        "!excluded:example.test" => panic!("index miss reached full state lookup"),
+                        "!invalid:example.test" => Err(Error::Invalid("invalid_room_id")),
+                        _ => Err(Error::Unavailable("matrix_state_unavailable")),
+                    }
+                })
+            }),
+            "@_hagency_service:example.test".into(),
+        )
+    }
+
+    #[tokio::test]
+    async fn project_list_distinguishes_no_memberships_from_an_unavailable_index() {
+        let projects = || vec![project("p1", "!joined:example.test")];
+        let empty = gateway().with_joined_rooms(Arc::new(|actor, spaces| {
+            Box::pin(async move {
+                assert_eq!(actor, ACTOR);
+                assert_eq!(spaces, ["!joined:example.test"]);
+                Ok(Default::default())
+            })
+        }));
+        assert!(
+            joined_project_views(&empty, projects(), ACTOR)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            joined_project_views(&empty, vec![], ACTOR)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        let failed = gateway().with_joined_rooms(Arc::new(|_, _| {
+            Box::pin(async { Err(Error::Unavailable("matrix_state_unavailable")) })
+        }));
+        assert_eq!(
+            joined_project_views(&failed, projects(), ACTOR)
+                .await
+                .unwrap()[0]["id"],
+            "p1"
+        );
+    }
+
+    #[tokio::test]
+    async fn project_list_rechecks_index_hits_and_preserves_project_order() {
+        let gateway = gateway().with_joined_rooms(Arc::new(|_, spaces| {
+            Box::pin(async move {
+                assert_eq!(spaces.len(), 4);
+                Ok(spaces
+                    .into_iter()
+                    .filter(|room| room != "!excluded:example.test")
+                    .collect())
+            })
+        }));
+        let views = joined_project_views(
+            &gateway,
+            vec![
+                project("p1", "!joined:example.test"),
+                project("p2", "!other:example.test"),
+                project("p3", "!also:example.test"),
+                project("p4", "!excluded:example.test"),
+            ],
+            ACTOR,
+        )
+        .await
+        .unwrap();
+        let ids: Vec<_> = views
+            .iter()
+            .map(|view| view["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(ids, ["p1", "p3"]);
+    }
+
+    #[tokio::test]
+    async fn project_list_skips_unreadable_spaces_without_failing_or_leaking() {
+        let views = joined_project_views(
+            &gateway(),
+            vec![
+                project("p1", "!broken:example.test"),
+                project("p2", "!joined:example.test"),
+                project("p3", "!invalid:example.test"),
+                project("p4", "!other:example.test"),
+                project("p5", "!also:example.test"),
+            ],
+            ACTOR,
+        )
+        .await
+        .unwrap();
+        let ids: Vec<_> = views.iter().map(|v| v["id"].as_str().unwrap()).collect();
+        assert_eq!(ids, ["p2", "p5"]);
+        assert_eq!(views[0]["name"], "Joined");
+        assert!(views[0]["topic"].is_null());
+        assert_eq!(views[1]["name"], "Also");
+    }
+
+    #[tokio::test]
+    async fn project_list_with_only_unreadable_spaces_reports_unavailable() {
+        let error = joined_project_views(
+            &gateway(),
+            vec![
+                project("p1", "!broken:example.test"),
+                project("p2", "!invalid:example.test"),
+            ],
+            ACTOR,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(
+            error,
+            Error::Unavailable("matrix_state_unavailable")
+        ));
+    }
+
+    #[tokio::test]
+    async fn project_list_can_be_empty_when_no_visible_project_is_found() {
+        for candidates in [
+            vec![],
+            vec![
+                project("p1", "!other:example.test"),
+                project("p2", "!broken:example.test"),
+            ],
+        ] {
+            assert!(
+                joined_project_views(&gateway(), candidates, ACTOR)
+                    .await
+                    .unwrap()
+                    .is_empty()
+            );
+        }
     }
 }

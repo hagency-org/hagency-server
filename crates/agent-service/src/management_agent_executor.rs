@@ -6,11 +6,9 @@ mod matrix;
 mod runtime;
 #[path = "management_shared_execution.rs"]
 mod shared;
-use crate::{
-    management_agent_executor_types::*,
-    management_allocation_types::{ExecutorPollInput, ExecutorRecoverInput, MAX_EXACT},
-    secret_token,
-};
+use crate::management_agent_executor_types::*;
+use crate::management_allocation_types::{ExecutorPollInput, ExecutorRecoverInput, MAX_EXACT};
+use crate::secret_token;
 
 const WORK: &str = "SELECT w.*,i.request_id,i.executor_owner_user_id,i.executor_device_id,i.executor_generation,i.payload,i.digest,i.state AS intent_state FROM hagency_agent_v1.management_agent_executor_commands w JOIN hagency_agent_v1.management_agent_intents i ON i.id=w.intent_id";
 #[derive(QueryableByName)]
@@ -80,7 +78,17 @@ fn owner(w: &Work, p: &Principal) -> Result<()> {
 }
 fn command(w: &Work, server: &str) -> Result<(AgentExecutorCommand, String)> {
     let reserve: ManagedAgentReserveCommand = decode(&w.payload)?;
-    reserve.validate(server)?;
+    // A fence only takes authority away, so it is read without the calendar
+    // of the pool grant its reserve command carries, which the time zone
+    // database built into this server may no longer read as it was
+    // validated: such an Agent can still be fenced. A reservation and a
+    // period's renewal grant authority, and are validated in full.
+    let fence = !matches!(w.operation.as_str(), "agent.reserve" | "agent.period.renew");
+    if fence {
+        reserve.validate_kept(server)?;
+    } else {
+        reserve.validate(server)?;
+    }
     if allocation_digest(&reserve)? != w.digest
         || reserve.command_id != w.intent_id
         || reserve.request_id != w.request_id
@@ -110,7 +118,7 @@ fn command(w: &Work, server: &str) -> Result<(AgentExecutorCommand, String)> {
             reserve_command_digest: w.digest.clone(),
             issued_at_ms: w.created_at_ms,
         };
-        c.validate(server)?;
+        c.validate_kept(server)?;
         AgentExecutorCommand::Fence(c)
     };
     wire(&command)?;
@@ -215,6 +223,9 @@ async fn identity_retained(
     {
         return Ok(false);
     }
+    if c.pool_grant.is_some() && sql_query("SELECT EXISTS(SELECT 1 FROM hagency_agent_v1.management_shared_assignments a JOIN hagency_agent_v1.management_agent_requests q ON q.id=a.request_id WHERE q.room_id=$1 AND q.pool_contribution_id IS NOT NULL AND q.proposed_agent_id<>$2) AS matched").bind::<Text,_>(&r.room_id).bind::<Text,_>(&r.proposed_agent_id).get_result::<Flag>(db).await?.matched {
+        return Ok(false);
+    }
     if c.pool_grant.is_some()
         && super::pool::reserved(db, &r.id).await?
         && (super::pool::command_retained(db, &r, c, now).await?
@@ -232,28 +243,59 @@ async fn session_temporarily_expired(
     Ok(sql_query("SELECT EXISTS(SELECT 1 FROM hagency_agent_v1.devices d JOIN hagency_agent_v1.sessions s ON s.id=d.session_id JOIN hagency_agent_v1.users u ON u.id=d.user_id WHERE d.id=$1 AND d.generation=$2 AND NOT d.revoked AND NOT s.revoked AND u.active AND s.valid_until_ms<=$3) AS matched")
         .bind::<Text,_>(&w.executor_device_id).bind::<BigInt,_>(w.executor_generation).bind::<BigInt,_>(now).get_result::<Flag>(db).await?.matched)
 }
-async fn fence(db: &mut AsyncPgConnection, intent: &str) -> Result<()> {
-    sql_query("UPDATE hagency_agent_v1.management_agent_intents SET state='fenced' WHERE id=$1 AND state<>'fenced'").bind::<Text,_>(intent).execute(db).await?;
+/// Fences `intent`; its record names `source` as the part of the service that
+/// did it.
+async fn fence(db: &mut AsyncPgConnection, intent: &str, source: &str) -> Result<()> {
+    sql_query(fence_source(source)+"UPDATE hagency_agent_v1.management_agent_intents SET state='fenced' FROM fence_source WHERE id=$1 AND state<>'fenced'").bind::<Text,_>(intent).execute(db).await?;
     Ok(())
 }
-const POOL_SWEEP: &str = "UPDATE hagency_agent_v1.management_agent_intents SET state='fenced' WHERE id IN (SELECT i.id FROM hagency_agent_v1.management_agent_intents i JOIN hagency_agent_v1.management_agent_requests r ON r.id=i.request_id AND r.pool_grant_id IS NOT NULL JOIN hagency_agent_v1.management_resource_grants c ON c.id=i.payload::jsonb->'poolGrant'->>'grantId' JOIN hagency_agent_v1.devices d ON d.id=i.executor_device_id JOIN hagency_agent_v1.sessions ds ON ds.id=d.session_id LEFT JOIN LATERAL (SELECT g.id FROM hagency_agent_v1.management_resource_grants g WHERE g.contribution_id=r.pool_contribution_id AND g.state='active' AND g.period_start_ms<=$3 AND g.expires_at_ms>$3 ORDER BY g.id LIMIT 1) e ON true WHERE i.executor_owner_user_id=$1 AND i.executor_device_id=$2 AND i.state<>'fenced' AND (r.state<>'approved_waiting_executor' OR ((i.payload::jsonb->>'allocationGeneration')::bigint>1 AND EXISTS(SELECT 1 FROM hagency_agent_v1.management_agent_executor_commands rejected WHERE rejected.intent_id=i.id AND rejected.operation='agent.reserve' AND rejected.receipt::jsonb->>'state'='refused')) OR (((i.payload::jsonb->>'expiresAtMs')::bigint<=$3 OR e.id IS NULL) AND NOT EXISTS(SELECT 1 FROM hagency_agent_v1.management_agent_executor_commands x WHERE x.intent_id=i.id AND x.operation='agent.reserve' AND x.receipt::jsonb->>'state'='reserved')) OR d.generation<>i.executor_generation OR d.revoked OR ds.revoked OR (e.id<>c.id AND NOT (EXISTS(SELECT 1 FROM hagency_agent_v1.management_agent_executor_commands w WHERE w.intent_id=i.id AND w.operation='agent.reserve' AND w.receipt::jsonb->>'state'='reserved') AND EXISTS(WITH RECURSIVE up(id,predecessor,depth) AS (SELECT u.id,u.predecessor_grant_id,0 FROM hagency_agent_v1.management_resource_grants u WHERE u.id=e.id UNION ALL SELECT u.id,u.predecessor_grant_id,up.depth+1 FROM hagency_agent_v1.management_resource_grants u JOIN up ON u.id=up.predecessor WHERE up.depth<4096) SELECT 1 FROM up WHERE up.id=c.id)))) ORDER BY i.id LIMIT 64)";
+// The runtime poll uses the same candidates to discover whether a fence needs persisting.
+// Both selects bind the clock, owner and device in that order.
+const FENCE_CANDIDATES: &str = "UPDATE hagency_agent_v1.management_agent_intents SET state='fenced' FROM fence_source WHERE id IN";
+const POOL_SWEEP_CANDIDATES: &str = "SELECT i.id FROM hagency_agent_v1.management_agent_intents i JOIN hagency_agent_v1.management_agent_requests r ON r.id=i.request_id AND r.pool_grant_id IS NOT NULL JOIN hagency_agent_v1.management_resource_grants c ON c.id=i.payload::jsonb->'poolGrant'->>'grantId' JOIN hagency_agent_v1.devices d ON d.id=i.executor_device_id JOIN hagency_agent_v1.sessions ds ON ds.id=d.session_id LEFT JOIN LATERAL (SELECT g.id FROM hagency_agent_v1.management_resource_grants g WHERE g.contribution_id=r.pool_contribution_id AND g.state='active' AND g.period_start_ms<=$1 AND g.expires_at_ms>$1 ORDER BY g.id LIMIT 1) e ON true WHERE i.executor_owner_user_id=$2 AND i.executor_device_id=$3 AND i.state<>'fenced' AND (r.state<>'approved_waiting_executor' OR ((i.payload::jsonb->>'allocationGeneration')::bigint>1 AND EXISTS(SELECT 1 FROM hagency_agent_v1.management_agent_executor_commands rejected WHERE rejected.intent_id=i.id AND rejected.operation='agent.reserve' AND rejected.receipt::jsonb->>'state'='refused')) OR (((i.payload::jsonb->>'expiresAtMs')::bigint<=$1 OR e.id IS NULL) AND NOT EXISTS(SELECT 1 FROM hagency_agent_v1.management_agent_executor_commands x WHERE x.intent_id=i.id AND x.operation='agent.reserve' AND x.receipt::jsonb->>'state'='reserved')) OR d.generation<>i.executor_generation OR d.revoked OR ds.revoked OR (e.id<>c.id AND NOT (EXISTS(SELECT 1 FROM hagency_agent_v1.management_agent_executor_commands w WHERE w.intent_id=i.id AND w.operation='agent.reserve' AND w.receipt::jsonb->>'state'='reserved') AND EXISTS(WITH RECURSIVE up(id,predecessor,depth) AS (SELECT u.id,u.predecessor_grant_id,0 FROM hagency_agent_v1.management_resource_grants u WHERE u.id=e.id UNION ALL SELECT u.id,u.predecessor_grant_id,up.depth+1 FROM hagency_agent_v1.management_resource_grants u JOIN up ON u.id=up.predecessor WHERE up.depth<4096) SELECT 1 FROM up WHERE up.id=c.id)))) ORDER BY i.id LIMIT 64";
+const PROJECT_SWEEP_CANDIDATES: &str = "SELECT i.id FROM hagency_agent_v1.management_agent_intents i JOIN hagency_agent_v1.management_agent_requests r ON r.id=i.request_id JOIN hagency_agent_v1.management_allocations a ON a.id=r.allocation_id JOIN hagency_agent_v1.management_resource_grants g ON g.id=a.grant_id JOIN hagency_agent_v1.management_project_setups s ON s.id=r.setup_id JOIN hagency_agent_v1.management_project_authorities pa ON pa.plan_id=r.plan_id JOIN hagency_agent_v1.devices d ON d.id=i.executor_device_id JOIN hagency_agent_v1.sessions ds ON ds.id=d.session_id WHERE i.executor_owner_user_id=$2 AND i.executor_device_id=$3 AND i.state<>'fenced' AND (r.state<>'approved_waiting_executor' OR (i.payload::jsonb->>'expiresAtMs')::bigint<=$1 OR a.state<>'reserved' OR a.expires_at_ms<=$1 OR a.release_command_id IS NOT NULL OR g.state<>'active' OR g.expires_at_ms<=$1 OR s.state<>'ready' OR s.current_binding_revision<>(i.payload::jsonb->>'setupBindingRevision')::bigint OR pa.revision<>(i.payload::jsonb->>'authorityRevision')::bigint OR d.generation<>i.executor_generation OR d.revoked OR ds.revoked) ORDER BY i.id LIMIT 64";
 async fn sweep(db: &mut AsyncPgConnection, p: &Principal, now: i64) -> Result<()> {
+    // All callers hold the domain writer. With no live intent for this
+    // executor, neither fencing update can match before this transaction ends.
+    let live = sql_query(
+        "SELECT EXISTS(SELECT 1 FROM hagency_agent_v1.management_agent_intents
+         WHERE executor_owner_user_id=$1 AND executor_device_id=$2 AND state<>'fenced') AS matched",
+    )
+    .bind::<Text, _>(&p.user_id)
+    .bind::<Nullable<Text>, _>(p.device_id.as_deref())
+    .get_result::<Flag>(db)
+    .await?;
+    if !live.matched {
+        return Ok(());
+    }
+
     // Pool intents follow their pool's chain. `c` is the command's own grant and
     // `e` the pool's effective grant: a reserved Agent stays while `c` is `e` or
     // one of its predecessors; an intent that never reserved needs `c` = `e`.
     // A refused successor has no reusable reserve command. Fence that attempt
     // (including historical refusals) so native absence proof can unlock the
     // next owner-approved generation without retiring the Agent identity.
-    sql_query(POOL_SWEEP)
-        .bind::<Text, _>(&p.user_id)
-        .bind::<Nullable<Text>, _>(p.device_id.as_deref())
-        .bind::<BigInt, _>(now)
-        .execute(db)
-        .await?;
+    sql_query(format!(
+        "{}{FENCE_CANDIDATES} ({POOL_SWEEP_CANDIDATES})",
+        fence_source("pool_sweep")
+    ))
+    .bind::<BigInt, _>(now)
+    .bind::<Text, _>(&p.user_id)
+    .bind::<Nullable<Text>, _>(p.device_id.as_deref())
+    .execute(db)
+    .await?;
 
     // Bounded expired/stale candidates only: a page of live assignments cannot
     // starve cleanup for a later expired one. No network observation is invented.
-    sql_query("UPDATE hagency_agent_v1.management_agent_intents SET state='fenced' WHERE id IN (SELECT i.id FROM hagency_agent_v1.management_agent_intents i JOIN hagency_agent_v1.management_agent_requests r ON r.id=i.request_id JOIN hagency_agent_v1.management_allocations a ON a.id=r.allocation_id JOIN hagency_agent_v1.management_resource_grants g ON g.id=a.grant_id JOIN hagency_agent_v1.management_project_setups s ON s.id=r.setup_id JOIN hagency_agent_v1.management_project_authorities pa ON pa.plan_id=r.plan_id JOIN hagency_agent_v1.devices d ON d.id=i.executor_device_id JOIN hagency_agent_v1.sessions ds ON ds.id=d.session_id WHERE i.executor_owner_user_id=$1 AND i.executor_device_id=$2 AND i.state<>'fenced' AND (r.state<>'approved_waiting_executor' OR (i.payload::jsonb->>'expiresAtMs')::bigint<=$3 OR a.state<>'reserved' OR a.expires_at_ms<=$3 OR a.release_command_id IS NOT NULL OR g.state<>'active' OR g.expires_at_ms<=$3 OR s.state<>'ready' OR s.current_binding_revision<>(i.payload::jsonb->>'setupBindingRevision')::bigint OR pa.revision<>(i.payload::jsonb->>'authorityRevision')::bigint OR d.generation<>i.executor_generation OR d.revoked OR ds.revoked) ORDER BY i.id LIMIT 64)").bind::<Text,_>(&p.user_id).bind::<Nullable<Text>,_>(p.device_id.as_deref()).bind::<BigInt,_>(now).execute(db).await?;
+    sql_query(format!(
+        "{}{FENCE_CANDIDATES} ({PROJECT_SWEEP_CANDIDATES})",
+        fence_source("project_sweep")
+    ))
+    .bind::<BigInt, _>(now)
+    .bind::<Text, _>(&p.user_id)
+    .bind::<Nullable<Text>, _>(p.device_id.as_deref())
+    .execute(db)
+    .await?;
     Ok(())
 }
 async fn projection(
@@ -340,7 +382,7 @@ async fn deliver(
         && let AgentExecutorCommand::Reserve(reserve) = &c
         && !identity_retained(db, w, reserve, now).await?
     {
-        fence(db, &w.intent_id).await?;
+        fence(db, &w.intent_id, "executor_delivery").await?;
     }
     let executable = !historical
         && w.receipt.is_none()
@@ -350,10 +392,10 @@ async fn deliver(
                 && policy.project_reservations()
                 && p.device_generation == Some(w.executor_generation));
     let mut until = sql_query(
-        "SELECT least(valid_until_ms,$2+30000) AS now FROM hagency_agent_v1.sessions WHERE id=$1",
+        "SELECT least(valid_until_ms,$2) AS now FROM hagency_agent_v1.sessions WHERE id=$1",
     )
     .bind::<Text, _>(&p.session_id)
-    .bind::<BigInt, _>(now)
+    .bind::<BigInt, _>(now + crate::identity::CLAIM_WINDOW_MS)
     .get_result::<Clock>(db)
     .await?
     .now;
@@ -497,11 +539,20 @@ impl DomainStore {
         if let Some(id) = &input.after {
             key(id)?;
         }
-        let mut db = self.db.lock().await?;
-        (*db).transaction::<_,Error,_>(async |db:&mut AsyncPgConnection|{
+        self.db.write_transaction(async |db:&mut AsyncPgConnection|{
    Self::authorize(db,p,crate::api::now_ms()).await?;let now=clock(db).await?;sweep(db,p,now).await?;Box::pin(super::periods::automatic(db,p,now,&self.server)).await?;
-   let w=sql_query(format!("{WORK} WHERE i.executor_owner_user_id=$1 AND i.executor_device_id=$2 AND w.receipt IS NULL AND w.lease_until_ms<=$3 AND NOT hagency_agent_v1.executor_ledger_replaced_request(i.request_id) AND (w.operation<>'agent.period.renew' OR (w.command_payload::jsonb->>'expiresAtMs')::bigint>$3) ORDER BY (w.operation='agent.fence') DESC,(w.id<=$4),w.id LIMIT 1")).bind::<Text,_>(&p.user_id).bind::<Text,_>(device).bind::<BigInt,_>(now).bind::<Text,_>(input.after.as_deref().unwrap_or("")).get_result::<Work>(db).await.optional()?;
-   match w {Some(w)=>Ok(Some(deliver(db,p,policy,&w,&self.server,false).await?)),None=>Ok(None)}
+   let w=sql_query(format!("{WORK} WHERE i.executor_owner_user_id=$1 AND i.executor_device_id=$2 AND w.receipt IS NULL AND w.lease_until_ms<=$3 AND NOT hagency_agent_v1.executor_ledger_replaced_request(i.request_id) AND (w.operation<>'agent.period.renew' OR (w.command_payload::jsonb->>'expiresAtMs')::bigint>$3) ORDER BY (w.operation='agent.fence') DESC,(w.id<=$4),w.id LIMIT 16")).bind::<Text,_>(&p.user_id).bind::<Text,_>(device).bind::<BigInt,_>(now).bind::<Text,_>(input.after.as_deref().unwrap_or("")).load::<Work>(db).await?;
+   // A command that cannot be validated (the calendar of its Agent's pool
+   // grant no longer reads, say) is passed over, with a warning, so that
+   // the other commands of this computer are delivered.
+   for w in w {
+    if let Err(e@(Error::Invalid(_)|Error::Conflict(_)))=command(&w,&self.server) {
+     tracing::warn!(command_id=%w.id,request_id=%w.request_id,error=%e,"An Agent executor command cannot be validated: the poll passes over it");
+     continue;
+    }
+    return Ok(Some(deliver(db,p,policy,&w,&self.server,false).await?));
+   }
+   Ok(None)
   }).await
     }
     pub async fn recover_managed_agent_executor(
@@ -513,9 +564,8 @@ impl DomainStore {
     ) -> Result<AgentExecutorDelivery> {
         enabled_executor(policy)?;
         key(id)?;
-        let mut db = self.db.lock().await?;
-        (*db)
-            .transaction::<_, Error, _>(async |db: &mut AsyncPgConnection| {
+        self.db
+            .write_transaction(async |db: &mut AsyncPgConnection| {
                 Self::authorize(db, p, crate::api::now_ms()).await?;
                 let w = work(db, id).await?;
                 owner(&w, p)?;
@@ -537,8 +587,7 @@ impl DomainStore {
         key(id)?;
         input.validate()?;
         wire(&input.receipt)?;
-        let mut db = self.db.lock().await?;
-        (*db).transaction::<_,Error,_>(async |db:&mut AsyncPgConnection|{
+        self.db.write_transaction(async |db:&mut AsyncPgConnection|{
    Self::authorize(db,p,crate::api::now_ms()).await?;let now=clock(db).await?;let w=work(db,id).await?;owner(&w,p)?;
    let (c,digest)=command(&w,&self.server)?;if digest!=input.command_digest{return Err(Error::Conflict("agent_executor_command_conflict"));}
    let receipt_digest=allocation_digest(&input.receipt)?;
@@ -562,14 +611,14 @@ impl DomainStore {
        for room in rooms {let room:Value=decode(&room.payload)?;sql_query("INSERT INTO hagency_agent_v1.shared_agent_rooms(id,assignment_id,agent_id,project_id,room_id,state,generation,restoration_requires_membership) VALUES($1,$2,$3,$4,$5,'joining',1,$6) ON CONFLICT(assignment_id,room_id) DO NOTHING").bind::<Text,_>(format!("srb_{}",entity_id()?)).bind::<Text,_>(&assignment).bind::<Text,_>(&c.proposed_agent_id).bind::<Text,_>(room["project"].as_str().unwrap()).bind::<Text,_>(room["room"].as_str().unwrap()).bind::<Bool,_>(room["requiresMembership"].as_bool().unwrap()).execute(db).await?;}
 
       }
-     }else{fence(db,&w.intent_id).await?;}
+     }else{fence(db,&w.intent_id,"executor_result").await?;}
     }
     if matches!(input.receipt, AgentExecutorReceipt::Fence(_)) { super::settlement::enqueue_initial(db, &w.request_id, &self.server).await?; }
     Self::audit(db,p,"agent.executor.result",id,now).await?;
    }
    // Exact historical acknowledgement does not preserve stale readiness.
    let current=clock(db).await?;
-   if let AgentExecutorCommand::Reserve(c)=&c && !identity_retained(db,&w,c,current).await? {fence(db,&w.intent_id).await?;}
+   if let AgentExecutorCommand::Reserve(c)=&c && !identity_retained(db,&w,c,current).await? {fence(db,&w.intent_id,"executor_acknowledgement").await?;}
    Self::authorize(db,p,crate::api::now_ms()).await?;
    Ok(AgentExecutorAcknowledgement {command_id:id.into(),command_digest:digest,receipt_digest,assignment:if matches!(c,AgentExecutorCommand::RenewPeriod(_)){None}else{projection(db,&w.request_id).await?}})
   }).await
@@ -582,13 +631,12 @@ impl DomainStore {
     ) -> Result<Option<PendingManagedAssignment>> {
         enabled_executor(policy)?;
         key(request)?;
-        let mut db = self.db.lock().await?;
-        (*db).transaction::<_,Error,_>(async |db:&mut AsyncPgConnection|{
+        self.db.write_transaction(async |db:&mut AsyncPgConnection|{
    Self::authorize(db,p,crate::api::now_ms()).await?;let r=row(db,request).await?;
    let executor=sql_query("SELECT EXISTS(SELECT 1 FROM hagency_agent_v1.management_agent_intents WHERE request_id=$1 AND executor_owner_user_id=$2 AND executor_device_id=$3) AS matched").bind::<Text,_>(request).bind::<Text,_>(&p.user_id).bind::<Nullable<Text>,_>(p.device_id.as_deref()).get_result::<Flag>(db).await?.matched;
    if !executor {visible(db,&r,p).await?;}
    let w=sql_query(format!("{WORK} WHERE i.request_id=$1 AND w.operation='agent.reserve'")).bind::<Text,_>(request).get_result::<Work>(db).await.optional()?;
-   if let Some(w)=w {let c:ManagedAgentReserveCommand=decode(&w.payload)?;let now=clock(db).await?;if !identity_retained(db,&w,&c,now).await? {fence(db,&w.intent_id).await?;}}
+   if let Some(w)=w {let c:ManagedAgentReserveCommand=decode(&w.payload)?;let now=clock(db).await?;if !identity_retained(db,&w,&c,now).await? {fence(db,&w.intent_id,"assignment_read").await?;}}
    projection(db,request).await
   }).await
     }
@@ -606,8 +654,7 @@ impl DomainStore {
             return Err(Error::Invalid("invalid_management_revision"));
         }
         let digest = digest(id, &input)?;
-        let mut db = self.db.lock().await?;
-        (*db).transaction::<_,Error,_>(async |db:&mut AsyncPgConnection|{
+        self.db.write_transaction(async |db:&mut AsyncPgConnection|{
    Self::authorize(db,p,crate::api::now_ms()).await?;let now=clock(db).await?;
    if let Some(saved)=replay::<ManagedAgentRequest>(db,p,&input.command_id,"agent.revoke",&digest).await?{return view(db,&saved.id,p,now).await;}
    let r=row(db,id).await?;let a=roles(db,&r.plan_id).await?;

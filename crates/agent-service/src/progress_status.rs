@@ -157,8 +157,7 @@ impl TransportStore {
                 .collect::<Result<Vec<_>>>()?,
         );
         self.observe_event_authority(p, dispatch_id, f, now).await?;
-        let mut db = self.db.lock().await?;
-        (*db).transaction::<_, Error, _>(async |db: &mut AsyncPgConnection| {
+        let changed = self.db.write_transaction(async |db: &mut AsyncPgConnection| {
             let (now, _) = Self::authenticate(db, p, now).await?;
             let e = Self::dispatch(db, p, dispatch_id).await?;
             let scope = Self::dispatch_scope(db, p, lease, &e, f, now).await?;
@@ -174,7 +173,11 @@ impl TransportStore {
                 .bind::<Text, _>(format!("hg-progress-{}", hash(dispatch_id))).execute(db).await?;
             Ok(changed > 0)
         })
-        .await
+        .await?;
+        if changed {
+            self.wakeups.progress.notify_one();
+        }
+        Ok(changed)
     }
     /// Trusted worker scan. Finalizes statuses whose dispatch left `running`,
     /// cancels ones whose binding changed, and returns those due a post or edit.
@@ -183,13 +186,18 @@ impl TransportStore {
         cursor: &str,
         now: i64,
     ) -> Result<Vec<ProgressStatus>> {
-        let mut db = self.db.lock().await?;
-        (*db).transaction::<_, Error, _>(async |db: &mut AsyncPgConnection| {
-            Self::lock(db).await?;
+        // Idle polls should not acquire the domain writer.
+        let pending = self.db.read_transaction(async |db: &mut AsyncPgConnection| {
+            Ok(sql_query("SELECT EXISTS(SELECT 1 FROM hagency_agent_v1.progress_status WHERE state IN ('live','final')) AS matched").get_result::<Flag>(db).await?.matched)
+        }).await?;
+        if !pending {
+            return Ok(Vec::new());
+        }
+        self.db.write_transaction(async |db: &mut AsyncPgConnection| {
             let now = Self::clock(db, now).await?;
             sql_query("UPDATE hagency_agent_v1.progress_status s SET state='cancelled' WHERE s.state IN ('live','final') AND NOT EXISTS(SELECT 1 FROM hagency_agent_v1.bindings b WHERE b.id=s.binding_id AND b.generation=s.binding_generation AND b.state='active' AND NOT b.admin_project_paused AND NOT b.admin_room_paused)").execute(db).await?;
-            let ended: Vec<ProgressStatus> = sql_query(format!("{SELECT} WHERE s.state='live' AND (e.state<>'running' OR e.execution_id IS DISTINCT FROM s.execution_id) LIMIT 100"))
-                .load(db).await?;
+            let ended: Vec<ProgressStatus> = sql_query(format!("{SELECT} WHERE s.state='live' AND (e.state<>'running' OR e.execution_id IS DISTINCT FROM s.execution_id) AND (s.status_event_id IS NOT NULL OR s.worker_until_ms<=$1) LIMIT 100"))
+                .bind::<BigInt, _>(now).load(db).await?;
             // Not gated on the send lease: a claimed live revision is superseded, and
             // confirming it marks only that revision sent, so the summary still goes out.
             for s in ended {
@@ -208,15 +216,23 @@ impl TransportStore {
     }
     /// Claim one post/edit under fresh Matrix authority; the binding must be the
     /// status's own generation, and a live edit needs its execution still running.
-    pub(crate) async fn claim_progress(
+    #[cfg(test)]
+    async fn claim_progress(
         &self,
         id: &str,
         f: &DeliveryFacts,
         now: i64,
     ) -> Result<ProgressStatus> {
-        let mut db = self.db.lock().await?;
-        (*db).transaction::<_, Error, _>(async |db: &mut AsyncPgConnection| {
-            Self::lock(db).await?;
+        self.claim_progress_guarded(id, f, now, None).await
+    }
+    async fn claim_progress_guarded(
+        &self,
+        id: &str,
+        f: &DeliveryFacts,
+        now: i64,
+        gate: Option<&crate::worker_runtime::ClaimGate>,
+    ) -> Result<ProgressStatus> {
+        self.db.write_transaction(async |db: &mut AsyncPgConnection| {
             let now = Self::clock(db, now).await?;
             let s = Self::progress(db, id).await?;
             let running = s.event_state == "running" && s.event_execution_id.as_deref() == Some(&s.execution_id);
@@ -233,6 +249,7 @@ impl TransportStore {
                 return Err(Error::Unauthorized("progress_scope_revoked"));
             }
             plaintext_sendable(&scope, &s.requester_mxid, f, now)?;
+            let _admission = gate.map(crate::worker_runtime::ClaimGate::admit).transpose()?;
             sql_query("UPDATE hagency_agent_v1.progress_status SET worker_token=$2,worker_until_ms=$3 WHERE id=$1")
                 .bind::<Text, _>(id).bind::<Text, _>(secret_token()).bind::<BigInt, _>(now + self.limits.worker_lease_ms).execute(db).await?;
             Self::progress(db, id).await
@@ -249,21 +266,22 @@ impl TransportStore {
         outcome: &Result<String>,
         now: i64,
     ) -> Result<()> {
-        let mut db = self.db.lock().await?;
-        let now = Self::clock(&mut db, now).await?;
+        self.db.write_transaction(async |db: &mut AsyncPgConnection| {
+        let now = Self::clock(db, now).await?;
         let updated = match outcome {
             Ok(event) => sql_query("UPDATE hagency_agent_v1.progress_status SET status_event_id=coalesce(status_event_id,$3),sent_revision=greatest(sent_revision,$4),last_sent_ms=$5,worker_token=NULL,worker_until_ms=0,state=CASE WHEN state='final' AND greatest(sent_revision,$4)>=revision THEN 'done' ELSE state END WHERE id=$1 AND worker_token=$2")
                 .bind::<Text, _>(id).bind::<Text, _>(worker).bind::<Text, _>(event).bind::<BigInt, _>(revision).bind::<BigInt, _>(now)
-                .execute(&mut *db).await?,
+                .execute(db).await?,
             Err(Error::Conflict("matrix_permission_missing")) => sql_query("UPDATE hagency_agent_v1.progress_status SET state='cancelled',worker_token=NULL WHERE id=$1 AND worker_token=$2")
-                .bind::<Text, _>(id).bind::<Text, _>(worker).execute(&mut *db).await?,
+                .bind::<Text, _>(id).bind::<Text, _>(worker).execute(db).await?,
             Err(_) => sql_query("UPDATE hagency_agent_v1.progress_status SET worker_token=NULL,worker_until_ms=$3 WHERE id=$1 AND worker_token=$2")
-                .bind::<Text, _>(id).bind::<Text, _>(worker).bind::<BigInt, _>(now + 5000).execute(&mut *db).await?,
+                .bind::<Text, _>(id).bind::<Text, _>(worker).bind::<BigInt, _>(now + 5000).execute(db).await?,
         };
         if updated == 0 {
             return Err(Error::Conflict("stale_progress_worker"));
         }
         Ok(())
+        }).await
     }
 }
 
@@ -305,7 +323,12 @@ pub(crate) async fn send_progress(
             continue;
         };
         let status = match t
-            .claim_progress(&candidate.id, &f, crate::api::now_ms())
+            .claim_progress_guarded(
+                &candidate.id,
+                &f,
+                crate::api::now_ms(),
+                Some(ctx.claim_gate()),
+            )
             .await
         {
             Ok(status) => status,

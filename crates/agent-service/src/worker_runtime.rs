@@ -8,7 +8,18 @@ use std::{
     },
     time::{Duration, Instant},
 };
-use tokio::sync::watch;
+use tokio::sync::{Notify, watch};
+
+#[derive(Clone, Default)]
+pub(crate) struct WorkerWakeups {
+    pub(crate) routing: Arc<Notify>,
+    pub(crate) replies: Arc<Notify>,
+    pub(crate) processing: Arc<Notify>,
+    pub(crate) progress: Arc<Notify>,
+    pub(crate) pause_notices: Arc<Notify>,
+    pub(crate) request_notices: Arc<Notify>,
+    pub(crate) shared_replies: Arc<Notify>,
+}
 
 #[derive(Clone)]
 pub struct WorkerRuntime {

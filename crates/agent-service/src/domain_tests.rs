@@ -171,6 +171,25 @@ async fn postgres_domain_ownership_policy_isolation_and_lifecycle() {
         .create_bound_agent(&p, request(), &f1, *NOW)
         .await
         .unwrap();
+    // An unrelated mutation can hold the domain writer for seconds. Owner
+    // metadata must remain readable, with the same ownership checks.
+    let mut writer = AsyncPgConnection::establish(&url).await.unwrap();
+    writer
+        .batch_execute("BEGIN; SELECT pg_advisory_xact_lock(5210750088328904)")
+        .await
+        .unwrap();
+    assert_eq!(
+        store.agent(&p, &created.agent.id, *NOW).await.unwrap().id,
+        created.agent.id
+    );
+    let bindings = store.bindings(&p, &created.agent.id, *NOW).await.unwrap();
+    assert_eq!(bindings.len(), 1);
+    assert_eq!(bindings[0].id, created.binding.id);
+    assert!(matches!(
+        store.bindings(&other, &created.agent.id, *NOW).await,
+        Err(Error::Unauthorized(_))
+    ));
+    writer.batch_execute("ROLLBACK").await.unwrap();
     assert_eq!(
         store
             .create_bound_agent(&p, request(), &f1, *NOW)
@@ -2372,7 +2391,8 @@ async fn postgres_agent_audience_migration_preserves_private_defaults_and_saved_
     let mut db = AsyncPgConnection::establish(&url).await.unwrap();
     let schema = format!("audience_migration_{}", &secret_token()[..16]);
     db.batch_execute(&format!("CREATE SCHEMA {schema}; CREATE TABLE {schema}.agents(id text PRIMARY KEY); CREATE TABLE {schema}.bindings(agent_id text,scope_kind text,state text); INSERT INTO {schema}.agents VALUES ('shared'),('direct'),('left'); INSERT INTO {schema}.bindings VALUES ('shared','project','suspended'),('direct','owner_direct','active'),('left','project','left');")).await.unwrap();
-    let migration = include_str!("visibility_schema.sql").replace("hagency_agent_v1", &schema);
+    let migration = include_str!("../migrations/domain/2026-11-19-000148_visibility/up.sql")
+        .replace("hagency_agent_v1", &schema);
     db.batch_execute(&migration).await.unwrap();
     db.batch_execute(&format!("INSERT INTO {schema}.agents(id) VALUES ('new'); UPDATE {schema}.agents SET visibility='public' WHERE id='direct';")).await.unwrap();
     db.batch_execute(&migration).await.unwrap();
@@ -2405,6 +2425,5 @@ fn version12_room_ids_are_opaque_but_user_ids_still_require_servers() {
         assert!(matrix_id(invalid, if invalid.starts_with('@') { '@' } else { '!' }).is_err());
     }
 }
-// TODO(R4): domain_tests.rs is over budget; split per concern like room_owners below.
 #[path = "domain_room_owners_tests.rs"]
 mod room_owners;

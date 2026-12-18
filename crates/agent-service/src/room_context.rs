@@ -73,7 +73,6 @@ pub struct Timeline<'a> {
     pub complete: bool,
 }
 pub fn select(scope: &'static str, t: &Timeline<'_>) -> RoomContext {
-    let edits = latest_edits(t.events);
     let Some(start) = t.events.iter().position(|e| e["event_id"] == t.trigger) else {
         // Without the request's position nothing can be proven to precede it.
         return RoomContext {
@@ -83,13 +82,25 @@ pub fn select(scope: &'static str, t: &Timeline<'_>) -> RoomContext {
             unavailable: None,
         };
     };
-    let (mut messages, mut seen, mut bytes) = (Vec::new(), HashSet::new(), 0usize);
+    let history = &t.events[start + 1..];
+    let edits = latest_edits(history, t.visible_from_ms);
+    // Reserve the envelope including the longer boolean representation.
+    let envelope = RoomContext {
+        scope,
+        messages: vec![],
+        omitted_older: false,
+        unavailable: None,
+    };
+    let mut bytes = serde_json::to_vec(&envelope)
+        .expect("serializable context")
+        .len();
+    let (mut messages, mut seen) = (Vec::new(), HashSet::new());
     let mut omitted_older = !t.complete;
-    for event in &t.events[start + 1..] {
+    for event in history {
         let Some(mut message) = quotable(event, t.visible_from_ms) else {
             continue;
         };
-        if !seen.insert(message.event_id.clone()) {
+        if message.event_id == t.trigger || !seen.insert(message.event_id.clone()) {
             continue;
         }
         if let Some((_, body)) = edits
@@ -100,7 +111,10 @@ pub fn select(scope: &'static str, t: &Timeline<'_>) -> RoomContext {
             message.edited = true;
         }
         message.sender_display_name = t.names.get(&message.sender).cloned();
-        let size = message.body.len() + message.sender.len();
+        let size = serde_json::to_vec(&message)
+            .expect("serializable message")
+            .len()
+            + usize::from(!messages.is_empty());
         if messages.len() == MAX_CONTEXT_MESSAGES || bytes + size > MAX_CONTEXT_BYTES {
             omitted_older = true;
             break;
@@ -146,12 +160,15 @@ fn quotable(event: &Value, visible_from_ms: i64) -> Option<RoomContextMessage> {
 }
 /// Valid m.replace edits per target as (edit sender, new body), newest first
 /// because `events` is; only an edit by the original sender is ever applied.
-fn latest_edits(events: &[Value]) -> HashMap<&str, Vec<(String, String)>> {
+fn latest_edits(events: &[Value], visible_from_ms: i64) -> HashMap<&str, Vec<(String, String)>> {
     let mut edits = HashMap::new();
     for e in events {
         let c = &e["content"];
         if e["type"] != "m.room.message"
             || is_redacted(e)
+            || e["origin_server_ts"]
+                .as_i64()
+                .is_none_or(|ts| ts < visible_from_ms)
             || c["m.relates_to"]["rel_type"] != "m.replace"
         {
             continue;

@@ -9,22 +9,14 @@ struct Owner {
     space: String,
 }
 
-async fn owner(
-    auth: &Store,
-    store: &DomainStore,
-    suffix: &str,
-    name: &str,
-    room: &str,
-    room_admin: bool,
-) -> Owner {
+async fn owner(auth: &Store, store: &DomainStore, suffix: &str, name: &str, room: &str) -> Owner {
     let (_, p) = user(auth, suffix, name).await;
     let space = format!("!{name}_space_{suffix}:example.test");
     let project = store
         .register_project(&p, &space, &admin(&p, &space, true, None), *NOW)
         .await
         .unwrap();
-    let mut in_room = admin(&p, room, false, Some(&space));
-    in_room.can_manage_policy = room_admin;
+    let in_room = admin(&p, room, false, Some(&space));
     store
         .register_room(
             &p,
@@ -64,10 +56,10 @@ async fn postgres_two_owners_bind_agents_into_one_room_and_room_admins_control_b
         .unwrap();
     let suffix = secret_token();
     let room = format!("!shared_room_{suffix}:example.test");
-    // Ann administers the room; Ben and Webster are plain members.
-    let ann = owner(&auth, &store, &suffix, "ann", &room, true).await;
-    let ben = owner(&auth, &store, &suffix, "ben", &room, false).await;
-    let web = owner(&auth, &store, &suffix, "web", &room, false).await;
+    // Each owner can administer this room and their own Space.
+    let ann = owner(&auth, &store, &suffix, "ann", &room).await;
+    let ben = owner(&auth, &store, &suffix, "ben", &room).await;
+    let web = owner(&auth, &store, &suffix, "web", &room).await;
 
     let ben_agent = store
         .create_bound_agent(
@@ -108,6 +100,14 @@ async fn postgres_two_owners_bind_agents_into_one_room_and_room_admins_control_b
 
     // A room admin's pause suspends every owner's Agents in the room.
     let ann_room = admin(&ann.p, &room, false, Some(&ann.space));
+    let mut member = ann_room.clone();
+    member.can_manage_policy = false;
+    assert!(matches!(
+        store
+            .suspend_room_bindings(&ann.p, &ann.project, &room, &member, *NOW)
+            .await,
+        Err(Error::Unauthorized("room_administration_denied"))
+    ));
     assert_eq!(
         store
             .suspend_room_bindings(&ann.p, &ann.project, &room, &ann_room, *NOW)
@@ -154,7 +154,7 @@ async fn postgres_two_owners_bind_agents_into_one_room_and_room_admins_control_b
         Err(Error::Unauthorized("agent_creation_denied"))
     ));
     // A later owner's registration inherits the room's policy.
-    let late = owner(&auth, &store, &suffix, "late", &room, false).await;
+    let late = owner(&auth, &store, &suffix, "late", &room).await;
     assert!(
         store
             .create_bound_agent(
@@ -170,7 +170,7 @@ async fn postgres_two_owners_bind_agents_into_one_room_and_room_admins_control_b
 
 #[tokio::test]
 #[ignore = "requires dedicated PostgreSQL database via HAGENCY_AGENT_TEST_DATABASE_URL"]
-async fn postgres_registering_a_room_needs_a_joined_member_not_room_power() {
+async fn postgres_registering_a_room_requires_room_authority() {
     let url = std::env::var("HAGENCY_AGENT_TEST_DATABASE_URL").unwrap();
     let auth = Store::open(&url, "example.test", "https://example.test/auth/")
         .await
@@ -200,9 +200,23 @@ async fn postgres_registering_a_room_needs_a_joined_member_not_room_power() {
                 *NOW
             )
             .await,
-        Err(Error::Unauthorized("room_membership_required"))
+        Err(Error::Unauthorized("room_administration_denied"))
     ));
     outside.joined = true;
+    assert!(matches!(
+        store
+            .register_room(
+                &p,
+                &project.id,
+                &room,
+                &admin(&p, &space, true, None),
+                &outside,
+                *NOW
+            )
+            .await,
+        Err(Error::Unauthorized("room_administration_denied"))
+    ));
+    outside.can_manage_policy = true;
     store
         .register_room(
             &p,
@@ -240,8 +254,8 @@ async fn postgres_an_owner_leaving_retires_only_their_agents_and_rejoining_does_
         .unwrap();
     let suffix = secret_token();
     let room = format!("!follow_room_{suffix}:example.test");
-    let ben = owner(&auth, &store, &suffix, "ben", &room, false).await;
-    let web = owner(&auth, &store, &suffix, "web", &room, false).await;
+    let ben = owner(&auth, &store, &suffix, "ben", &room).await;
+    let web = owner(&auth, &store, &suffix, "web", &room).await;
     let ben_agent = store
         .create_bound_agent(
             &ben.p,

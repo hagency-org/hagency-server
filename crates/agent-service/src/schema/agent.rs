@@ -117,6 +117,15 @@ pub mod hagency_agent_v1 {
     }
 
     diesel::table! {
+        hagency_agent_v1.crypto_io_leases (resource, resource_id) {
+            resource -> Text,
+            resource_id -> Text,
+            nonce -> Text,
+            until_ms -> Int8,
+        }
+    }
+
+    diesel::table! {
         hagency_agent_v1.deployment (singleton) {
             singleton -> Bool,
             version -> Int4,
@@ -200,6 +209,14 @@ pub mod hagency_agent_v1 {
     }
 
     diesel::table! {
+        hagency_agent_v1.execution_history_snapshots (agent_id) {
+            agent_id -> Text,
+            count -> Int8,
+            digest -> Text,
+        }
+    }
+
+    diesel::table! {
         hagency_agent_v1.execution_leases (agent_id) {
             agent_id -> Text,
             owner_user_id -> Text,
@@ -220,6 +237,9 @@ pub mod hagency_agent_v1 {
             kind -> Text,
             revoked -> Bool,
             retiring -> Bool,
+            last_checked_ms -> Int8,
+            issuance_nonce -> Nullable<Text>,
+            issuance_until_ms -> Int8,
         }
     }
 
@@ -273,6 +293,14 @@ pub mod hagency_agent_v1 {
             digest -> Text,
             body -> Jsonb,
             received_at_ms -> Int8,
+        }
+    }
+
+    diesel::table! {
+        hagency_agent_v1.inbox_capacity (singleton) {
+            singleton -> Bool,
+            records -> Int8,
+            bytes -> Int8,
         }
     }
 
@@ -359,6 +387,15 @@ pub mod hagency_agent_v1 {
             command_payload -> Nullable<Text>,
             period_key -> Nullable<Text>,
             receipt_ledger_epoch -> Int8,
+        }
+    }
+
+    diesel::table! {
+        hagency_agent_v1.management_agent_fences (intent_id) {
+            intent_id -> Text,
+            fenced_at_ms -> Int8,
+            cause -> Text,
+            facts -> Text,
         }
     }
 
@@ -484,6 +521,13 @@ pub mod hagency_agent_v1 {
     }
 
     diesel::table! {
+        hagency_agent_v1.management_agent_runtime_cursors (executor_device_id) {
+            executor_device_id -> Text,
+            after_assignment_id -> Text,
+        }
+    }
+
+    diesel::table! {
         hagency_agent_v1.management_agent_runtime_observations (id) {
             id -> Text,
             command_id -> Text,
@@ -604,6 +648,7 @@ pub mod hagency_agent_v1 {
             updated_at_ms -> Int8,
             publication_first -> Bool,
             ledger_replaced_epoch -> Nullable<Int8>,
+            account_key -> Nullable<Text>,
         }
     }
 
@@ -1018,6 +1063,17 @@ pub mod hagency_agent_v1 {
     }
 
     diesel::table! {
+        hagency_agent_v1.management_shared_demand_released_bindings (work_id) {
+            work_id -> Text,
+            demand_id -> Text,
+            runtime_id -> Text,
+            payload -> Text,
+            digest -> Text,
+            released_at_ms -> Int8,
+        }
+    }
+
+    diesel::table! {
         hagency_agent_v1.management_shared_demand_retries (demand_id, retry) {
             demand_id -> Text,
             retry -> Int8,
@@ -1067,6 +1123,8 @@ pub mod hagency_agent_v1 {
             last_polled_ms -> Int8,
             room_binding_id -> Nullable<Text>,
             room_binding_generation -> Nullable<Int8>,
+            control_revision -> Nullable<Int8>,
+            receipt_reason -> Nullable<Text>,
         }
     }
 
@@ -1100,6 +1158,8 @@ pub mod hagency_agent_v1 {
             qualified -> Bool,
             observed_at_ms -> Int8,
             expires_at_ms -> Int8,
+            ordinary_poll_at_ms -> Nullable<Int8>,
+            budget_poll_at_ms -> Nullable<Int8>,
         }
     }
 
@@ -1175,6 +1235,15 @@ pub mod hagency_agent_v1 {
     }
 
     diesel::table! {
+        hagency_agent_v1.management_shared_runtime_fences (runtime_id) {
+            runtime_id -> Text,
+            fenced_at_ms -> Int8,
+            cause -> Text,
+            facts -> Text,
+        }
+    }
+
+    diesel::table! {
         hagency_agent_v1.management_shared_runtimes (id) {
             id -> Text,
             assignment_id -> Text,
@@ -1198,6 +1267,17 @@ pub mod hagency_agent_v1 {
     }
 
     diesel::table! {
+        hagency_agent_v1.management_shared_sent_again (room_id, event_id, agent_mxid) {
+            room_id -> Text,
+            event_id -> Text,
+            agent_mxid -> Text,
+            sender_mxid -> Text,
+            copy_event_id -> Text,
+            recorded_at_ms -> Int8,
+        }
+    }
+
+    diesel::table! {
         hagency_agent_v1.management_shared_work (id) {
             id -> Text,
             runtime_id -> Text,
@@ -1217,6 +1297,14 @@ pub mod hagency_agent_v1 {
             usage_complete -> Bool,
             lease_hash -> Nullable<Text>,
             lease_until_ms -> Int8,
+        }
+    }
+
+    diesel::table! {
+        hagency_agent_v1.management_shared_work_expiries (work_id) {
+            work_id -> Text,
+            expired_at_ms -> Int8,
+            cause -> Text,
         }
     }
 
@@ -1351,6 +1439,15 @@ pub mod hagency_agent_v1 {
     }
 
     diesel::table! {
+        hagency_agent_v1.project_folders (project_id) {
+            project_id -> Text,
+            folder -> Text,
+            set_by_user_id -> Text,
+            created_at_ms -> Int8,
+        }
+    }
+
+    diesel::table! {
         hagency_agent_v1.projects (id) {
             id -> Text,
             space_id -> Text,
@@ -1401,6 +1498,19 @@ pub mod hagency_agent_v1 {
     }
 
     diesel::table! {
+        hagency_agent_v1.request_notice_candidate_deployment (singleton) {
+            singleton -> Bool,
+        }
+    }
+
+    diesel::table! {
+        hagency_agent_v1.request_notice_candidates (owner_event_id) {
+            owner_event_id -> Text,
+            next_check_ms -> Int8,
+        }
+    }
+
+    diesel::table! {
         hagency_agent_v1.request_notice_deployment (singleton) {
             singleton -> Bool,
             since_ms -> Int8,
@@ -1417,6 +1527,7 @@ pub mod hagency_agent_v1 {
             worker_token -> Nullable<Text>,
             worker_until_ms -> Int8,
             matrix_event_id -> Nullable<Text>,
+            content -> Nullable<Text>,
         }
     }
 
@@ -1463,6 +1574,7 @@ pub mod hagency_agent_v1 {
             client_id -> Text,
             valid_until_ms -> Int8,
             revoked -> Bool,
+            activity_window_ms -> Nullable<Int8>,
         }
     }
 
@@ -1522,6 +1634,7 @@ pub mod hagency_agent_v1 {
     diesel::joinable!(encrypted_dispatches -> owner_events (dispatch_id));
     diesel::joinable!(encrypted_publications -> encrypted_dispatches (dispatch_id));
     diesel::joinable!(event_attachments -> owner_events (dispatch_id));
+    diesel::joinable!(execution_history_snapshots -> agents (agent_id));
     diesel::joinable!(execution_leases -> agents (agent_id));
     diesel::joinable!(execution_leases -> devices (device_id));
     diesel::joinable!(execution_leases -> users (owner_user_id));
@@ -1554,6 +1667,7 @@ pub mod hagency_agent_v1 {
     diesel::joinable!(management_agent_requests -> management_resource_grants (pool_grant_id));
     diesel::joinable!(management_agent_requests -> projects (domain_project_id));
     diesel::joinable!(management_agent_runtime_commands -> management_shared_assignments (assignment_id));
+    diesel::joinable!(management_agent_runtime_cursors -> devices (executor_device_id));
     diesel::joinable!(management_agent_runtime_observations -> management_agent_runtime_commands (command_id));
     diesel::joinable!(management_agent_settlement_commands -> management_agent_executor_commands (fence_id));
     diesel::joinable!(management_agent_settlement_commands -> management_agent_requests (request_id));
@@ -1639,6 +1753,7 @@ pub mod hagency_agent_v1 {
     diesel::joinable!(management_shared_result_tickets -> management_shared_runtimes (runtime_id));
     diesel::joinable!(management_shared_runtimes -> management_shared_assignments (assignment_id));
     diesel::joinable!(management_shared_work -> management_shared_runtimes (runtime_id));
+    diesel::joinable!(management_shared_work_expiries -> management_shared_work (work_id));
     diesel::joinable!(management_shared_work_receipts -> management_shared_work (work_id));
     diesel::joinable!(management_shared_work_refusals -> management_shared_work (work_id));
     diesel::joinable!(management_verifications -> management_contributions (contribution_id));
@@ -1653,10 +1768,13 @@ pub mod hagency_agent_v1 {
     diesel::joinable!(processing_outbox -> owner_events (owner_event_id));
     diesel::joinable!(processing_outbox -> users (owner_user_id));
     diesel::joinable!(progress_status -> owner_events (owner_event_id));
+    diesel::joinable!(project_folders -> projects (project_id));
+    diesel::joinable!(project_folders -> users (set_by_user_id));
     diesel::joinable!(reply_outbox -> agents (agent_id));
     diesel::joinable!(reply_outbox -> bindings (binding_id));
     diesel::joinable!(reply_outbox -> owner_events (owner_event_id));
     diesel::joinable!(reply_outbox -> users (owner_user_id));
+    diesel::joinable!(request_notice_candidates -> owner_events (owner_event_id));
     diesel::joinable!(request_notice_outbox -> owner_events (owner_event_id));
     diesel::joinable!(rooms -> projects (project_id));
     diesel::joinable!(routing_jobs -> inbound_transactions (transaction_id));
@@ -1676,6 +1794,7 @@ pub mod hagency_agent_v1 {
         configuration_observations,
         configuration_presence,
         configuration_requests,
+        crypto_io_leases,
         deployment,
         devices,
         domain_audit,
@@ -1684,12 +1803,14 @@ pub mod hagency_agent_v1 {
         encrypted_dispatches,
         encrypted_publications,
         event_attachments,
+        execution_history_snapshots,
         execution_leases,
         executor_matrix_devices,
         file_chunks,
         file_delivery_denials,
         file_outbox,
         inbound_transactions,
+        inbox_capacity,
         management_agent_budget_cancellations,
         management_agent_budget_commands,
         management_agent_budget_issuance,
@@ -1697,6 +1818,7 @@ pub mod hagency_agent_v1 {
         management_agent_budget_tickets,
         management_agent_decisions,
         management_agent_executor_commands,
+        management_agent_fences,
         management_agent_intents,
         management_agent_matrix,
         management_agent_matrix_checks,
@@ -1706,6 +1828,7 @@ pub mod hagency_agent_v1 {
         management_agent_renewal_cursors,
         management_agent_requests,
         management_agent_runtime_commands,
+        management_agent_runtime_cursors,
         management_agent_runtime_observations,
         management_agent_settlement_commands,
         management_agent_settlement_issuance,
@@ -1747,6 +1870,7 @@ pub mod hagency_agent_v1 {
         management_shared_controls,
         management_shared_demand_bindings,
         management_shared_demand_blocks,
+        management_shared_demand_released_bindings,
         management_shared_demand_retries,
         management_shared_demand_retry_starts,
         management_shared_demand_starts,
@@ -1761,8 +1885,11 @@ pub mod hagency_agent_v1 {
         management_shared_replies,
         management_shared_reply_deliveries,
         management_shared_result_tickets,
+        management_shared_runtime_fences,
         management_shared_runtimes,
+        management_shared_sent_again,
         management_shared_work,
+        management_shared_work_expiries,
         management_shared_work_receipts,
         management_shared_work_refusals,
         management_verifications,
@@ -1771,10 +1898,13 @@ pub mod hagency_agent_v1 {
         personal_e2ee_candidates,
         processing_outbox,
         progress_status,
+        project_folders,
         projects,
         readiness_receipts,
         readiness_room,
         reply_outbox,
+        request_notice_candidate_deployment,
+        request_notice_candidates,
         request_notice_deployment,
         request_notice_outbox,
         rooms,

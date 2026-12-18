@@ -85,6 +85,18 @@ impl NativeGrantReceipt {
         self.per_request_tokens.unwrap_or(self.allocated_tokens)
     }
     pub(crate) fn validate(&self, server: &str) -> Result<()> {
+        self.checked(server, true)
+    }
+    /// `validate` for a receipt kept as it was validated, bound by its
+    /// digest, but for its calendar: whether that still reads the receipt's
+    /// period as the time zone database built into this server reads it. A
+    /// newer database may not know the zone any longer, or read it
+    /// otherwise; a new receipt is refused then (`validate`), and a kept one
+    /// is read on (`ManagedAgentReserveCommand::validate_kept`).
+    pub(crate) fn validate_kept(&self, server: &str) -> Result<()> {
+        self.checked(server, false)
+    }
+    fn checked(&self, server: &str, calendar: bool) -> Result<()> {
         // Reserve envelope headroom below the 16 KiB management command cap.
         // Native must apply the same limit before committing the parent hold.
         if serde_json::to_vec(self)
@@ -144,14 +156,15 @@ impl NativeGrantReceipt {
         if let Some(request) = &self.admission_request_id {
             key(request)?;
         }
-        if let Some(calendar) = &self.calendar {
+        if let Some(c) = &self.calendar
+            && calendar
+        {
             let period = crate::recurring_quota::Period {
                 key: self.period_key.clone(),
                 start_ms: self.period_start_ms as u64,
                 end_ms: self.period_end_ms as u64,
             };
-            calendar
-                .validate_period(&period)
+            c.validate_period(&period)
                 .map_err(|_| Error::Invalid("invalid_resource_grant_calendar"))?;
         }
         if let Some(s) = &self.succession {

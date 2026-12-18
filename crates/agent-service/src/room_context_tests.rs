@@ -36,6 +36,7 @@ fn quotes_only_messages_before_the_trigger_oldest_first() {
     let events = [
         text("$later", ALICE, 50, "after the request"),
         text("$trigger", ALICE, 40, "@ann summarize this room so far"),
+        text("$trigger", ALICE, 40, "duplicate page boundary"),
         text("$c", PUPPET, 30, "noted"),
         text("$b", ALICE, 20, "the launch codename is BLUE HERON"),
         text("$a", ALICE, 10, "kickoff"),
@@ -226,4 +227,36 @@ async fn dispatch_context_flags_encrypted_and_unreadable_rooms() {
         (c.scope, c.unavailable),
         ("room", Some(UNAVAILABLE_UNREADABLE))
     );
+}
+
+#[test]
+fn context_excludes_edits_after_the_request_and_before_membership() {
+    let events = [
+        edit("$new", ALICE, 50, "$a", "after"),
+        text("$t", ALICE, 40, "summarize"),
+        edit("$old", ALICE, 1, "$a", "hidden"),
+        text("$a", ALICE, 20, "original"),
+    ];
+    assert_eq!(bodies(&run(&events, "$t", 10, true)), ["original"]);
+}
+
+#[test]
+fn context_budget_includes_escaped_display_names_and_metadata() {
+    let events = [
+        text("$t", ALICE, 40, "summarize"),
+        text("$a", ALICE, 20, "short"),
+    ];
+    let names = BTreeMap::from([(ALICE.to_owned(), "\n".repeat(MAX_CONTEXT_BYTES / 2))]);
+    let result = select(
+        "room",
+        &Timeline {
+            events: &events,
+            trigger: "$t",
+            visible_from_ms: 0,
+            names: &names,
+            complete: true,
+        },
+    );
+    assert!(result.omitted_older);
+    assert!(serde_json::to_vec(&result).unwrap().len() <= MAX_CONTEXT_BYTES);
 }

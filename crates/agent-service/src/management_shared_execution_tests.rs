@@ -95,6 +95,27 @@ async fn prepared_pool_terms(
     PendingManagedAssignment,
     MatrixFixture,
 ) {
+    let (f, request, assignment, matrix, _) =
+        Box::pin(prepared_pool_parts(durable, recurring, cap, pool_policy)).await;
+    (f, request, assignment, matrix)
+}
+/// The same, with the admitted pool and, for `recurring`, the grant its
+/// owner published, from which a later period's grant is made.
+async fn prepared_pool_parts(
+    durable: bool,
+    recurring: bool,
+    cap: Option<i64>,
+    pool_policy: bool,
+) -> (
+    Fixture,
+    crate::management_pool_types::PoolAgentRequest,
+    PendingManagedAssignment,
+    MatrixFixture,
+    Option<(
+        crate::management_types::Admission,
+        crate::management_allocation_types::ResourceGrantView,
+    )>,
+) {
     use crate::management_pool_types::DecidePoolAgent;
     use crate::management_tests::allocations::pool_agents;
     let mut f = pool_agents::isolated_fixture().await;
@@ -108,6 +129,7 @@ async fn prepared_pool_terms(
         .with_shared_successors(true)
         .with_shared_durable_intake(durable)
         .with_shared_demands(durable);
+    let mut published = None;
     let pool = if recurring {
         f.policy = f.policy.with_pool_grant_succession(true);
         f.domain.set_pool_grant_succession(true);
@@ -131,10 +153,12 @@ async fn prepared_pool_terms(
         grant.receipt.period_start_ms = period.start_ms as i64;
         grant.receipt.period_end_ms = period.end_ms as i64;
         grant.receipt.delegation_expires_at_ms = period.end_ms as i64;
-        f.domain
+        let grant = f
+            .domain
             .publish_management_grant(&f.owner.p, &f.policy, &pool.contribution.id, grant)
             .await
             .unwrap();
+        published = Some(grant);
         pool
     } else {
         pool_agents::pool(&f, &f.outsider.p).await
@@ -241,7 +265,8 @@ async fn prepared_pool_terms(
     // The service must join before it can invite and join the Agent puppet.
     assert_eq!(calls.iter().filter(|p| p.contains("/join/")).count(), 2);
     assert!(calls.as_slice().first().unwrap().contains("/join/"));
-    (f, request, assignment, matrix)
+    let parts = published.map(|grant| (pool, grant));
+    (f, request, assignment, matrix, parts)
 }
 
 #[tokio::test]
@@ -430,9 +455,220 @@ async fn shared_octos_v5_gates_original_and_successor_from_older_workers() {
 
 #[tokio::test]
 #[ignore = "requires dedicated PostgreSQL database via HAGENCY_AGENT_TEST_DATABASE_URL"]
-async fn shared_octos_demand_is_visible_only_to_v5_workers() {
-    use crate::{management_shared_demand_types::SharedDemandPollInput, transport::RoutedEvent};
+async fn shared_antigravity_v6_gates_original_and_successor_from_v5_workers() {
+    for successors in [false, true] {
+        Box::pin(antigravity_original_turn(successors)).await;
+    }
+}
+
+async fn antigravity_original_turn(successors: bool) {
+    let (mut f, request, _, matrix) = Box::pin(prepared_pool(false)).await;
+    f.policy = f.policy.with_shared_successors(successors);
+    let mut db = AsyncPgConnection::establish(&f.url).await.unwrap();
+    sql_query("UPDATE hagency_agent_v1.management_contributions SET runtime='antigravity' WHERE id=(SELECT pool_contribution_id FROM hagency_agent_v1.management_agent_requests WHERE id=$1)")
+        .bind::<Text, _>(&request.id)
+        .execute(&mut db)
+        .await
+        .unwrap();
+
+    assert!(
+        f.domain
+            .poll_shared_runtime_v5(&f.owner.p, &f.policy, ExecutorPollInput::default())
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let root = f
+        .domain
+        .poll_shared_runtime_v6(&f.owner.p, &f.policy, ExecutorPollInput::default())
+        .await
+        .unwrap()
+        .expect("v6 worker can claim Antigravity");
+    assert_eq!(root.command.version, 6);
+    assert_eq!(root.command.runtime().unwrap(), "antigravity");
+    assert_eq!(root.command.policy, SHARED_ANTIGRAVITY_POLICY);
+    let mut mismatched = root.command.clone();
+    mismatched.version = 5;
+    assert!(mismatched.runtime().is_err());
+    mismatched.version = 6;
+    mismatched.policy = SHARED_OCTOS_POLICY.into();
+    assert!(mismatched.runtime().is_err());
+    assert!(
+        f.domain
+            .poll_shared_runtime_v5(&f.owner.p, &f.policy, ExecutorPollInput::default())
+            .await
+            .unwrap()
+            .is_none(),
+        "v5 workers must not see an issued Antigravity command"
+    );
+
+    let first = save(&f, &root, "qualified", 200)
+        .await
+        .unwrap()
+        .activity
+        .unwrap();
+    let activity = f
+        .domain
+        .renew_shared_activity(
+            &f.owner.p,
+            &f.policy,
+            SharedActivityRenewInput {
+                authority: first.authority,
+                renewal_id: "renew_antigravity".into(),
+            },
+            &matrix.gateway,
+        )
+        .await
+        .unwrap();
+    assert_eq!(activity.authority.epoch, 2);
+    assert!(matches!(
+        f.domain
+            .poll_shared_budget_work(
+                &f.owner.p,
+                &f.policy,
+                activity.authority.clone(),
+                &matrix.gateway
+            )
+            .await,
+        Err(crate::Error::Conflict("shared_execution_version_required"))
+    ));
+    complete_private_pool_turn(&f, &root, &activity, &matrix, 201).await;
+    f.policy = f.policy.with_shared_successors(true);
+    let stopped = attempts::stop(&f, &root, 220).await;
+    let successor = f
+        .domain
+        .start_shared_attempt(
+            &f.owner.p,
+            &f.policy,
+            attempts::start(&root, &stopped),
+            &matrix.gateway,
+        )
+        .await
+        .unwrap();
+    assert!(
+        f.domain
+            .poll_shared_attempt_v5(&f.owner.p, &f.policy, ExecutorPollInput::default())
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let replay = f
+        .domain
+        .poll_shared_attempt_v6(&f.owner.p, &f.policy, ExecutorPollInput::default())
+        .await
+        .unwrap()
+        .expect("v6 worker can poll the Antigravity successor");
+    assert_eq!(replay.command_digest, successor.command_digest);
+    assert_eq!(replay.command.original_runtime_command.version, 6);
+    assert_eq!(replay.command.original_runtime_digest, root.command_digest);
+}
+
+#[tokio::test]
+#[ignore = "requires dedicated PostgreSQL database via HAGENCY_AGENT_TEST_DATABASE_URL"]
+async fn shared_encryption_discovery_session_and_poll_follow_the_same_host_gates() {
+    use crate::transport::{Limits, RoutedEvent, TransportStore};
+
+    let (f, room, assignment, matrix) = Box::pin(prepared_pool(true)).await;
+    intake_tests::arm(&f, &assignment, &matrix).await;
+    let event = RoutedEvent {
+        event_id: "$encrypted_pool_delivery:test".into(),
+        room_id: room.room_id.clone(),
+        sender_mxid: f.outsider.p.mxid.clone(),
+        body: String::new(),
+        mentioned_mxids: Default::default(),
+        thread_root: None,
+        encrypted: true,
+        is_edit: false,
+    };
+    f.domain
+        .retain_shared_encrypted(&event, now_ms())
+        .await
+        .unwrap();
+    let policy = f.policy.clone().with_shared_budget_execution(true);
+    let base = management_app(&f, matrix.gateway.clone()).with_management(policy.clone());
+    let transport = TransportStore::open(&f.url, Limits::default())
+        .await
+        .unwrap();
+    let ready = base
+        .clone()
+        .with_matrix_client(matrix.matrix.clone())
+        .with_transport(transport.clone());
+    let mut cases = vec![
+        (base.clone().with_transport(transport), false),
+        (base.with_matrix_client(matrix.matrix.clone()), false),
+    ];
+    for disabled in [
+        policy.clone().with_project_reservations(false),
+        policy.clone().with_agent_admission(false),
+        policy.clone().with_agent_executor(false),
+        policy.clone().with_agent_matrix_provisioning(false),
+        policy.clone().with_shared_execution(false),
+        policy.clone().with_shared_successors(false),
+        policy.clone().with_shared_durable_intake(false),
+        policy.clone().with_shared_demands(false),
+        policy.with_shared_budget_execution(false),
+    ] {
+        cases.push((ready.clone().with_management(disabled), false));
+    }
+    // A held reference is still available when delivery is enabled.
+    cases.push((ready, true));
+    for (app, enabled) in cases {
+        let service = Service::new(app.router());
+        let mut public = TestClient::get("https://example.test/hagency/api/v1/discovery")
+            .add_header("host", "example.test", true)
+            .send(&service)
+            .await;
+        assert_eq!(public.status_code, Some(StatusCode::OK));
+        let discovery: Value = public.take_json().await.unwrap();
+        let caps = discovery["capabilities"].as_array().unwrap();
+        assert!(caps.iter().any(|c| c == "agent-e2ee-device-v1"));
+        assert_eq!(caps.iter().any(|c| c == SHARED_AGENT_E2EE), enabled);
+        let mut private = TestClient::get("https://example.test/hagency/api/v1/management/session")
+            .add_header("host", "example.test", true)
+            .bearer_auth(&f.owner.token)
+            .send(&service)
+            .await;
+        assert_eq!(private.status_code, Some(StatusCode::OK));
+        let session: Value = private.take_json().await.unwrap();
+        assert_eq!(session["encryptedDeliveryEnabled"], enabled);
+        let status = if enabled {
+            StatusCode::OK
+        } else {
+            StatusCode::SERVICE_UNAVAILABLE
+        };
+        let reply = post(
+            &service,
+            "shared-execution/crypto/poll",
+            &f.owner.token,
+            json!({}),
+            status,
+        )
+        .await;
+        if enabled {
+            let scopes = reply["scopes"].as_array().unwrap();
+            assert_eq!(scopes.len(), 1);
+            assert_eq!(scopes[0]["assignmentId"], assignment.id);
+            assert_eq!(scopes[0]["roomId"], room.room_id);
+            assert_eq!(scopes[0]["events"], json!([event]));
+        } else {
+            assert_eq!(reply["code"], "shared_encryption_unavailable");
+            let grant = post(
+                &service,
+                "shared-execution/crypto/device",
+                &f.owner.token,
+                json!({"assignmentId":assignment.id}),
+                StatusCode::SERVICE_UNAVAILABLE,
+            )
+            .await;
+            assert_eq!(grant["code"], "shared_encryption_unavailable");
+        }
+    }
+}
+
+async fn pending_pool_demand(provider: &str) -> (Fixture, SharedRuntimeDelivery, String) {
     use std::collections::BTreeSet;
+
+    use crate::transport::RoutedEvent;
     #[derive(QueryableByName)]
     struct Puppet {
         #[diesel(sql_type = Text)]
@@ -440,19 +676,28 @@ async fn shared_octos_demand_is_visible_only_to_v5_workers() {
     }
     let (f, request, assignment, matrix) = Box::pin(prepared_pool(true)).await;
     let mut db = AsyncPgConnection::establish(&f.url).await.unwrap();
-    sql_query("UPDATE hagency_agent_v1.management_contributions SET runtime='octos' WHERE id=(SELECT pool_contribution_id FROM hagency_agent_v1.management_agent_requests WHERE id=$1)")
-        .bind::<Text,_>(&request.id).execute(&mut db).await.unwrap();
+    sql_query("UPDATE hagency_agent_v1.management_contributions SET runtime=$2 WHERE id=(SELECT pool_contribution_id FROM hagency_agent_v1.management_agent_requests WHERE id=$1)")
+        .bind::<Text,_>(&request.id).bind::<Text,_>(provider).execute(&mut db).await.unwrap();
     intake_tests::arm(&f, &assignment, &matrix).await;
-    let root = f
-        .domain
-        .poll_shared_runtime_v5(&f.owner.p, &f.policy, ExecutorPollInput::default())
-        .await
-        .unwrap()
-        .unwrap();
+    let root = match provider {
+        "octos" => {
+            f.domain
+                .poll_shared_runtime_v5(&f.owner.p, &f.policy, ExecutorPollInput::default())
+                .await
+        }
+        "antigravity" => {
+            f.domain
+                .poll_shared_runtime_v6(&f.owner.p, &f.policy, ExecutorPollInput::default())
+                .await
+        }
+        _ => unreachable!(),
+    }
+    .unwrap()
+    .unwrap();
     let puppet = sql_query("SELECT puppet_mxid AS id FROM hagency_agent_v1.management_agent_matrix WHERE assignment_id=$1")
         .bind::<Text,_>(&assignment.id).get_result::<Puppet>(&mut db).await.unwrap().id;
     let event = RoutedEvent {
-        event_id: "$octos_demand:test".into(),
+        event_id: format!("${provider}_demand:test"),
         room_id: request.room_id.clone(),
         sender_mxid: f.outsider.p.mxid.clone(),
         body: "Please inspect the workspace".into(),
@@ -471,6 +716,14 @@ async fn shared_octos_demand_is_visible_only_to_v5_workers() {
         .route_shared_event(&f.policy, &event, received, &matrix.gateway)
         .await
         .unwrap();
+    (f, root, event.event_id)
+}
+
+#[tokio::test]
+#[ignore = "requires dedicated PostgreSQL database via HAGENCY_AGENT_TEST_DATABASE_URL"]
+async fn shared_octos_demand_is_visible_only_to_v5_workers() {
+    use crate::management_shared_demand_types::SharedDemandPollInput;
+    let (f, root, event_id) = Box::pin(pending_pool_demand("octos")).await;
     assert!(
         f.domain
             .poll_shared_demand(&f.owner.p, &f.policy, SharedDemandPollInput::default())
@@ -504,7 +757,39 @@ async fn shared_octos_demand_is_visible_only_to_v5_workers() {
         .unwrap()
         .demand
         .unwrap();
-    assert_eq!(offered.offer.event_id, event.event_id);
+    assert_eq!(offered.offer.event_id, event_id);
+}
+
+#[tokio::test]
+#[ignore = "requires dedicated PostgreSQL database via HAGENCY_AGENT_TEST_DATABASE_URL"]
+async fn shared_antigravity_v6_holds_first_event_until_the_original_process_starts() {
+    use crate::management_shared_demand_types::SharedDemandPollInput;
+    let (f, root, event_id) = Box::pin(pending_pool_demand("antigravity")).await;
+    assert!(
+        f.domain
+            .poll_shared_demand_v6(&f.owner.p, &f.policy, SharedDemandPollInput::default())
+            .await
+            .unwrap()
+            .demand
+            .is_none()
+    );
+    save(&f, &root, "qualified", 200).await.unwrap();
+    assert!(
+        f.domain
+            .poll_shared_demand_v5(&f.owner.p, &f.policy, SharedDemandPollInput::default())
+            .await
+            .unwrap()
+            .demand
+            .is_none()
+    );
+    let offered = f
+        .domain
+        .poll_shared_demand_v6(&f.owner.p, &f.policy, SharedDemandPollInput::default())
+        .await
+        .unwrap()
+        .demand
+        .unwrap();
+    assert_eq!(offered.offer.event_id, event_id);
 }
 
 /// A carried pool Agent's activity lease follows its pool's capacity chain:
@@ -635,23 +920,16 @@ async fn carried_pool_agent_activity_lease_follows_the_capacity_chain() {
     assert!(activity.expires_at_ms <= renewal.period_end_ms);
 }
 
-#[tokio::test]
-#[ignore = "requires dedicated PostgreSQL database via HAGENCY_AGENT_TEST_DATABASE_URL"]
-async fn pool_agent_reaches_private_room_and_runtime_without_any_project() {
-    let (f, request, _assignment, matrix) = Box::pin(prepared_pool(false)).await;
-    let runtime = shared_poll(&f).await;
-    assert!(runtime.execution_allowed);
-    assert_eq!(runtime.command.reserve_command.room_id, request.room_id);
-    assert!(runtime.command.reserve_command.pool_grant.is_some());
-    assert!(runtime.command.reserve_command.project_id.is_empty());
-    let activity = save(&f, &runtime, "qualified", 101)
-        .await
-        .unwrap()
-        .activity
-        .unwrap();
+async fn complete_private_pool_turn(
+    f: &Fixture,
+    runtime: &SharedRuntimeDelivery,
+    activity: &SharedActivityLease,
+    matrix: &MatrixFixture,
+    revision: i64,
+) {
     let event = crate::transport::RoutedEvent {
         event_id: "$pool_text".into(),
-        room_id: request.room_id.clone(),
+        room_id: runtime.command.reserve_command.room_id.clone(),
         sender_mxid: f.outsider.p.mxid.clone(),
         body: "Hello pool Agent".into(),
         mentioned_mxids: Default::default(),
@@ -690,16 +968,35 @@ async fn pool_agent_reaches_private_room_and_runtime_without_any_project() {
             .unwrap()
             .newly_started
     );
-    let ticket = work::ticket(&f, &runtime, &work).await;
-    f.domain
+    let ticket = work::ticket(f, runtime, &work).await;
+    let saved = f
+        .domain
         .record_shared_work_result(
             &f.owner.p,
             &f.policy,
             &work.id,
-            work::outcome(&runtime, &work, &ticket, 102, "completed"),
+            work::outcome(runtime, &work, &ticket, revision, "completed"),
         )
         .await
         .unwrap();
+    assert_eq!(saved.state, "completed");
+}
+
+#[tokio::test]
+#[ignore = "requires dedicated PostgreSQL database via HAGENCY_AGENT_TEST_DATABASE_URL"]
+async fn pool_agent_reaches_private_room_and_runtime_without_any_project() {
+    let (f, request, _assignment, matrix) = Box::pin(prepared_pool(false)).await;
+    let runtime = shared_poll(&f).await;
+    assert!(runtime.execution_allowed);
+    assert_eq!(runtime.command.reserve_command.room_id, request.room_id);
+    assert!(runtime.command.reserve_command.pool_grant.is_some());
+    assert!(runtime.command.reserve_command.project_id.is_empty());
+    let activity = save(&f, &runtime, "qualified", 101)
+        .await
+        .unwrap()
+        .activity
+        .unwrap();
+    complete_private_pool_turn(&f, &runtime, &activity, &matrix, 102).await;
     assert!(
         f.domain
             .shared_execution_status(&f.outsider.p, &f.policy, &request.id)
@@ -708,6 +1005,120 @@ async fn pool_agent_reaches_private_room_and_runtime_without_any_project() {
             .unwrap()
             .work_available
     );
+    // Discover a completed pool call from the global Work page, then read it
+    // through the same bounded history endpoint used for project Agents.
+    use crate::management_shared_work_types::{SharedWorkIndexQuery, SharedWorkQuery};
+    assert!(
+        f.domain
+            .shared_work_index(&f.outsider.p, &f.policy, SharedWorkIndexQuery::default())
+            .await
+            .unwrap()
+            .items
+            .is_empty()
+    );
+    for reader in [&f.outsider.p, &f.owner.p, &f.coordinator.p] {
+        let page = f
+            .domain
+            .shared_work_index(
+                reader,
+                &f.policy,
+                SharedWorkIndexQuery {
+                    include_pool_agents: true,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(page.items.len(), 1);
+        let entry = &page.items[0];
+        assert_eq!(entry.request_id, request.id);
+        assert_eq!(entry.project_id, None);
+        assert_eq!(entry.project_name, None);
+        assert_eq!(entry.pool_id.as_deref(), Some(request.pool_id.as_str()));
+        assert!(
+            entry
+                .pool_name
+                .as_ref()
+                .is_some_and(|name| !name.is_empty())
+        );
+        let history = f
+            .domain
+            .shared_work_history(
+                reader,
+                &f.policy,
+                &entry.request_id,
+                SharedWorkQuery::default(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(history.items.len(), 1);
+        assert_eq!(history.items[0].state, "completed");
+        assert_eq!(
+            history.items[0]
+                .usage
+                .as_ref()
+                .unwrap()
+                .known_consumed_tokens,
+            17
+        );
+        assert!(
+            f.domain
+                .shared_work_index(
+                    reader,
+                    &f.policy,
+                    SharedWorkIndexQuery {
+                        include_pool_agents: true,
+                        after: Some(request.id.clone()),
+                        ..Default::default()
+                    }
+                )
+                .await
+                .unwrap()
+                .items
+                .is_empty()
+        );
+        assert!(
+            f.domain
+                .shared_work_index(
+                    reader,
+                    &f.policy,
+                    SharedWorkIndexQuery {
+                        include_pool_agents: true,
+                        project_id: Some("unrelated_project".into()),
+                        ..Default::default()
+                    }
+                )
+                .await
+                .unwrap()
+                .items
+                .is_empty()
+        );
+    }
+    let unrelated = actor(&f.auth, "unrelated_pool_history_reader").await;
+    for reader in [&f.admin.p, &unrelated.p] {
+        assert!(
+            f.domain
+                .shared_work_index(
+                    reader,
+                    &f.policy,
+                    SharedWorkIndexQuery {
+                        include_pool_agents: true,
+                        ..Default::default()
+                    }
+                )
+                .await
+                .unwrap()
+                .items
+                .is_empty()
+        );
+        assert!(
+            f.domain
+                .shared_work_history(reader, &f.policy, &request.id, SharedWorkQuery::default())
+                .await
+                .is_err()
+        );
+    }
+
     let stopped = attempts::stop(&f, &runtime, 103).await;
     let next = f
         .domain
@@ -745,7 +1156,7 @@ async fn pool_agent_reaches_private_room_and_runtime_without_any_project() {
 #[ignore = "requires dedicated PostgreSQL database via HAGENCY_AGENT_TEST_DATABASE_URL"]
 async fn pool_agent_topup_is_approved_only_by_resource_owner_and_preserves_original_reservation() {
     use crate::management_agent_budget_types::*;
-    let (mut f, request, _, _) = Box::pin(prepared_pool(true)).await;
+    let (mut f, request, ..) = Box::pin(prepared_pool(true)).await;
     f.policy = f.policy.with_agent_budget_deltas(true);
     let b = f
         .domain
@@ -882,7 +1293,7 @@ async fn pool_agent_topup_is_approved_only_by_resource_owner_and_preserves_origi
 #[ignore = "requires dedicated PostgreSQL database via HAGENCY_AGENT_TEST_DATABASE_URL"]
 async fn pool_owner_can_fund_beyond_published_grant_but_manager_cannot() {
     use crate::management_agent_budget_types::*;
-    let (mut f, request, _, _) = Box::pin(prepared_pool(true)).await;
+    let (mut f, request, ..) = Box::pin(prepared_pool(true)).await;
     f.policy = f.policy.with_agent_budget_deltas(true);
     let b = f
         .domain
@@ -1048,10 +1459,388 @@ async fn pool_owner_can_fund_beyond_published_grant_but_manager_cannot() {
     );
 }
 
+/// What `reader` reads of `event` in `room`: its state, its reason, the
+/// record that ended it, and whether they may send it again.
+async fn status_of(f: &Fixture, room: &str, reader: &Principal, event: &str) -> Value {
+    let query = serde_json::from_value(json!({"roomId": room})).unwrap();
+    let read = f.domain.shared_approvals(reader, query).await.unwrap();
+    let row = read["executions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["eventId"] == event)
+        .cloned()
+        .unwrap_or_else(|| panic!("{event} is among the reader's newest messages"));
+    json!([
+        row["state"],
+        row["reason"],
+        row["endReason"],
+        row["canSendAgain"]
+    ])
+}
+/// Where the period of `assignment`'s Agent that holds `now` ends.
+async fn period_end(db: &mut AsyncPgConnection, assignment: &str, now: i64) -> i64 {
+    #[derive(QueryableByName)]
+    struct Saved {
+        #[diesel(sql_type=Text)]
+        payload: String,
+    }
+    let saved = sql_query("SELECT t.calendar AS payload FROM hagency_agent_v1.management_agent_recurring_terms t JOIN hagency_agent_v1.management_shared_assignments a ON a.request_id=t.request_id WHERE a.id=$1")
+        .bind::<Text, _>(assignment)
+        .get_result::<Saved>(db)
+        .await
+        .unwrap();
+    let calendar: crate::recurring_quota::Calendar = serde_json::from_str(&saved.payload).unwrap();
+    calendar.period_at(now as u64).unwrap().end_ms as i64
+}
+/// Publishes the renewal of `request`'s pool grant for the period that
+/// begins at `turn`, as its owner's computer does before the turn.
+async fn renew_pool_grant(
+    f: &Fixture,
+    request: &crate::management_pool_types::PoolAgentRequest,
+    turn: i64,
+) {
+    #[derive(QueryableByName)]
+    struct Pool {
+        #[diesel(sql_type=Text)]
+        grant_id: String,
+        #[diesel(sql_type=BigInt)]
+        revision: i64,
+    }
+    let mut db = AsyncPgConnection::establish(&f.url).await.unwrap();
+    let pool = sql_query("SELECT r.pool_grant_id AS grant_id,c.revision FROM hagency_agent_v1.management_agent_requests r JOIN hagency_agent_v1.management_contributions c ON c.id=r.pool_contribution_id WHERE r.id=$1")
+        .bind::<Text, _>(&request.id)
+        .get_result::<Pool>(&mut db)
+        .await
+        .unwrap();
+    let grant = f
+        .domain
+        .management_resource_grant(&f.owner.p, &f.policy, &pool.grant_id)
+        .await
+        .unwrap();
+    let mut receipt = grant.receipt.clone();
+    let next = receipt
+        .calendar
+        .as_ref()
+        .unwrap()
+        .period_at(turn as u64)
+        .unwrap();
+    receipt.grant_id = format!("mgs_{}", &crate::secret_token()[..32]);
+    receipt.grant_revision += 1;
+    receipt.ledger_revision += 1;
+    receipt.period_key = next.key;
+    receipt.period_start_ms = next.start_ms as i64;
+    receipt.period_end_ms = next.end_ms as i64;
+    receipt.delegation_expires_at_ms = next.end_ms as i64;
+    receipt.succession = Some(crate::management_allocation_types::GrantSuccession {
+        kind: "renewal".into(),
+        predecessor_grant_id: grant.id.clone(),
+        predecessor_receipt_digest: grant.receipt_digest.clone(),
+        carried_children: 0,
+        carried_retained_tokens: 0,
+    });
+    f.domain
+        .publish_management_grant_successor(
+            &f.owner.p,
+            &f.policy,
+            &grant.id,
+            crate::management_allocation_types::SucceedGrantInput {
+                command_id: "renew_for_the_next_period".into(),
+                expected_contribution_revision: pool.revision,
+                expected_predecessor_revision: grant.revision,
+                receipt,
+            },
+        )
+        .await
+        .unwrap();
+}
+
+async fn chat_status_case(begun: bool) {
+    #[derive(QueryableByName)]
+    struct Puppet {
+        #[diesel(sql_type=Text)]
+        payload: String,
+    }
+    let (f, request, assignment, matrix) = Box::pin(prepared_pool_calendar(true, true)).await;
+    let runtime = shared_poll(&f).await;
+    let activity = save(&f, &runtime, "qualified", 101)
+        .await
+        .unwrap()
+        .activity
+        .unwrap();
+    let event = crate::transport::RoutedEvent {
+        event_id: "$status_work".into(),
+        room_id: request.room_id.clone(),
+        sender_mxid: f.outsider.p.mxid.clone(),
+        body: "Research this".into(),
+        mentioned_mxids: Default::default(),
+        thread_root: None,
+        encrypted: false,
+        is_edit: false,
+    };
+    f.domain
+        .route_shared_event(&f.policy, &event, now_ms(), &matrix.gateway)
+        .await
+        .unwrap();
+    let work = f
+        .domain
+        .poll_shared_work(
+            &f.owner.p,
+            &f.policy,
+            activity.authority.clone(),
+            &matrix.gateway,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    let input = SharedWorkInput {
+        authority: activity.authority.clone(),
+        work_id: work.id.clone(),
+        work_digest: allocation_digest(&work).unwrap(),
+    };
+    f.domain
+        .acknowledge_shared_work(&f.owner.p, &f.policy, input.clone(), &matrix.gateway)
+        .await
+        .unwrap();
+    if begun {
+        f.domain
+            .start_current_work(&f.owner.p, &f.policy, input.clone(), &matrix.gateway)
+            .await
+            .unwrap();
+    }
+    let mut db = AsyncPgConnection::establish(&f.url).await.unwrap();
+    let puppet = sql_query(
+        "SELECT puppet_mxid AS payload FROM hagency_agent_v1.management_agent_matrix WHERE assignment_id=$1",
+    )
+    .bind::<Text, _>(&assignment.id)
+    .get_result::<Puppet>(&mut db)
+    .await
+    .unwrap()
+    .payload;
+    let rows = async |p: &Principal| {
+        let query = serde_json::from_value(json!({"roomId":request.room_id})).unwrap();
+        f.domain.shared_approvals(p, query).await.unwrap()["executions"].clone()
+    };
+    let read = async |p: &Principal| rows(p).await[0].clone();
+    // Each row names its Agent. A message that has not ended is not sent again.
+    for who in [&f.outsider.p, &f.owner.p] {
+        let row = read(who).await;
+        assert_eq!(row["eventId"], "$status_work");
+        assert_eq!(row["agentMxid"], json!(puppet));
+        assert_eq!(row["reason"], Value::Null);
+        assert_eq!(row["canSendAgain"], false);
+        // What the answer is worked out from stays on the server.
+        assert!(row.get("fromViewer").is_none() && row.get("agentAvailable").is_none());
+        // Only an outcome that is unknown offers a review of the records.
+        assert!(row.get("viewerCanReview").is_none());
+    }
+    // The process ends.
+    attempts::stop(&f, &runtime, 103).await;
+    let ended = read(&f.outsider.p).await;
+    if begun {
+        // It may have acted: unknown, never "never started", and not sent again.
+        assert_eq!(
+            (&ended["state"], &ended["reason"], &ended["canSendAgain"]),
+            (&json!("unknown"), &Value::Null, &json!(false))
+        );
+        // Who may review the Agent's original task records, by the rule of
+        // the review's own list: its manager, who sent the message here,
+        // and the owner of its pool.
+        for who in [&f.outsider.p, &f.owner.p] {
+            assert_eq!(read(who).await["viewerCanReview"], true);
+        }
+        // A sender who neither manages nor administers the Agent may not:
+        // the same message, as sent by someone else.
+        db.batch_execute(
+            "ALTER TABLE hagency_agent_v1.management_shared_intake DISABLE TRIGGER USER",
+        )
+        .await
+        .unwrap();
+        sql_query("UPDATE hagency_agent_v1.management_shared_intake SET event_payload=jsonb_set(event_payload::jsonb,'{sender_mxid}',to_jsonb($2::text))::text WHERE assignment_id=$1 AND event_id='$status_work'")
+            .bind::<Text, _>(&assignment.id)
+            .bind::<Text, _>(&f.admin.p.mxid)
+            .execute(&mut db)
+            .await
+            .unwrap();
+        db.batch_execute(
+            "ALTER TABLE hagency_agent_v1.management_shared_intake ENABLE TRIGGER USER",
+        )
+        .await
+        .unwrap();
+        let other = read(&f.admin.p).await;
+        assert_eq!(
+            (
+                &other["eventId"],
+                &other["state"],
+                &other["viewerCanReview"]
+            ),
+            (&json!("$status_work"), &json!("unknown"), &json!(false))
+        );
+        assert_eq!(read(&f.owner.p).await["viewerCanReview"], true);
+    } else {
+        assert_eq!(
+            (&ended["state"], &ended["reason"]),
+            (&json!("cancelled"), &json!("never_started"))
+        );
+        assert!(ended.get("viewerCanReview").is_none());
+        // The reason is a fact: a start is refused from now on.
+        assert!(
+            f.domain
+                .start_current_work(&f.owner.p, &f.policy, input, &matrix.gateway)
+                .await
+                .is_err()
+        );
+        assert_eq!(read(&f.outsider.p).await["reason"], "never_started");
+        // Its sender can send it again; the resource's owner, who did not
+        // send it, cannot.
+        assert_eq!(ended["canSendAgain"], true);
+        let owner = read(&f.owner.p).await;
+        assert_eq!(
+            (&owner["reason"], &owner["canSendAgain"]),
+            (&json!("never_started"), &json!(false))
+        );
+        // One criterion for every message that ended without a turn: also
+        // one that was still waiting when the Agent was stopped, and one that
+        // arrived while it was stopped. None is offered while the Agent is
+        // stopped (a new message would end the same way), each is once it
+        // runs again.
+        let mut later = event.clone();
+        later.event_id = "$status_waiting".into();
+        f.domain
+            .route_shared_event(&f.policy, &later, now_ms(), &matrix.gateway)
+            .await
+            .unwrap();
+        assert_eq!(
+            (
+                &read(&f.outsider.p).await["state"],
+                &read(&f.outsider.p).await["canSendAgain"]
+            ),
+            (&json!("pending"), &json!(false)),
+            "a message that still waits is not sent again"
+        );
+        let revision = f
+            .domain
+            .shared_run_control(&f.outsider.p, &assignment.id)
+            .await
+            .unwrap()
+            .revision;
+        for (command, revision, mode, offered) in [
+            ("status_pause", revision, "paused", false),
+            ("status_resume", revision + 1, "running", true),
+        ] {
+            f.domain
+                .change_shared_run_control(
+                    &f.outsider.p,
+                    &f.policy,
+                    &assignment.id,
+                    intake_tests::change(command, revision, mode),
+                    &matrix.gateway,
+                )
+                .await
+                .unwrap();
+            if mode == "paused" {
+                later.event_id = "$status_while_stopped".into();
+                f.domain
+                    .route_shared_event(&f.policy, &later, now_ms(), &matrix.gateway)
+                    .await
+                    .unwrap();
+            }
+            let all = rows(&f.outsider.p).await;
+            let seen: Vec<_> = all
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|row| {
+                    (
+                        row["eventId"].as_str().unwrap(),
+                        row["state"].as_str().unwrap(),
+                        row["reason"].as_str().unwrap(),
+                        row["canSendAgain"].as_bool().unwrap(),
+                    )
+                })
+                .collect();
+            assert_eq!(
+                seen,
+                [
+                    (
+                        "$status_while_stopped",
+                        "paused",
+                        "paused_at_receipt",
+                        offered
+                    ),
+                    ("$status_waiting", "cancelled", "explicit_stop", offered),
+                    ("$status_work", "cancelled", "never_started", offered),
+                ],
+                "{mode}"
+            );
+            // Never to the resource's owner, who sent none of them.
+            assert!(
+                rows(&f.owner.p)
+                    .await
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .all(|row| row["canSendAgain"] == false)
+            );
+        }
+        // Offered only while the Agent can take a new message: not while
+        // its membership of the room is unconfirmed (as the Matrix check
+        // records it), nor once its reservation is withdrawn. Each message
+        // keeps the record that ended it.
+        let ends = async || {
+            rows(&f.outsider.p)
+                .await
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|row| (row["endReason"].clone(), row["canSendAgain"].clone()))
+                .collect::<Vec<_>>()
+        };
+        let all = |offered: bool| {
+            ["paused_at_receipt", "explicit_stop", "never_started"]
+                .map(|end| (json!(end), json!(offered)))
+                .to_vec()
+        };
+        for (state, offered) in [("waiting_native", false), ("matrix_verified", true)] {
+            sql_query("UPDATE hagency_agent_v1.management_agent_matrix SET state=$2 WHERE assignment_id=$1")
+                .bind::<Text, _>(&assignment.id)
+                .bind::<Text, _>(state)
+                .execute(&mut db)
+                .await
+                .unwrap();
+            assert_eq!(ends().await, all(offered), "{state}");
+        }
+        sql_query("UPDATE hagency_agent_v1.management_agent_intents SET state='fenced' WHERE request_id=$1 AND state<>'fenced'")
+            .bind::<Text, _>(&request.id)
+            .execute(&mut db)
+            .await
+            .unwrap();
+        assert!(
+            ends()
+                .await
+                .iter()
+                .all(|(_, offered)| offered == &json!(false)),
+            "a withdrawn Agent is not offered"
+        );
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires dedicated PostgreSQL database via HAGENCY_AGENT_TEST_DATABASE_URL"]
+async fn chat_status_names_agent_and_sender_and_says_accepted_work_never_started() {
+    Box::pin(chat_status_case(false)).await;
+}
+
+#[tokio::test]
+#[ignore = "requires dedicated PostgreSQL database via HAGENCY_AGENT_TEST_DATABASE_URL"]
+async fn chat_status_keeps_work_that_began_unknown_when_its_process_ends() {
+    Box::pin(chat_status_case(true)).await;
+}
+
 #[tokio::test]
 #[ignore = "requires dedicated PostgreSQL database via HAGENCY_AGENT_TEST_DATABASE_URL"]
 async fn pool_chat_status_reports_interruption_and_budget_block_without_cross_user_leakage() {
-    let (f, request, assignment, matrix) = Box::pin(prepared_pool(true)).await;
+    let (f, request, assignment, matrix) = Box::pin(prepared_pool_calendar(true, true)).await;
     let runtime = shared_poll(&f).await;
     let activity = save(&f, &runtime, "qualified", 101)
         .await
@@ -1118,7 +1907,53 @@ async fn pool_chat_status_reports_interruption_and_budget_block_without_cross_us
         .await
         .unwrap();
     assert_eq!(value["executions"][0]["state"], "started");
-    attempts::stop(&f, &runtime, 103).await;
+    let stopped = attempts::stop(&f, &runtime, 103).await;
+    let pool = f
+        .domain
+        .pool_agent_request(&f.outsider.p, &request.id)
+        .await
+        .unwrap();
+    assert_eq!(
+        pool.current_period.unwrap().remaining_tokens,
+        None,
+        "stopping the process cannot settle its unknown work"
+    );
+    for who in [&f.outsider.p, &f.owner.p] {
+        let index = f
+            .domain
+            .shared_work_index(
+                who,
+                &f.policy,
+                crate::management_shared_work_types::SharedWorkIndexQuery {
+                    include_pool_agents: true,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let item = index
+            .items
+            .iter()
+            .find(|v| v.request_id == request.id)
+            .expect("pool work is recoverable without a Project");
+        assert!(item.project_id.is_none() && item.project_name.is_none());
+    }
+    assert!(
+        f.domain
+            .shared_work_index(
+                &f.admin.p,
+                &f.policy,
+                crate::management_shared_work_types::SharedWorkIndexQuery {
+                    include_pool_agents: true,
+                    ..Default::default()
+                }
+            )
+            .await
+            .unwrap()
+            .items
+            .is_empty()
+    );
+
     assert_eq!(
         f.domain
             .pool_agent_request(&f.outsider.p, &request.id)
@@ -1142,8 +1977,93 @@ async fn pool_chat_status_reports_interruption_and_budget_block_without_cross_us
         .route_shared_event(&f.policy, &event, now_ms(), &matrix.gateway)
         .await
         .unwrap();
-    sql_query("UPDATE hagency_agent_v1.management_shared_intake SET state='blocked',reason='budget_blocked' WHERE assignment_id=$1 AND event_id=$2")
-        .bind::<Text,_>(&assignment.id).bind::<Text,_>(&event.event_id).execute(&mut db).await.unwrap();
+    let offered = f
+        .domain
+        .poll_shared_demand(
+            &f.owner.p,
+            &f.policy,
+            serde_json::from_value(json!({})).unwrap(),
+        )
+        .await
+        .unwrap()
+        .demand
+        .unwrap();
+    let mut budget = attempts::start(&runtime, &stopped).budget_observation;
+    budget.allocated_tokens = request.requested_tokens;
+    budget.retained_tokens = budget.allocated_tokens;
+    budget.known_consumed_tokens = budget.allocated_tokens;
+    budget.remaining_tokens = 0;
+    f.domain
+        .block_shared_demand(
+            &f.owner.p,
+            &offered.offer.demand_id,
+            crate::management_shared_demand_types::SharedDemandBlockInput {
+                demand_digest: offered.demand_digest,
+                expected_control_revision: offered.offer.control_revision,
+                reason: "budget_blocked".into(),
+                budget: Some(budget),
+                retries: false,
+                reoffers: false,
+            },
+        )
+        .await
+        .unwrap();
+    // The administrator is not an applicant or a sender. Joining the bound room
+    // permits only its generic state; leaving it withdraws even that view.
+    let read_room = || async {
+        let input =
+            serde_json::from_value(json!({"roomId":request.room_id,"roomAllowanceAfter":""}))
+                .unwrap();
+        let page = f
+            .domain
+            .shared_approval_room_page(&f.admin.p, input, &matrix.gateway)
+            .await
+            .unwrap();
+        assert_eq!(page["roomAllowanceSupported"], true);
+        assert_eq!(page["executions"], json!([]));
+        page["roomAllowancePage"].clone()
+    };
+    member(
+        &mut matrix.states.lock().unwrap(),
+        &request.room_id,
+        &f.admin.p.mxid,
+        "leave",
+    );
+    assert_eq!(read_room().await["items"], json!([]));
+    member(
+        &mut matrix.states.lock().unwrap(),
+        &request.room_id,
+        &f.admin.p.mxid,
+        "join",
+    );
+    let visible = read_room().await;
+    assert_eq!(visible["items"].as_array().unwrap().len(), 1);
+    assert_eq!(visible["items"][0]["state"], "exhausted");
+    assert_eq!(visible["items"][0].as_object().unwrap().len(), 2);
+    member(
+        &mut matrix.states.lock().unwrap(),
+        &request.room_id,
+        &f.admin.p.mxid,
+        "leave",
+    );
+    assert_eq!(read_room().await["items"], json!([]));
+    for principal in [&f.owner.p, &f.outsider.p] {
+        let detail = f
+            .domain
+            .pool_agent_request(principal, &request.id)
+            .await
+            .unwrap();
+        let notice = detail.allowance_notice.unwrap();
+        assert_eq!(notice.state, "exhausted");
+        let encoded = serde_json::to_value(&notice).unwrap();
+        assert_eq!(encoded.as_object().unwrap().len(), 2);
+    }
+    assert!(
+        f.domain
+            .pool_agent_request(&f.admin.p, &request.id)
+            .await
+            .is_err()
+    );
     for p in [&f.owner.p, &f.outsider.p] {
         let value = f
             .domain
@@ -1152,6 +2072,15 @@ async fn pool_chat_status_reports_interruption_and_budget_block_without_cross_us
             .unwrap();
         assert_eq!(value["executions"][0]["eventId"], event.event_id);
         assert_eq!(value["executions"][0]["reason"], "budget_blocked");
+        let role = if p.user_id == f.owner.p.user_id {
+            "owner"
+        } else {
+            "manager"
+        };
+        assert_eq!(
+            value["executions"][0]["resourceRecovery"],
+            json!({"requestId":request.id,"role":role})
+        );
     }
     let hidden = f
         .domain
@@ -1172,6 +2101,613 @@ async fn pool_chat_status_reports_interruption_and_budget_block_without_cross_us
     }
     assert!(sql_query("SELECT count(*)=1 AS matched FROM hagency_agent_v1.management_shared_work WHERE id=$1 AND state='unknown'")
         .bind::<Text,_>(&work.id).get_result::<Check>(&mut db).await.unwrap().matched);
+    // A message blocked on usage has ended at once: the calls of this period
+    // cannot be accounted for, and a copy would be blocked the same way
+    // until the period turns.
+    let budget_blocked = event.event_id.clone();
+    event.event_id = "$usage_block_status".into();
+    f.domain
+        .route_shared_event(&f.policy, &event, now_ms(), &matrix.gateway)
+        .await
+        .unwrap();
+    let usage_offer = f
+        .domain
+        .poll_shared_demand(
+            &f.owner.p,
+            &f.policy,
+            serde_json::from_value(json!({})).unwrap(),
+        )
+        .await
+        .unwrap()
+        .demand
+        .unwrap();
+    assert_eq!(usage_offer.offer.event_id, event.event_id);
+    f.domain
+        .block_shared_demand(
+            &f.owner.p,
+            &usage_offer.offer.demand_id,
+            crate::management_shared_demand_types::SharedDemandBlockInput {
+                demand_digest: usage_offer.demand_digest,
+                expected_control_revision: usage_offer.offer.control_revision,
+                reason: "usage_unrepresentable".into(),
+                budget: None,
+                retries: false,
+                reoffers: false,
+            },
+        )
+        .await
+        .unwrap();
+    // It reads as cancelled, its cause as its end (Hagency Desktop
+    // 0.5.0-rc.19 reads the reason `usage_unrepresentable` as a wait).
+    let usage = |again: bool| json!(["cancelled", null, "usage_unrepresentable", again]);
+    assert_eq!(
+        status_of(&f, &request.room_id, &f.outsider.p, &event.event_id).await,
+        usage(false)
+    );
+    // Allowance is granted for the period a message arrived in. At the turn
+    // of the period the message blocked on allowance ends, not
+    // `budget_blocked` any more; no poll records this end, it is read. Its
+    // sender may send it, and the one blocked on usage, again once the Agent
+    // serves in the new period: once its pool's grant for that period is in
+    // place. Before that, its reservation's time is over.
+    //
+    // The status reads that end one claim window after the turn, so that a
+    // poll that read its clock before the turn has committed what it bound.
+    let turn = period_end(&mut db, &assignment.id, now_ms()).await;
+    let read_at = async |at: i64| {
+        f.domain.set_management_test_clock(at).await.unwrap();
+        let mut read = Vec::new();
+        for reader in [&f.outsider.p, &f.owner.p] {
+            for message in [&budget_blocked, &event.event_id] {
+                read.push(status_of(&f, &request.room_id, reader, message).await);
+            }
+        }
+        f.domain.reset_management_test_clock().await.unwrap();
+        read
+    };
+    let at_turn = async || read_at(turn + crate::identity::CLAIM_WINDOW_MS).await;
+    #[derive(QueryableByName)]
+    struct Ends {
+        #[diesel(sql_type=BigInt)]
+        expires_at_ms: i64,
+    }
+    let waits_until = sql_query("SELECT expires_at_ms FROM hagency_agent_v1.management_shared_intake WHERE assignment_id=$1 AND event_id=$2")
+        .bind::<Text, _>(&assignment.id)
+        .bind::<Text, _>(&budget_blocked)
+        .get_result::<Ends>(&mut db)
+        .await
+        .unwrap()
+        .expires_at_ms;
+    // Unless its own 24 hours ended before the turn (a day of 25 hours), it
+    // has not ended yet just before then: it reads as a wait, with no end.
+    if waits_until > turn {
+        let before = read_at(turn + crate::identity::CLAIM_WINDOW_MS - 1).await;
+        for waits in [&before[0], &before[2]] {
+            assert_eq!(waits[0], "blocked", "not ended yet: {waits}");
+            assert_eq!(waits[2], Value::Null, "not ended yet: {waits}");
+            assert_eq!(waits[3], false, "not ended yet: {waits}");
+        }
+        assert_eq!([&before[1], &before[3]], [&usage(false), &usage(false)]);
+    }
+    let expired = |again: bool| json!(["expired", "event_expired", "event_expired", again]);
+    assert_eq!(
+        at_turn().await,
+        [expired(false), usage(false), expired(false), usage(false)]
+    );
+    renew_pool_grant(&f, &request, turn).await;
+    assert_eq!(
+        at_turn().await,
+        [expired(true), usage(true), expired(false), usage(false)]
+    );
+    f.domain
+        .change_shared_run_control(
+            &f.outsider.p,
+            &f.policy,
+            &assignment.id,
+            intake_tests::change(
+                "pause_after_denial",
+                offered.offer.control_revision,
+                "paused",
+            ),
+            &matrix.gateway,
+        )
+        .await
+        .unwrap();
+    let refreshed = f
+        .domain
+        .pool_agent_request(&f.owner.p, &request.id)
+        .await
+        .unwrap();
+    assert!(refreshed.allowance_notice.is_none());
+}
+
+#[tokio::test]
+#[ignore = "requires dedicated PostgreSQL database via HAGENCY_AGENT_TEST_DATABASE_URL"]
+async fn pool_agent_is_fenced_by_a_revoked_owner_session_and_not_by_a_shorter_one() {
+    #[derive(QueryableByName)]
+    struct SavedState {
+        #[diesel(sql_type=Text)]
+        payload: String,
+    }
+    async fn intent(db: &mut AsyncPgConnection, request: &str) -> String {
+        sql_query("SELECT i.state AS payload FROM hagency_agent_v1.management_agent_intents i WHERE request_id=$1")
+            .bind::<Text, _>(request)
+            .get_result::<SavedState>(db)
+            .await
+            .unwrap()
+            .payload
+    }
+    let (f, request, _assignment, _matrix) = Box::pin(prepared_pool(false)).await;
+    let mut db = AsyncPgConnection::establish(&f.url).await.unwrap();
+    let before = intent(&mut db, &request.id).await;
+    assert_ne!(before, "fenced");
+    // An end that moves earlier and is still ahead: what a renewal under a
+    // lowered window, or with an older access token, used to write.
+    sql_query(
+        "UPDATE hagency_agent_v1.sessions SET valid_until_ms=valid_until_ms-60000 WHERE id=$1",
+    )
+    .bind::<Text, _>(&f.owner.p.session_id)
+    .execute(&mut db)
+    .await
+    .unwrap();
+    assert_eq!(intent(&mut db, &request.id).await, before);
+    // A row written again with nothing revoked.
+    sql_query("UPDATE hagency_agent_v1.sessions SET revoked=revoked WHERE id=$1")
+        .bind::<Text, _>(&f.owner.p.session_id)
+        .execute(&mut db)
+        .await
+        .unwrap();
+    assert_eq!(intent(&mut db, &request.id).await, before);
+    sql_query("UPDATE hagency_agent_v1.sessions SET revoked=true WHERE id=$1")
+        .bind::<Text, _>(&f.owner.p.session_id)
+        .execute(&mut db)
+        .await
+        .unwrap();
+    assert_eq!(intent(&mut db, &request.id).await, "fenced");
+    // The fence left a record: when, that a dependency did it, and which one
+    // was not as it should be.
+    let record = fence_record(&mut db, &request.id).await;
+    assert_eq!(record["cause"], "dependency");
+    assert_eq!(record["recent"], true);
+    assert_eq!(record["facts"]["sessionRevoked"], true);
+    assert_eq!(record["facts"]["deviceRevoked"], false);
+    assert_eq!(record["facts"]["ownerActive"], true);
+    // A reservation is fenced once, and so is its record.
+    sql_query(
+        "UPDATE hagency_agent_v1.management_agent_intents SET state='fenced' WHERE request_id=$1",
+    )
+    .bind::<Text, _>(&request.id)
+    .execute(&mut db)
+    .await
+    .unwrap();
+    assert_eq!(fence_record(&mut db, &request.id).await, record);
+}
+
+/// The same rule through the calls a person makes, not through the table:
+/// signing in on another computer, and signing out there, leave this
+/// computer's Agents alone, and signing out of this computer's session fences
+/// them.
+#[tokio::test]
+#[ignore = "requires dedicated PostgreSQL database via HAGENCY_AGENT_TEST_DATABASE_URL"]
+async fn pool_agent_is_fenced_by_signing_out_its_own_session_only() {
+    #[derive(QueryableByName)]
+    struct SavedState {
+        #[diesel(sql_type=Text)]
+        payload: String,
+    }
+    async fn intent(db: &mut AsyncPgConnection, request: &str) -> String {
+        sql_query("SELECT i.state AS payload FROM hagency_agent_v1.management_agent_intents i WHERE request_id=$1")
+            .bind::<Text, _>(request)
+            .get_result::<SavedState>(db)
+            .await
+            .unwrap()
+            .payload
+    }
+    let (f, request, _assignment, _matrix) = Box::pin(prepared_pool(false)).await;
+    let mut db = AsyncPgConnection::establish(&f.url).await.unwrap();
+    let before = intent(&mut db, &request.id).await;
+    assert_ne!(before, "fenced");
+    // The same person signs in on a second computer: a session and a device
+    // of their own.
+    let elsewhere = f
+        .auth
+        .sign_in(
+            Identity {
+                issuer: "https://example.test/auth/".into(),
+                subject: f.owner.p.subject.clone(),
+                mxid: f.owner.p.mxid.clone(),
+                client_id: "management-test".into(),
+                valid_until_ms: now_ms() + 1_000_000,
+            },
+            now_ms(),
+        )
+        .await
+        .unwrap();
+    f.auth
+        .register_device(
+            &elsewhere.token,
+            RegisterDevice {
+                installation_id: "second-computer".into(),
+                name: "Second computer".into(),
+            },
+            now_ms(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(intent(&mut db, &request.id).await, before);
+    // Signing out there revokes that session only.
+    f.auth.sign_out(&elsewhere.token).await.unwrap();
+    assert_eq!(intent(&mut db, &request.id).await, before);
+    // Signing out of the session this computer's device belongs to fences
+    // the Agents it executes, and says why.
+    f.auth.sign_out(&f.owner.session).await.unwrap();
+    assert_eq!(intent(&mut db, &request.id).await, "fenced");
+    let record = fence_record(&mut db, &request.id).await;
+    assert_eq!(record["cause"], "dependency");
+    assert_eq!(record["facts"]["sessionRevoked"], true);
+    assert_eq!(record["facts"]["deviceRevoked"], false);
+    // Signing out again changes nothing.
+    f.auth.sign_out(&f.owner.session).await.unwrap();
+    assert_eq!(fence_record(&mut db, &request.id).await, record);
+}
+
+/// The records of the fences of the processes of `assignment`, oldest first.
+async fn runtime_fence_records(
+    db: &mut AsyncPgConnection,
+    assignment: &str,
+) -> Vec<serde_json::Value> {
+    #[derive(QueryableByName)]
+    struct Saved {
+        #[diesel(sql_type=Text)]
+        payload: String,
+    }
+    sql_query(
+        "SELECT json_build_object('cause',f.cause,'facts',f.facts::jsonb)::text AS payload \
+         FROM hagency_agent_v1.management_shared_runtime_fences f \
+         JOIN hagency_agent_v1.management_shared_runtimes r ON r.id=f.runtime_id \
+         WHERE r.assignment_id=$1 ORDER BY f.fenced_at_ms,f.runtime_id",
+    )
+    .bind::<Text, _>(assignment)
+    .load::<Saved>(db)
+    .await
+    .unwrap()
+    .into_iter()
+    .map(|saved| serde_json::from_str(&saved.payload).unwrap())
+    .collect()
+}
+/// The record of the fence of `request`'s reservation, or null.
+async fn fence_record(db: &mut AsyncPgConnection, request: &str) -> serde_json::Value {
+    #[derive(QueryableByName)]
+    struct Saved {
+        #[diesel(sql_type=Text)]
+        payload: String,
+    }
+    let saved = sql_query(
+        "SELECT json_build_object('cause',f.cause,'facts',f.facts::jsonb,'at',f.fenced_at_ms,\
+         'recent',f.fenced_at_ms BETWEEN (extract(epoch from clock_timestamp())*1000)::bigint-60000 \
+         AND (extract(epoch from clock_timestamp())*1000)::bigint)::text AS payload \
+         FROM hagency_agent_v1.management_agent_fences f \
+         JOIN hagency_agent_v1.management_agent_intents i ON i.id=f.intent_id WHERE i.request_id=$1",
+    )
+    .bind::<Text, _>(request)
+    .load::<Saved>(db)
+    .await
+    .unwrap();
+    saved
+        .into_iter()
+        .next()
+        .map_or(serde_json::Value::Null, |saved| {
+            serde_json::from_str(&saved.payload).unwrap()
+        })
+}
+
+#[tokio::test]
+#[ignore = "requires dedicated PostgreSQL database via HAGENCY_AGENT_TEST_DATABASE_URL"]
+async fn a_fence_the_service_makes_is_recorded_as_its_own() {
+    let (f, request, _assignment, _matrix) = Box::pin(prepared_pool(false)).await;
+    let mut db = AsyncPgConnection::establish(&f.url).await.unwrap();
+    // No record before a fence.
+    assert!(fence_record(&mut db, &request.id).await.is_null());
+    // A name that an earlier statement left in the setting belongs to that
+    // statement, not to a later fence.
+    db.batch_execute(
+        "SELECT set_config('hagency.fence_source','request_cancelled@'||statement_timestamp(),false)",
+    )
+    .await
+    .unwrap();
+    // A statement of the service's own that names nothing, as a server from
+    // before migration 000158 makes its sweeps and its cancel.
+    sql_query("UPDATE hagency_agent_v1.management_agent_intents SET state='fenced' WHERE request_id=$1 AND state<>'fenced'")
+        .bind::<Text, _>(&request.id)
+        .execute(&mut db)
+        .await
+        .unwrap();
+    let record = fence_record(&mut db, &request.id).await;
+    assert_eq!(record["cause"], "service");
+    assert_eq!(record["recent"], true);
+    assert!(record["facts"]["source"].is_null());
+    // Nothing the reservation depends on had changed, and none of its times
+    // had ended.
+    assert_eq!(record["facts"]["sessionRevoked"], false);
+    assert_eq!(record["facts"]["sessionEnded"], false);
+    assert_eq!(record["facts"]["deviceRevoked"], false);
+    assert_eq!(record["facts"]["deviceGenerationChanged"], false);
+    assert_eq!(record["facts"]["startEnded"], false);
+    assert!(record["facts"]["requestState"].is_string());
+    assert!(record["facts"]["poolState"].is_string());
+    assert!(record["facts"]["reserveEndedMsAgo"].as_i64().unwrap() < 0);
+    assert!(record["facts"]["poolGrantEndedMsAgo"].as_i64().unwrap() < 0);
+    // Going back past the migration stops new records and keeps this one;
+    // going forward again puts the rules back over the kept records, and the
+    // rule of migration 000158 over the rule of this one.
+    let rules = async |db: &mut AsyncPgConnection| {
+        sql_query("SELECT count(*) AS count FROM pg_trigger WHERE NOT tgisinternal AND tgname IN('record_agent_fence','record_shared_runtime_fence')")
+            .get_result::<Count>(db)
+            .await
+            .unwrap()
+            .count
+    };
+    db.batch_execute(include_str!(
+        "../migrations/domain/2026-11-26-000156_agent_fence_record/down.sql"
+    ))
+    .await
+    .unwrap();
+    let back = (
+        rules(&mut db).await,
+        fence_record(&mut db, &request.id).await,
+    );
+    db.batch_execute(include_str!(
+        "../migrations/domain/2026-11-26-000156_agent_fence_record/up.sql"
+    ))
+    .await
+    .unwrap();
+    db.batch_execute(include_str!(
+        "../migrations/domain/2026-11-27-000158_agent_fence_source/up.sql"
+    ))
+    .await
+    .unwrap();
+    // And the rules of migrations 000160 and 000169 over both, as the tests
+    // after this one expect them.
+    db.batch_execute(FENCE_WARNINGS_UP).await.unwrap();
+    db.batch_execute(REOFFERS_UP).await.unwrap();
+    assert_eq!(back, (0, record.clone()));
+    assert_eq!(rules(&mut db).await, 2);
+    assert_eq!(fence_record(&mut db, &request.id).await, record);
+}
+
+const FENCE_WARNINGS_UP: &str =
+    include_str!("../migrations/domain/2026-11-28-000160_fence_record_failure_warning/up.sql");
+const FENCE_WARNINGS_DOWN: &str =
+    include_str!("../migrations/domain/2026-11-28-000160_fence_record_failure_warning/down.sql");
+// Migration 000169 re-creates the process's record rule, keeping its
+// warning; its up step can run again.
+const REOFFERS_UP: &str =
+    include_str!("../migrations/domain/2026-12-01-000169_unstarted_work_returns_to_queue/up.sql");
+const END_WAITS_UP: &str =
+    include_str!("../migrations/domain/2026-11-29-000162_end_waits_of_fenced_reservations/up.sql");
+const WORK_CAUSE_UP: &str =
+    include_str!("../migrations/domain/2026-11-30-000164_work_given_up_at_its_period/up.sql");
+/// Puts the rules of the later migrations back over the earlier ones a test
+/// ran again: 000162's record of a reservation's fence, 000169's of a
+/// process's, and 000164's rule for the records of work given up, which
+/// 000162 re-creates in its own form. Each test that runs an earlier
+/// migration again in the shared test database calls it last, as the tests
+/// after it expect the current rules, whichever tests run after it (the CI
+/// runs every fourth test in a database of its own). A test on a pool
+/// fixture has a database of its own and needs none. Each up step can run
+/// again.
+async fn later_rules(db: &mut AsyncPgConnection) {
+    for step in [END_WAITS_UP, REOFFERS_UP, WORK_CAUSE_UP] {
+        db.batch_execute(step).await.unwrap();
+    }
+}
+
+/// Fences `runtime` and the reservation of `request` in one transaction in
+/// which every insert of a fence record fails, and rolls it back. Returns
+/// whether both fences stood, how many records they left, and the warnings
+/// of the database. diesel-async drops those, so this uses a connection of
+/// its own.
+async fn fence_with_failing_records(
+    f: &Fixture,
+    runtime: &str,
+    request: &str,
+) -> (bool, i64, Vec<String>) {
+    let (owned, mut connection) = tokio_postgres::connect(&f.url, tokio_postgres::NoTls)
+        .await
+        .unwrap();
+    let (sent, mut received) = tokio::sync::mpsc::unbounded_channel();
+    let reader = tokio::spawn(async move {
+        while let Some(message) = std::future::poll_fn(|cx| connection.poll_message(cx)).await {
+            if let Ok(tokio_postgres::AsyncMessage::Notice(notice)) = message {
+                let _ = sent.send(format!("{} {}", notice.severity(), notice.message()));
+            }
+        }
+    });
+    owned
+        .batch_execute(
+            "BEGIN;\
+             ALTER TABLE hagency_agent_v1.management_shared_runtime_fences \
+              ADD CONSTRAINT refuse_records CHECK(false) NOT VALID;\
+             ALTER TABLE hagency_agent_v1.management_agent_fences \
+              ADD CONSTRAINT refuse_records CHECK(false) NOT VALID",
+        )
+        .await
+        .unwrap();
+    // Through a reference, so that the client's own `execute` is called and
+    // not diesel's, which takes its receiver by value.
+    let client = &owned;
+    client
+        .execute(
+            "UPDATE hagency_agent_v1.management_shared_runtimes \
+             SET permanent_fence=true,activity_until_ms=0 WHERE id=$1",
+            &[&runtime],
+        )
+        .await
+        .unwrap();
+    let fenced = client
+        .execute(
+            "UPDATE hagency_agent_v1.management_agent_intents SET state='fenced' \
+             WHERE request_id=$1 AND state<>'fenced'",
+            &[&request],
+        )
+        .await
+        .unwrap();
+    assert!(fenced > 0, "the reservation was not fenced before");
+    let row = client
+        .query_one(
+            "SELECT (SELECT permanent_fence FROM hagency_agent_v1.management_shared_runtimes WHERE id=$1) \
+              AND (SELECT bool_and(state='fenced') FROM hagency_agent_v1.management_agent_intents WHERE request_id=$2) AS stood,\
+             (SELECT count(*) FROM hagency_agent_v1.management_shared_runtime_fences WHERE runtime_id=$1)\
+             +(SELECT count(*) FROM hagency_agent_v1.management_agent_fences x \
+               JOIN hagency_agent_v1.management_agent_intents i ON i.id=x.intent_id WHERE i.request_id=$2) AS records",
+            &[&runtime, &request],
+        )
+        .await
+        .unwrap();
+    let (stood, records) = (row.get::<_, bool>("stood"), row.get::<_, i64>("records"));
+    client.batch_execute("ROLLBACK").await.unwrap();
+    drop(owned);
+    reader.await.unwrap();
+    let warnings = std::iter::from_fn(|| received.try_recv().ok()).collect();
+    (stood, records, warnings)
+}
+
+/// A fence record that cannot be written still never stands in the way of
+/// the fence, and it no longer goes without a trace: the database warns
+/// with the ids and the error's SQLSTATE, and nothing else.
+#[tokio::test]
+#[ignore = "requires dedicated PostgreSQL database via HAGENCY_AGENT_TEST_DATABASE_URL"]
+async fn a_fence_whose_record_fails_goes_ahead_with_a_warning() {
+    let (f, r, _admin, _a, _m) = Box::pin(prepared()).await;
+    let (d, _activity) = qualify(&f).await;
+    let runtime = &d.command.command_id;
+    let (stood, records, warnings) = fence_with_failing_records(&f, runtime, &r.id).await;
+    assert!(stood);
+    assert_eq!(records, 0);
+    // 23514 is check_violation, the refusal the test put on the records.
+    assert!(
+        warnings.contains(&format!(
+            "WARNING shared_runtime_fence_record_failed runtime={runtime} assignment={} sqlstate=23514",
+            d.command.assignment_id
+        )),
+        "{warnings:?}"
+    );
+    let reservation = format!(" request={} sqlstate=23514", r.id);
+    assert!(
+        warnings.iter().any(
+            |w| w.starts_with("WARNING agent_fence_record_failed intent=")
+                && w.ends_with(&reservation)
+        ),
+        "{warnings:?}"
+    );
+    for w in &warnings {
+        assert!(
+            w.starts_with("WARNING ") && w.ends_with(" sqlstate=23514"),
+            "{warnings:?}"
+        );
+    }
+    // Going back past migration 000160 drops the record again without a
+    // word, and the fences still stand; its up step runs again over it.
+    let mut db = AsyncPgConnection::establish(&f.url).await.unwrap();
+    db.batch_execute(FENCE_WARNINGS_DOWN).await.unwrap();
+    let back = fence_with_failing_records(&f, runtime, &r.id).await;
+    for _ in 0..2 {
+        db.batch_execute(FENCE_WARNINGS_UP).await.unwrap();
+    }
+    assert_eq!(back, (true, 0, Vec::new()));
+    let again = fence_with_failing_records(&f, runtime, &r.id).await;
+    assert_eq!(again, (true, 0, warnings.clone()));
+    // Migration 000169's rule over it, as the tests after this one expect
+    // it, warns the same way.
+    db.batch_execute(REOFFERS_UP).await.unwrap();
+    let current = fence_with_failing_records(&f, runtime, &r.id).await;
+    assert_eq!(current, (true, 0, warnings));
+    later_rules(&mut db).await;
+}
+
+/// Moves the end of `request`'s allocation five seconds into the past by the
+/// database's clock, as the end of its time does: its state stays `reserved`.
+async fn allocation_ended(db: &mut AsyncPgConnection, request: &str) {
+    sql_query("UPDATE hagency_agent_v1.management_allocations SET expires_at_ms=(extract(epoch from clock_timestamp())*1000)::bigint-5000 WHERE id=(SELECT allocation_id FROM hagency_agent_v1.management_agent_requests WHERE id=$1)")
+        .bind::<Text, _>(request)
+        .execute(db)
+        .await
+        .unwrap();
+}
+
+/// A reservation whose time is over reads as healthy by the states of what it
+/// stands on, because an allocation keeps its state when its time runs out.
+/// Its record names the part of the service that fenced it, and says which
+/// of its times had ended.
+#[tokio::test]
+#[ignore = "requires dedicated PostgreSQL database via HAGENCY_AGENT_TEST_DATABASE_URL"]
+async fn a_fence_for_a_time_that_is_over_names_its_source_and_that_time() {
+    let (f, r, _, a) = prepared_matrix().await;
+    let m = matrix_fixture(&f, &r).await;
+    let mut db = AsyncPgConnection::establish(&f.url).await.unwrap();
+    allocation_ended(&mut db, &r.id).await;
+    // The Matrix readiness check, with no sweep before it.
+    f.domain
+        .reconcile_managed_agent_matrix(&a.id, &m.gateway, &m.matrix, Some(&f.policy))
+        .await
+        .unwrap();
+    let record = fence_record(&mut db, &r.id).await;
+    assert_eq!(record["cause"], "service");
+    assert_eq!(record["facts"]["source"], "matrix_readiness");
+    assert_eq!(record["facts"]["requestState"], "approved_waiting_executor");
+    assert_eq!(record["facts"]["allocationState"], "reserved");
+    assert_eq!(record["facts"]["grantState"], "active");
+    let ago = |name: &str| record["facts"][name].as_i64().unwrap();
+    assert!((5_000..65_000).contains(&ago("allocationEndedMsAgo")));
+    assert!(ago("reserveEndedMsAgo") < 0);
+    assert!(ago("grantEndedMsAgo") < 0);
+    // A project Agent has no pool grant.
+    assert!(record["facts"]["poolGrantEndedMsAgo"].is_null());
+    // Going back past migration 000158 keeps the record and puts back the
+    // earlier rule, which reads no name; its up step runs again over it.
+    let names = async |db: &mut AsyncPgConnection| {
+        sql_query("SELECT pg_get_functiondef('hagency_agent_v1.record_agent_fence()'::regprocedure) LIKE '%hagency.fence_source%' AS matched")
+            .get_result::<Check>(db)
+            .await
+            .unwrap()
+            .matched
+    };
+    db.batch_execute(include_str!(
+        "../migrations/domain/2026-11-27-000158_agent_fence_source/down.sql"
+    ))
+    .await
+    .unwrap();
+    assert!(!names(&mut db).await);
+    assert_eq!(fence_record(&mut db, &r.id).await, record);
+    for _ in 0..2 {
+        db.batch_execute(include_str!(
+            "../migrations/domain/2026-11-27-000158_agent_fence_source/up.sql"
+        ))
+        .await
+        .unwrap();
+    }
+    db.batch_execute(FENCE_WARNINGS_UP).await.unwrap();
+    assert!(names(&mut db).await);
+    assert_eq!(fence_record(&mut db, &r.id).await, record);
+    later_rules(&mut db).await;
+}
+
+/// The same end, found by the sweep that runs on each call of the computer
+/// that holds the reservation: the record names the sweep.
+#[tokio::test]
+#[ignore = "requires dedicated PostgreSQL database via HAGENCY_AGENT_TEST_DATABASE_URL"]
+async fn a_fence_by_the_sweep_names_the_sweep() {
+    let (f, r, _, _) = prepared_matrix().await;
+    let mut db = AsyncPgConnection::establish(&f.url).await.unwrap();
+    allocation_ended(&mut db, &r.id).await;
+    f.domain
+        .poll_managed_agent_executor(&f.owner.p, &f.policy, ExecutorPollInput::default())
+        .await
+        .unwrap();
+    let record = fence_record(&mut db, &r.id).await;
+    assert_eq!(record["cause"], "service");
+    assert_eq!(record["facts"]["source"], "project_sweep");
+    assert!(record["facts"]["allocationEndedMsAgo"].as_i64().unwrap() >= 5_000);
 }
 
 #[tokio::test]
@@ -1184,15 +2720,10 @@ async fn pool_agent_expired_owner_session_waits_without_revoking_reserved_agent(
     }
     let (f, request, assignment, matrix) = Box::pin(prepared_pool(false)).await;
     let mut db = AsyncPgConnection::establish(&f.url).await.unwrap();
-    // Arrange natural expiry without the separate explicit-shortening/revocation trigger.
-    db.batch_execute("ALTER TABLE hagency_agent_v1.sessions DISABLE TRIGGER USER")
-        .await
-        .unwrap();
+    // A session that ran out fences nothing, however its end came to be in
+    // the past: only a revocation does.
     sql_query("UPDATE hagency_agent_v1.sessions SET valid_until_ms=(extract(epoch from clock_timestamp())*1000)::bigint-1 WHERE id=$1")
         .bind::<Text,_>(&f.owner.p.session_id).execute(&mut db).await.unwrap();
-    db.batch_execute("ALTER TABLE hagency_agent_v1.sessions ENABLE TRIGGER USER")
-        .await
-        .unwrap();
     f.domain
         .reconcile_managed_agent_matrix(
             &assignment.id,
@@ -1454,6 +2985,7 @@ async fn pool_private_chat_without_mentions_retains_promotes_and_resumes_only_ap
                 expected_control_revision: demand.offer.control_revision,
                 start: attempts::start(&runtime, &stopped),
                 retry: None,
+                reoffers: false,
             },
             &matrix.gateway,
         )
@@ -1495,6 +3027,15 @@ async fn pool_private_chat_without_mentions_retains_promotes_and_resumes_only_ap
         )
         .await
         .unwrap();
+    // A Stop ends the process while its lease still has time, and the record
+    // says so: a rule of the database fenced it, the Agent was paused, and
+    // the message it had been given never began.
+    let fences = runtime_fence_records(&mut db, &assignment.id).await;
+    let last = fences.last().expect("the Stop fenced a process");
+    assert_eq!(last["cause"], "dependency", "{fences:?}");
+    assert_eq!(last["facts"]["controlMode"], "paused");
+    assert!(last["facts"]["leaseEndedMsAgo"].as_i64().unwrap() < 0);
+    assert_eq!(last["facts"]["workNeverStarted"], 1);
     event.event_id = "$plain_pool_paused".into();
     f.domain
         .route_shared_event(&f.policy, &event, received(&mut db).await, &matrix.gateway)
@@ -1590,7 +3131,7 @@ async fn pool_schema_upgrade_preserves_existing_capacity_and_rolls_back_atomical
     db.batch_execute(include_str!("management_pool_agents_remove_test.sql"))
         .await
         .unwrap();
-    db.batch_execute("ALTER TABLE hagency_agent_v1.management_deployment DROP CONSTRAINT management_deployment_version_check;UPDATE hagency_agent_v1.management_deployment SET version=23;ALTER TABLE hagency_agent_v1.management_deployment ADD CONSTRAINT management_deployment_version_check CHECK(version=23);CREATE INDEX pool_agent_room_unique ON hagency_agent_v1.management_requests(id)").await.unwrap();
+    db.batch_execute("ALTER TABLE hagency_agent_v1.management_deployment DROP CONSTRAINT management_deployment_version_check;DROP TABLE IF EXISTS public.__diesel_schema_migrations; UPDATE hagency_agent_v1.management_deployment SET version=23;ALTER TABLE hagency_agent_v1.management_deployment ADD CONSTRAINT management_deployment_version_check CHECK(version=23);CREATE INDEX pool_agent_room_unique ON hagency_agent_v1.management_requests(id)").await.unwrap();
     assert!(
         DomainStore::open(&f.url, "example.test", "_hagency_test_")
             .await
@@ -1643,7 +3184,7 @@ pub(super) async fn remove_migration(db: &mut AsyncPgConnection) {
     db.batch_execute("DROP TABLE IF EXISTS hagency_agent_v1.management_shared_demand_retry_starts,hagency_agent_v1.management_shared_demand_retries;DROP FUNCTION IF EXISTS hagency_agent_v1.validate_shared_demand_retry()").await.unwrap();
     work::remove_migration(db).await;
 
-    db.batch_execute("DROP TRIGGER fence_shared_runtime ON hagency_agent_v1.management_shared_assignments;DROP TRIGGER exclude_shared_runtime_v1 ON hagency_agent_v1.management_agent_runtime_commands;DROP TABLE hagency_agent_v1.management_shared_activity_renewals,hagency_agent_v1.management_shared_process_receipts,hagency_agent_v1.management_shared_runtimes;DROP FUNCTION hagency_agent_v1.fence_shared_runtime(),hagency_agent_v1.exclude_shared_runtime_v1(),hagency_agent_v1.retain_shared_runtime(),hagency_agent_v1.validate_shared_runtime();ALTER TABLE hagency_agent_v1.management_deployment DROP CONSTRAINT management_deployment_version_check;UPDATE hagency_agent_v1.management_deployment SET version=11;ALTER TABLE hagency_agent_v1.management_deployment ADD CONSTRAINT management_deployment_version_check CHECK(version=11)").await.unwrap();
+    db.batch_execute("DROP TRIGGER fence_shared_runtime ON hagency_agent_v1.management_shared_assignments;DROP TRIGGER exclude_shared_runtime_v1 ON hagency_agent_v1.management_agent_runtime_commands;DROP TABLE hagency_agent_v1.management_shared_activity_renewals,hagency_agent_v1.management_shared_process_receipts,hagency_agent_v1.management_shared_runtimes;DROP FUNCTION hagency_agent_v1.fence_shared_runtime(),hagency_agent_v1.exclude_shared_runtime_v1(),hagency_agent_v1.retain_shared_runtime(),hagency_agent_v1.validate_shared_runtime();ALTER TABLE hagency_agent_v1.management_deployment DROP CONSTRAINT management_deployment_version_check;DROP TABLE IF EXISTS public.__diesel_schema_migrations; UPDATE hagency_agent_v1.management_deployment SET version=11;ALTER TABLE hagency_agent_v1.management_deployment ADD CONSTRAINT management_deployment_version_check CHECK(version=11)").await.unwrap();
 }
 async fn prepared() -> (
     Fixture,
@@ -2001,6 +3542,15 @@ async fn shared_runtime_receipt_and_renewal_replay_never_extend_or_reuse_old_aut
     let cleanup = shared_poll(&f).await;
     assert!(cleanup.cleanup_allowed);
     assert!(!cleanup.execution_allowed);
+    // The fence says what ended the process: the service found its lease
+    // over, and by how long.
+    let fences = runtime_fence_records(&mut db, &d.command.assignment_id).await;
+    assert_eq!(fences.len(), 1, "{fences:?}");
+    assert_eq!(fences[0]["cause"], "service");
+    assert_eq!(fences[0]["facts"]["stateBefore"], "qualified");
+    assert_eq!(fences[0]["facts"]["stopped"], false);
+    assert!(fences[0]["facts"]["leaseEndedMsAgo"].as_i64().unwrap() > 0);
+    assert!(fences[0]["facts"]["startWindowEndedMsAgo"].is_null());
 }
 #[tokio::test]
 #[ignore = "requires dedicated PostgreSQL database via HAGENCY_AGENT_TEST_DATABASE_URL"]
@@ -2563,7 +4113,7 @@ async fn shared_runtime_discovery_rotates_three_agents_without_polling_healthy_p
 #[ignore = "requires dedicated PostgreSQL database via HAGENCY_AGENT_TEST_DATABASE_URL"]
 async fn pool_owner_direct_funding_is_atomic_idempotent_and_owner_only() {
     use crate::management_agent_budget_types::*;
-    let (mut f, request, _, _) = Box::pin(prepared_pool(true)).await;
+    let (mut f, request, ..) = Box::pin(prepared_pool(true)).await;
     f.policy = f.policy.with_agent_budget_deltas(true);
     let b = f
         .domain
@@ -2730,12 +4280,9 @@ async fn encrypted_pool_intake_requires_assigned_executor_before_any_model_work(
     let (f, request, assignment, matrix) = Box::pin(prepared_pool(true)).await;
     matrix.states.lock().unwrap().get_mut(&request.room_id).unwrap().push(json!({"type":"m.room.encryption","state_key":"","content":{"algorithm":"m.megolm.v1.aes-sha2"}}));
     let mut db = AsyncPgConnection::establish(&f.url).await.unwrap();
-    let received =
-        sql_query("SELECT (extract(epoch from clock_timestamp())*1000)::bigint AS count")
-            .get_result::<Count>(&mut db)
-            .await
-            .unwrap()
-            .count;
+    // Encrypted ingress is stamped by the host clock, not PostgreSQL's rounded
+    // millisecond clock, which can be one millisecond ahead of the source clock.
+    let received = crate::api::now_ms();
     let event = crate::transport::RoutedEvent {
         event_id: "$encrypted_pool".into(),
         room_id: request.room_id.clone(),
@@ -3278,4 +4825,95 @@ fn shared_octos_root_has_a_distinct_closed_policy() {
         allocation_digest(&original).unwrap(),
         fixture["commandDigest"]
     );
+}
+
+#[tokio::test]
+#[ignore = "requires dedicated PostgreSQL database via HAGENCY_AGENT_TEST_DATABASE_URL"]
+async fn direct_pool_qualification_and_stop_are_delivered_after_a_command_cursor() {
+    let (mut f, request, assignment, _matrix) = Box::pin(prepared_pool(false)).await;
+    f.policy = f.policy.with_agent_runtime_provisioning(true);
+    let d = f
+        .domain
+        .poll_managed_runtime(&f.owner.p, &f.policy, ExecutorPollInput::default())
+        .await
+        .unwrap()
+        .expect("direct pool can qualify without a Project");
+    assert_eq!(d.command.original().assignment_id, assignment.id);
+    super::submit_runtime(&f, &d, super::result(&d, "qualified", 200))
+        .await
+        .unwrap();
+    let current = f
+        .domain
+        .pool_agent_request(&f.outsider.p, &request.id)
+        .await
+        .unwrap();
+    f.domain
+        .stop_pool_agent(
+            &f.outsider.p,
+            &request.id,
+            crate::management_types::RevokeInput {
+                command_id: "stop_pool_qualification".into(),
+                expected_revision: current.revision,
+            },
+        )
+        .await
+        .unwrap();
+    let stop = f
+        .domain
+        .poll_managed_runtime(
+            &f.owner.p,
+            &f.policy,
+            ExecutorPollInput {
+                after: Some(d.command.id().into()),
+            },
+        )
+        .await
+        .unwrap()
+        .expect("command cursor must not hide assignment stop");
+    assert!(matches!(
+        stop.command,
+        crate::management_agent_runtime_types::ManagedRuntimeCommand::Stop(_)
+    ));
+    assert_eq!(stop.command.original().assignment_id, assignment.id);
+}
+
+#[tokio::test]
+#[ignore = "requires dedicated PostgreSQL database via HAGENCY_AGENT_TEST_DATABASE_URL"]
+async fn shared_device_login_releases_only_slot_and_rechecks_after_revocation() {
+    use crate::Error;
+    let (mut f, _, assignment, _) = Box::pin(prepared_pool(true)).await;
+    let pool = f.domain.use_single_slot_pool(&f.url);
+    let server = crate::transport::LoginServer::new().await;
+    let input = || serde_json::from_value(json!({"assignmentId":assignment.id})).unwrap();
+    let mut login = Box::pin(
+        f.domain
+            .shared_crypto_device(&f.owner.p, input(), &server.matrix),
+    );
+    tokio::select! {
+        _ = server.wait_login() => (),
+        result = &mut login => panic!("login did not reach Matrix: {result:?}"),
+    }
+    assert_eq!(pool.status().available, 1);
+    assert!(matches!(
+        f.domain
+            .shared_crypto_device(&f.owner.p, input(), &server.matrix)
+            .await,
+        Err(Error::Conflict("matrix_device_issuance_pending"))
+    ));
+    let mut other = AsyncPgConnection::establish(&f.url).await.unwrap();
+    sql_query("UPDATE hagency_agent_v1.devices SET revoked=true WHERE id=$1")
+        .bind::<Text, _>(f.owner.p.device_id.as_deref().unwrap())
+        .execute(&mut other)
+        .await
+        .unwrap();
+    server.resume.notify_one();
+    assert!(matches!(login.await, Err(Error::Unauthorized(_))));
+    #[derive(QueryableByName)]
+    struct Retired {
+        #[diesel(sql_type=Bool)]
+        matched: bool,
+    }
+    let retired = sql_query("SELECT EXISTS(SELECT 1 FROM hagency_agent_v1.executor_matrix_devices WHERE scope_id=$1 AND kind='shared' AND revoked AND retiring AND issuance_nonce IS NULL) AS matched")
+        .bind::<Text,_>(&assignment.id).get_result::<Retired>(&mut other).await.unwrap();
+    assert!(retired.matched);
 }

@@ -67,6 +67,53 @@ async fn clock(db: &mut AsyncPgConnection) -> Result<i64> {
             .now,
     )
 }
+/// The end of an activity lease issued now to this session's device.
+///
+/// An activity lease is what a host holds for a process that exists. Losing
+/// it cannot be made good: the run becomes unknown. So it lasts as long as
+/// the authorization the host holds, the window its session was granted,
+/// once its client says it follows that window, and never past the proof the
+/// session holds. Everything else a host is issued for pooled work is an
+/// offer, which is made again when it runs out (a command's start window, a
+/// ticket, a delivery lease), and keeps thirty seconds.
+///
+/// `held` is the end of the lease being renewed, or zero. A session that
+/// follows a window is never given an end before the one it holds: its
+/// window may have been made shorter since, down to thirty seconds, and
+/// lowering a window shortens nothing that was already given. A session
+/// that follows none is an older client, which checks each end against
+/// thirty seconds and would refuse a longer one: it gets thirty seconds
+/// from now as it always did, also when that is before the end it holds.
+async fn activity_until(
+    db: &mut AsyncPgConnection,
+    p: &Principal,
+    now: i64,
+    held: i64,
+) -> Result<i64> {
+    Ok(sql_query(
+        "SELECT least(valid_until_ms,CASE WHEN activity_window_ms IS NULL \
+         THEN $2+$3 ELSE greatest($2+activity_window_ms,$4) END) AS now \
+         FROM hagency_agent_v1.sessions WHERE id=$1",
+    )
+    .bind::<Text, _>(&p.session_id)
+    .bind::<BigInt, _>(now)
+    .bind::<BigInt, _>(crate::identity::DEFAULT_AUTHORIZATION_WINDOW_MS)
+    .bind::<BigInt, _>(held)
+    .get_result::<Clock>(db)
+    .await?
+    .now)
+}
+/// The start of a statement that fences Agent reservations. It names the part
+/// of the service that fences, `source`, for the record of each reservation
+/// the statement fences (migration `2026-11-27-000158`), and for no later
+/// statement: the statement reads it as `... SET state='fenced' FROM
+/// fence_source WHERE ...`.
+fn fence_source(source: &str) -> String {
+    debug_assert!(source.bytes().all(|b| b.is_ascii_lowercase() || b == b'_'));
+    format!(
+        "WITH fence_source AS (SELECT set_config('hagency.fence_source','{source}@'||statement_timestamp(),true)) "
+    )
+}
 fn wire<T: Serialize>(value: &T) -> Result<String> {
     wire_with_limit(value, MAX_BYTES)
 }
@@ -133,7 +180,7 @@ async fn contribution(db: &mut AsyncPgConnection, id: &str) -> Result<(String, C
 fn visible(p: &Principal, policy: &ManagementPolicy, owner: &str, c: &Contribution) -> bool {
     p.user_id == owner
         || p.mxid == c.coordinator_mxid
-        || (c.state != "draft" && p.mxid == policy.administrator())
+        || (c.state != "draft" && policy.can_administer(p))
 }
 fn project_request(
     mut r: ManagementRequest,
@@ -144,8 +191,7 @@ fn project_request(
     if r.state == "pending" && r.expires_at_ms <= now {
         r.state = "expired".into();
     }
-    r.can_decide =
-        r.state == "pending" && r.approver_mxid == p.mxid && p.mxid == policy.administrator();
+    r.can_decide = r.state == "pending" && policy.can_review(p, &r.approver_mxid);
     r
 }
 async fn request(
@@ -230,8 +276,7 @@ impl DomainStore {
     /// the response observation so finite native leases do not gain or lose
     /// time through process/DB clock skew or different millisecond rounding.
     pub(crate) async fn management_observed_at_ms(&self) -> Result<i64> {
-        let mut db = self.db.lock().await?;
-        clock(&mut db).await
+        self.db.transaction(async |db| clock(db).await).await
     }
 
     /// Read an earlier result from this same owner/installation under fresh
@@ -256,8 +301,7 @@ impl DomainStore {
             return Err(Error::Invalid("invalid_management_operation"));
         }
         let (executor, _) = device(p)?;
-        let mut db = self.db.lock().await?;
-        (*db).transaction::<_,Error,_>(async |db: &mut AsyncPgConnection| {
+        self.db.write_transaction(async |db: &mut AsyncPgConnection| {
             Self::authorize(db,p,crate::api::now_ms()).await?;
             let rows=sql_query("SELECT operation,digest,result FROM hagency_agent_v1.management_commands WHERE actor_user_id=$1 AND device_id=$2 AND command_id=$3 ORDER BY device_generation LIMIT 2")
                 .bind::<Text,_>(&p.user_id).bind::<Text,_>(executor).bind::<Text,_>(command).load::<Receipt>(db).await?;
@@ -287,8 +331,7 @@ impl DomainStore {
             return Err(Error::Invalid("invalid_connection_verification"));
         }
         let payload_digest = digest(id, &input)?;
-        let mut db = self.db.lock().await?;
-        (*db).transaction::<_,Error,_>(async |db:&mut AsyncPgConnection| {
+        self.db.write_transaction(async |db:&mut AsyncPgConnection| {
             Self::authorize(db,p,crate::api::now_ms()).await?;
             let now=clock(db).await?;
             let (owner,c)=contribution(db,id).await?;
@@ -304,7 +347,7 @@ impl DomainStore {
             sql_query("UPDATE hagency_agent_v1.management_requests SET revision=revision+1 WHERE id=$1")
                 .bind::<Text,_>(&c.request_id).execute(db).await?;
             let result=admission(db,id,p,policy,now).await?;
-            notify(db,&result.request,[policy.administrator().to_owned(),c.coordinator_mxid],now).await?;
+            notify(db,&result.request,policy.administrator_recipients().chain([c.coordinator_mxid]),now).await?;
             Self::audit(db,p,"contribution.resume",id,now).await?;
             receipt(db,p,&input.command_id,"contribution.resume",&payload_digest,&result).await?;
             Ok(result)
@@ -333,8 +376,7 @@ impl DomainStore {
             return Err(Error::Invalid("invalid_connection_verification"));
         }
         let payload_digest = digest(id, &input)?;
-        let mut db = self.db.lock().await?;
-        (*db).transaction::<_,Error,_>(async |db: &mut AsyncPgConnection| {
+        self.db.write_transaction(async |db: &mut AsyncPgConnection| {
             Self::authorize(db,p,crate::api::now_ms()).await?;
             let now=clock(db).await?;
             let (owner,c)=contribution(db,id).await?;
@@ -373,9 +415,16 @@ impl DomainStore {
             return Err(Error::Unavailable("pool_publication_first_unavailable"));
         }
         let (executor, generation) = device(p)?;
-        let payload_digest = digest("", &input)?;
-        let mut db = self.db.lock().await?;
-        (*db).transaction::<_,Error,_>(async |db: &mut AsyncPgConnection| {
+        // The account key is left out, so a command first sent without it
+        // replays the same receipt when it is sent again with it.
+        let payload_digest = digest(
+            "",
+            &ContributionInput {
+                account_key: None,
+                ..input.clone()
+            },
+        )?;
+        self.db.write_transaction(async |db: &mut AsyncPgConnection| {
             Self::authorize(db,p,crate::api::now_ms()).await?;
             let now=clock(db).await?;
             if let Some(r)=replay(db,p,&input.command_id,"contribution.create",&payload_digest).await? { return Ok(r); }
@@ -385,14 +434,23 @@ impl DomainStore {
             let duplicate=sql_query("SELECT EXISTS(SELECT 1 FROM hagency_agent_v1.management_contributions WHERE owner_user_id=$1 AND executor_device_id=$2 AND resource_id=$3 AND ledger_replaced_epoch IS NULL) AS matched")
                 .bind::<Text,_>(&p.user_id).bind::<Text,_>(executor).bind::<Text,_>(&input.resource_id).get_result::<Flag>(db).await?.matched;
             if duplicate { return Err(Error::Conflict("contribution_already_exists")); }
+            // The pools of one provider account of an owner are offered from
+            // one device. A pool offered from another device holds the account
+            // there until it is withdrawn or rejected, its admission request
+            // expires, its device is revoked or its ledger is replaced.
+            if let Some(account)=&input.account_key {
+                let elsewhere=sql_query("SELECT EXISTS(SELECT 1 FROM hagency_agent_v1.management_contributions c JOIN hagency_agent_v1.management_requests r ON r.id=c.request_id JOIN hagency_agent_v1.devices d ON d.id=c.executor_device_id AND d.user_id=c.owner_user_id WHERE c.owner_user_id=$1 AND c.account_key=$2 AND c.executor_device_id<>$3 AND c.ledger_replaced_epoch IS NULL AND c.state IN ('draft','pending_admission','admitted') AND NOT (r.state='pending' AND r.expires_at_ms<=$4) AND NOT d.revoked) AS matched")
+                    .bind::<Text,_>(&p.user_id).bind::<Text,_>(account).bind::<Text,_>(executor).bind::<BigInt,_>(now).get_result::<Flag>(db).await?.matched;
+                if elsewhere { return Err(Error::Conflict("contribution_account_on_another_device")); }
+            }
             let id=format!("con_{}",entity_id()?); let request_id=format!("req_{}",entity_id()?);
-            let runtime=match input.runtime { Runtime::Codex=>"codex",Runtime::Claude=>"claude",Runtime::Octos=>"octos" };
-            sql_query("INSERT INTO hagency_agent_v1.management_contributions(id,owner_user_id,executor_device_id,executor_generation,resource_id,resource_revision,label,runtime,capabilities,coordinator_mxid,state,request_id,created_at_ms,updated_at_ms,publication_first) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$13,$11,$12,$12,$14)")
-                .bind::<Text,_>(&id).bind::<Text,_>(&p.user_id).bind::<Text,_>(executor).bind::<BigInt,_>(generation).bind::<Text,_>(&input.resource_id).bind::<Text,_>(&input.resource_revision).bind::<Text,_>(&input.label).bind::<Text,_>(runtime).bind::<Text,_>(encode(&input.capabilities)?).bind::<Text,_>(&input.coordinator_mxid).bind::<Text,_>(&request_id).bind::<BigInt,_>(now).bind::<Text,_>(if input.publication_first {"draft"} else {"pending_admission"}).bind::<Bool,_>(input.publication_first).execute(db).await?;
+            let runtime=match input.runtime { Runtime::Codex=>"codex",Runtime::Claude=>"claude",Runtime::Octos=>"octos",Runtime::Antigravity=>"antigravity" };
+            sql_query("INSERT INTO hagency_agent_v1.management_contributions(id,owner_user_id,executor_device_id,executor_generation,resource_id,resource_revision,label,runtime,capabilities,coordinator_mxid,state,request_id,created_at_ms,updated_at_ms,publication_first,account_key) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$13,$11,$12,$12,$14,$15)")
+                .bind::<Text,_>(&id).bind::<Text,_>(&p.user_id).bind::<Text,_>(executor).bind::<BigInt,_>(generation).bind::<Text,_>(&input.resource_id).bind::<Text,_>(&input.resource_revision).bind::<Text,_>(&input.label).bind::<Text,_>(runtime).bind::<Text,_>(encode(&input.capabilities)?).bind::<Text,_>(&input.coordinator_mxid).bind::<Text,_>(&request_id).bind::<BigInt,_>(now).bind::<Text,_>(if input.publication_first {"draft"} else {"pending_admission"}).bind::<Bool,_>(input.publication_first).bind::<Nullable<Text>,_>(input.account_key.as_deref()).execute(db).await?;
             sql_query("INSERT INTO hagency_agent_v1.management_requests(id,kind,contribution_id,requester_user_id,approver_mxid,state,created_at_ms,expires_at_ms) VALUES($1,'resource_admission',$2,$3,$4,$7,$5,$6)")
-                .bind::<Text,_>(&request_id).bind::<Text,_>(&id).bind::<Text,_>(&p.user_id).bind::<Text,_>(policy.administrator()).bind::<BigInt,_>(now).bind::<BigInt,_>(now+TTL).bind::<Text,_>(if input.publication_first {"draft"} else {"pending"}).execute(db).await?;
+                .bind::<Text,_>(&request_id).bind::<Text,_>(&id).bind::<Text,_>(&p.user_id).bind::<Text,_>(policy.assigned_administrator()).bind::<BigInt,_>(now).bind::<BigInt,_>(now+TTL).bind::<Text,_>(if input.publication_first {"draft"} else {"pending"}).execute(db).await?;
             let result=admission(db,&id,p,policy,now).await?;
-            if !input.publication_first { notify(db,&result.request,[policy.administrator().to_owned()],now).await?; }
+            if !input.publication_first { notify(db,&result.request,policy.administrator_recipients(),now).await?; }
             Self::audit(db,p,"contribution.create",&id,now).await?;
             receipt(db,p,&input.command_id,"contribution.create",&payload_digest,&result).await?;
             Ok(result)
@@ -408,12 +466,11 @@ impl DomainStore {
         if query.needs_my_action {
             return Err(Error::Invalid("invalid_contribution_filter"));
         }
-        let mut db = self.db.lock().await?;
-        (*db).transaction::<_,Error,_>(async |db:&mut AsyncPgConnection| {
+        self.db.write_transaction(async |db:&mut AsyncPgConnection| {
             Self::authorize(db,p,crate::api::now_ms()).await?;
             let now=clock(db).await?;
-            let rows=sql_query(format!("{CONTRIBUTIONS} WHERE (c.owner_user_id=$1 OR c.coordinator_mxid=$2 OR $2=$3 AND c.state<>'draft') AND c.id>$4 ORDER BY c.id LIMIT $5"))
-                .bind::<Text,_>(&p.user_id).bind::<Text,_>(&p.mxid).bind::<Text,_>(policy.administrator()).bind::<Text,_>(query.after.as_deref().unwrap_or("")).bind::<BigInt,_>(MAX_PAGE+1).load::<ContributionRow>(db).await?;
+            let rows=sql_query(format!("{CONTRIBUTIONS} WHERE (c.owner_user_id=$1 OR c.coordinator_mxid=$2 OR $3 AND c.state<>'draft') AND c.id>$4 ORDER BY c.id LIMIT $5"))
+                .bind::<Text,_>(&p.user_id).bind::<Text,_>(&p.mxid).bind::<Bool,_>(policy.can_administer(p)).bind::<Text,_>(query.after.as_deref().unwrap_or("")).bind::<BigInt,_>(MAX_PAGE+1).load::<ContributionRow>(db).await?;
             let more=rows.len()>MAX_PAGE as usize;
             let items=rows.into_iter().take(MAX_PAGE as usize).map(|row|decode(&row.payload)).collect::<Result<Vec<Contribution>>>()?;
             let next_after=if more {items.last().map(|v|v.id.clone())}else{None};
@@ -427,9 +484,8 @@ impl DomainStore {
         id: &str,
     ) -> Result<Admission> {
         key(id)?;
-        let mut db = self.db.lock().await?;
-        (*db)
-            .transaction::<_, Error, _>(async |db: &mut AsyncPgConnection| {
+        self.db
+            .write_transaction(async |db: &mut AsyncPgConnection| {
                 Self::authorize(db, p, crate::api::now_ms()).await?;
                 let now = clock(db).await?;
                 admission(db, id, p, policy, now).await
@@ -443,9 +499,8 @@ impl DomainStore {
         id: &str,
     ) -> Result<ManagementRequest> {
         key(id)?;
-        let mut db = self.db.lock().await?;
-        (*db)
-            .transaction::<_, Error, _>(async |db: &mut AsyncPgConnection| {
+        self.db
+            .write_transaction(async |db: &mut AsyncPgConnection| {
                 Self::authorize(db, p, crate::api::now_ms()).await?;
                 let now = clock(db).await?;
                 request(db, id, p, policy, now).await
@@ -459,24 +514,65 @@ impl DomainStore {
         query: ManagementQuery,
     ) -> Result<ManagementPage<ManagementRequest>> {
         query.validate()?;
-        let mut db = self.db.lock().await?;
-        (*db).transaction::<_,Error,_>(async |db:&mut AsyncPgConnection| {
-            Self::authorize(db,p,crate::api::now_ms()).await?;
-            let now=clock(db).await?;
-            let rows=sql_query(format!("{REQUESTS} JOIN hagency_agent_v1.management_contributions c ON c.id=r.contribution_id WHERE (r.requester_user_id=$1 OR c.owner_user_id=$1 OR c.coordinator_mxid=$2 OR r.approver_mxid=$2 AND ($2=$3 OR $9 AND r.kind='project_allocation') OR $9 AND r.kind='project_allocation' AND $2=$3 OR EXISTS(SELECT 1 FROM hagency_agent_v1.management_project_authorities pa WHERE pa.plan_id=r.project_id AND pa.administrator_user_id=$1)) AND (c.state<>'draft' OR c.owner_user_id=$1) AND (NOT $4 OR r.approver_mxid=$2 AND ($2=$3 OR $9 AND r.kind='project_allocation') AND r.state='pending' AND r.expires_at_ms>$5 AND (r.kind='resource_admission' OR c.state='admitted')) AND (r.kind='resource_admission' OR $8 AND r.kind='project_capacity' OR $9 AND r.kind='project_allocation') AND r.id>$6 ORDER BY r.id LIMIT $7"))
-                .bind::<Text,_>(&p.user_id).bind::<Text,_>(&p.mxid).bind::<Text,_>(policy.administrator()).bind::<Bool,_>(query.needs_my_action).bind::<BigInt,_>(now).bind::<Text,_>(query.after.as_deref().unwrap_or("")).bind::<BigInt,_>(MAX_PAGE+1).bind::<Bool,_>(query.include_projects).bind::<Bool,_>(query.include_allocations && policy.project_reservations()).load::<RequestRow>(db).await?;
-            let more=rows.len()>MAX_PAGE as usize;
-            let mut items=Vec::new();let mut last_scanned=None;
-            for row in rows.into_iter().take(MAX_PAGE as usize) {
-                let mut r=project_request(decode(&row.payload)?,p,policy,now);
-                r.can_decide &= row.resource_available;
-                if let Some(id)=&r.allocation_id {r.can_decide=r.state=="pending" && allocations::actionable(db,id,p,policy,now).await?;}
-                last_scanned=Some(r.id.clone());
-                if !query.needs_my_action || r.can_decide {items.push(r);}
-            }
-            let next_after=if more {last_scanned}else{None};
-            Ok(ManagementPage{protocol:PROTOCOL,observed_at_ms:now,items,next_after})
-        }).await
+        self.db
+            .write_transaction(async |db: &mut AsyncPgConnection| {
+                Self::authorize(db, p, crate::api::now_ms()).await?;
+                let now = clock(db).await?;
+                let rows = sql_query(format!(
+                    "{REQUESTS}
+                 JOIN hagency_agent_v1.management_contributions c ON c.id=r.contribution_id
+                 WHERE (r.requester_user_id=$1 OR c.owner_user_id=$1 OR c.coordinator_mxid=$2
+                     OR CASE WHEN r.kind='project_allocation' THEN $9 AND (r.approver_mxid=$2 OR $3)
+                             ELSE $3 AND ($10 OR r.approver_mxid IN ('',$2)) END
+                     OR EXISTS (SELECT 1 FROM hagency_agent_v1.management_project_authorities pa
+                                WHERE pa.plan_id=r.project_id AND pa.administrator_user_id=$1))
+                   AND (c.state<>'draft' OR c.owner_user_id=$1)
+                   AND (NOT $4 OR (
+                       CASE WHEN r.kind='project_allocation' THEN $9 AND r.approver_mxid=$2
+                            ELSE $3 AND ($10 OR r.approver_mxid IN ('',$2)) END
+                       AND r.state='pending' AND r.expires_at_ms>$5
+                       AND (r.kind='resource_admission' OR c.state='admitted')))
+                   AND (r.kind='resource_admission' OR $8 AND r.kind='project_capacity'
+                        OR $9 AND r.kind='project_allocation')
+                   AND r.id>$6
+                 ORDER BY r.id LIMIT $7"
+                ))
+                .bind::<Text, _>(&p.user_id)
+                .bind::<Text, _>(&p.mxid)
+                .bind::<Bool, _>(policy.can_administer(p))
+                .bind::<Bool, _>(query.needs_my_action)
+                .bind::<BigInt, _>(now)
+                .bind::<Text, _>(query.after.as_deref().unwrap_or(""))
+                .bind::<BigInt, _>(MAX_PAGE + 1)
+                .bind::<Bool, _>(query.include_projects)
+                .bind::<Bool, _>(query.include_allocations && policy.project_reservations())
+                .bind::<Bool, _>(policy.uses_pasion_administrators())
+                .load::<RequestRow>(db)
+                .await?;
+                let more = rows.len() > MAX_PAGE as usize;
+                let mut items = Vec::new();
+                let mut last_scanned = None;
+                for row in rows.into_iter().take(MAX_PAGE as usize) {
+                    let mut r = project_request(decode(&row.payload)?, p, policy, now);
+                    r.can_decide &= row.resource_available;
+                    if let Some(id) = &r.allocation_id {
+                        r.can_decide = r.state == "pending"
+                            && allocations::actionable(db, id, p, policy, now).await?;
+                    }
+                    last_scanned = Some(r.id.clone());
+                    if !query.needs_my_action || r.can_decide {
+                        items.push(r);
+                    }
+                }
+                let next_after = if more { last_scanned } else { None };
+                Ok(ManagementPage {
+                    protocol: PROTOCOL,
+                    observed_at_ms: now,
+                    items,
+                    next_after,
+                })
+            })
+            .await
     }
     pub async fn decide_management_request(
         &self,
@@ -492,10 +588,9 @@ impl DomainStore {
             return Err(Error::Invalid("invalid_management_revision"));
         }
         let payload_digest = digest(id, &input)?;
-        let mut db = self.db.lock().await?;
-        (*db).transaction::<_,Error,_>(async |db:&mut AsyncPgConnection| {
+        self.db.write_transaction(async |db:&mut AsyncPgConnection| {
             Self::authorize(db,p,crate::api::now_ms()).await?;
-            if p.mxid!=policy.administrator() {return Err(Error::Unauthorized("management_administrator_required"));}
+            if !policy.can_administer(p) {return Err(Error::Unauthorized("management_administrator_required"));}
             let now=clock(db).await?;
             if let Some(r)=replay(db,p,&input.command_id,"request.decide",&payload_digest).await? {return Ok(r);}
             let r=request(db,id,p,policy,now).await?;
@@ -539,12 +634,11 @@ impl DomainStore {
             return Err(Error::Invalid("invalid_management_revision"));
         }
         let payload_digest = digest(id, &input)?;
-        let mut db = self.db.lock().await?;
-        (*db).transaction::<_,Error,_>(async |db:&mut AsyncPgConnection| {
+        self.db.write_transaction(async |db:&mut AsyncPgConnection| {
             Self::authorize(db,p,crate::api::now_ms()).await?;
             let now=clock(db).await?;
             let (owner,c)=contribution(db,id).await?;
-            if p.user_id!=owner && p.mxid!=policy.administrator() {return Err(Error::Unauthorized("contribution_owner_required"));}
+            if p.user_id!=owner && !policy.can_administer(p) {return Err(Error::Unauthorized("contribution_owner_required"));}
             if let Some(r)=replay(db,p,&input.command_id,"contribution.revoke",&payload_digest).await? {return Ok(r);}
             if c.revision!=input.expected_revision {return Err(Error::Conflict("management_revision_changed"));}
             if c.state=="revoked" {return Err(Error::Conflict("management_action_closed"));}
@@ -557,7 +651,7 @@ impl DomainStore {
             parents::close_for_contribution(db,p,policy,id,now).await?;
             projects::revoke_contribution_projects(db,p,policy,id,now).await?;
             let result=admission(db,id,p,policy,now).await?;
-            notify(db,&result.request,[c.owner_mxid,c.coordinator_mxid,policy.administrator().to_owned()],now).await?;
+            notify(db,&result.request,policy.administrator_recipients().chain([c.owner_mxid,c.coordinator_mxid]),now).await?;
             Self::audit(db,p,"contribution.revoke",id,now).await?;
             receipt(db,p,&input.command_id,"contribution.revoke",&payload_digest,&result).await?;
             Ok(result)
