@@ -35,11 +35,11 @@ ipnet = "2.12"
 js-sys = "0.3.95"
 libc = "0.2"
 log = "0.4.29"
-palpo = { git = "https://github.com/palpo-im/palpo.git", rev = "3e6d22279611bde1ece8f899d14c657e3f338c5a" }
-palpo-core = { git = "https://github.com/palpo-im/palpo.git", rev = "3e6d22279611bde1ece8f899d14c657e3f338c5a", features = ["markdown", "html"] }
-pasion-backend = { git = "https://github.com/meldry-com/pasion.git", rev = "e2bf2406464189a96dff884b8a4271b419939b88", features = ["cedar"] }
-pasion-config = { git = "https://github.com/meldry-com/pasion.git", rev = "e2bf2406464189a96dff884b8a4271b419939b88" }
-pasion-data = { git = "https://github.com/meldry-com/pasion.git", rev = "e2bf2406464189a96dff884b8a4271b419939b88" }
+palpo = { git = "https://github.com/palpo-im/palpo.git", rev = "52322a1974697328c610eab3df89f7b72c5866ec" }
+palpo-core = { git = "https://github.com/palpo-im/palpo.git", rev = "52322a1974697328c610eab3df89f7b72c5866ec", features = ["markdown", "html"] }
+pasion-backend = { git = "https://github.com/meldry-com/pasion.git", rev = "c027173d7d953c6cc78b5d9dfe90fcbfb58b05f9", features = ["cedar"] }
+pasion-config = { git = "https://github.com/meldry-com/pasion.git", rev = "c027173d7d953c6cc78b5d9dfe90fcbfb58b05f9" }
+pasion-data = { git = "https://github.com/meldry-com/pasion.git", rev = "c027173d7d953c6cc78b5d9dfe90fcbfb58b05f9" }
 percent-encoding = "2.3"
 rand = "0.10"
 rand_chacha = { version = "0.9", features = ["os_rng"] }
