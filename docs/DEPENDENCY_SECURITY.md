@@ -72,6 +72,12 @@ The complete lockfile audit reports zero vulnerability records and the same
 five informational warnings with unchanged advisory fingerprints. The review
 dispositions and expiration date are unchanged.
 
+The follow-up pins [Pasion #244](https://github.com/meldry-com/pasion/pull/244)
+at `a27060cf` and [Palpo #835](https://github.com/palpo-im/palpo/pull/835) at
+`693cd50a`. Both use Salvo 2.0.0-rc.3 alongside the host. The Pasion change
+only updates Cargo.toml and Cargo.lock. The audit still reports zero unresolved
+vulnerabilities and the same five informational warnings.
+
 ## Automated review policy
 
 `python3 scripts/audit-dependencies.py` runs cargo-audit against a fresh RustSec
