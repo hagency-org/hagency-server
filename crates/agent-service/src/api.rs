@@ -1315,6 +1315,13 @@ impl App {
                 res.render(Json(value));
             }
             Err(error) => {
+                if let Error::Database(source) = &error {
+                    tracing::warn!(
+                        code = "storage_unavailable",
+                        category = crate::storage_diagnostics::category(source),
+                        "Agent API database request failed"
+                    );
+                }
                 res.status_code(StatusCode::from_u16(error.status()).unwrap());
                 res.render(Json(json!({"code":error.to_string()})));
             }
