@@ -728,10 +728,12 @@ pub fn UpstreamProvidersPage() -> Element {
                 }
             },
             size: ModalSize::Xl2,
-            panel_class: "max-h-[90vh] overflow-y-auto".to_string(),
-                    h2 { class: "text-lg font-semibold",
-                        if is_editing { "Edit Upstream Provider" } else { "Add Upstream Provider" }
-                    }
+            default_padding: false,
+            panel_class: "flex flex-col max-h-[90vh] overflow-hidden".to_string(),
+            h2 { class: "shrink-0 px-6 py-4 text-lg font-semibold",
+                if is_editing { "Edit Upstream Provider" } else { "Add Upstream Provider" }
+            }
+            div { class: "overflow-y-auto px-6 py-2",
                     p { class: "text-sm text-muted-foreground mb-4",
                         if is_editing {
                             "Update the provider metadata and advanced settings. Leave client secret blank to keep the current secret."
@@ -990,24 +992,25 @@ pub fn UpstreamProvidersPage() -> Element {
                             }
                         }
                     }
-                    div { class: "flex flex-col-reverse sm:flex-row sm:justify-end sm:space-x-2 mt-6",
-                        Button {
-                            variant: ButtonVariant::Outline,
-                            disabled: is_saving,
-                            onclick: move |_| {
-                                form_open.set(false);
-                                editing_provider_id.set(None);
-                                loaded_provider.set(None);
-                            },
-                            "Cancel"
-                        }
-                        Button {
-                            disabled: is_saving,
-                            onclick: handle_save,
-                            if is_saving { Spinner { class: "mr-2".to_string() } }
-                            if is_editing { "Save" } else { "Create" }
-                        }
-                    }
+            }
+            div { class: "shrink-0 px-6 py-4 flex flex-col-reverse sm:flex-row sm:justify-end sm:space-x-2",
+                Button {
+                    variant: ButtonVariant::Outline,
+                    disabled: is_saving,
+                    onclick: move |_| {
+                        form_open.set(false);
+                        editing_provider_id.set(None);
+                        loaded_provider.set(None);
+                    },
+                    "Cancel"
+                }
+                Button {
+                    disabled: is_saving,
+                    onclick: handle_save,
+                    if is_saving { Spinner { class: "mr-2".to_string() } }
+                    if is_editing { "Save" } else { "Create" }
+                }
+            }
         }
 
         ConfirmDialog {
