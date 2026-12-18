@@ -1,3 +1,5 @@
+#![recursion_limit = "256"]
+
 //! New Agent-domain identity. No Fleet credentials or legacy storage imports.
 pub mod api;
 mod api_configuration;
