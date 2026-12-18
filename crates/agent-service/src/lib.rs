@@ -49,6 +49,7 @@ mod project_folders_tests;
 pub mod readiness;
 pub mod recurring_quota;
 mod reply_format;
+mod storage_diagnostics;
 pub mod store;
 pub mod transport;
 #[cfg(test)]
