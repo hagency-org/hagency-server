@@ -1,0 +1,19 @@
+# Horme 0.4.0 adapted for Diesel 2.4. See README.md for provenance.
+[package]
+name = "horme"
+version = "0.4.0"
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+
+[dependencies]
+diesel = { version = "~2.4.0", default-features = false }
+diesel-async = { version = "~0.10.1", default-features = false }
+deadpool = { version = "0.13", default-features = false, features = ["managed", "rt_tokio_1"], optional = true }
+bb8 = { version = "0.9", optional = true }
+
+[features]
+default = ["deadpool"]
+postgres = ["diesel-async/postgres"]
+deadpool = ["diesel-async/deadpool", "dep:deadpool"]
+bb8 = ["diesel-async/bb8", "dep:bb8"]

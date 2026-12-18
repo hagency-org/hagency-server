@@ -3,6 +3,7 @@
 # manifests and target paths until a stage needs the corresponding source.
 FROM rust:1.99-bookworm AS workspace
 WORKDIR /workspace
+COPY compat ./compat
 COPY --parents Cargo.toml Cargo.lock crates/*/Cargo.toml xtask/Cargo.toml ./
 RUN set -eu; \
     for package in crates/* xtask; do mkdir -p "$package/src"; done; \

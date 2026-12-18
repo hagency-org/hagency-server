@@ -18,8 +18,8 @@ base64 = "0.23"
 camino = "1"
 chrono = { version = "0.4.44", features = ["serde"] }
 clap = { version = "4", features = ["derive"] }
-diesel = { version = "2.3", features = ["postgres", "serde_json", "chrono"] }
-diesel-async = { version = "~0.9.2", features = ["postgres", "deadpool"] }
+diesel = { version = "2.4", features = ["postgres", "serde_json", "chrono"] }
+diesel-async = { version = "~0.10.1", features = ["postgres", "deadpool"] }
 horme = { version = "=0.4.0", default-features = false, features = ["postgres", "deadpool"] }
 deadpool = { version = "0.13", features = ["rt_tokio_1"] }
 dioxus = "=0.7.5"
@@ -37,9 +37,9 @@ libc = "0.2"
 log = "0.4.29"
 palpo = { git = "https://github.com/palpo-im/palpo.git", rev = "693cd50ab9a4a5986d1278022c3da7127ac373d6" }
 palpo-core = { git = "https://github.com/palpo-im/palpo.git", rev = "693cd50ab9a4a5986d1278022c3da7127ac373d6", features = ["markdown", "html"] }
-pasion-backend = { git = "https://github.com/meldry-com/pasion.git", rev = "a27060cf889903652c1ca6b9a06d3d72cd6d56cd", features = ["cedar"] }
-pasion-config = { git = "https://github.com/meldry-com/pasion.git", rev = "a27060cf889903652c1ca6b9a06d3d72cd6d56cd" }
-pasion-data = { git = "https://github.com/meldry-com/pasion.git", rev = "a27060cf889903652c1ca6b9a06d3d72cd6d56cd" }
+pasion-backend = { git = "https://github.com/meldry-com/pasion.git", rev = "a4df2307e39b89e831359480f44be6166b155fb0", features = ["cedar"] }
+pasion-config = { git = "https://github.com/meldry-com/pasion.git", rev = "a4df2307e39b89e831359480f44be6166b155fb0" }
+pasion-data = { git = "https://github.com/meldry-com/pasion.git", rev = "a4df2307e39b89e831359480f44be6166b155fb0" }
 percent-encoding = "2.3"
 rand = "0.10"
 rand_chacha = { version = "0.9", features = ["os_rng"] }
@@ -78,3 +78,8 @@ zeroize = "1"
 # codegen units to limit compiler memory in the single-job Docker build.
 opt-level = 2
 codegen-units = 256
+
+# Temporary until Palpo and Horme both support Diesel 2.4. See compat/horme/README.md.
+[patch.crates-io]
+horme = { path = "compat/horme" }
+diesel-async = { path = "compat/diesel-async" }
