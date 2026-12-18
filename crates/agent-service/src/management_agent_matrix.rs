@@ -56,11 +56,6 @@ fn enabled_matrix(p: &ManagementPolicy) -> Result<()> {
         Err(Error::Unavailable("agent_matrix_provisioning_unavailable"))
     }
 }
-async fn lock(db: &mut AsyncPgConnection) -> Result<()> {
-    db.batch_execute("SELECT pg_advisory_xact_lock(5210750088328904)")
-        .await?;
-    Ok(())
-}
 async fn membership(db: &mut AsyncPgConnection, id: &str) -> Result<Membership> {
     sql_query("SELECT * FROM hagency_agent_v1.management_agent_matrix WHERE assignment_id=$1")
         .bind::<Text, _>(id)
@@ -91,7 +86,12 @@ async fn current(db: &mut AsyncPgConnection, m: &Membership, w: &Work, now: i64)
     }
     if m.state == "fenced" || !live(db, w, &c, now).await? {
         if m.state == "fenced" || !identity_retained(db, w, &c, now).await? {
-            fence(db, &w.intent_id).await?;
+            let source = if m.state == "fenced" {
+                "matrix_membership"
+            } else {
+                "matrix_readiness"
+            };
+            fence(db, &w.intent_id, source).await?;
         }
         return Ok(false);
     }
@@ -143,10 +143,10 @@ async fn delivery(
     let token = secret_token();
     // Historical tickets may upload observations, never extend their fixed validity.
     let until = sql_query(
-        "SELECT least(valid_until_ms,$2+30000) AS now FROM hagency_agent_v1.sessions WHERE id=$1",
+        "SELECT least(valid_until_ms,$2) AS now FROM hagency_agent_v1.sessions WHERE id=$1",
     )
     .bind::<Text, _>(&p.session_id)
-    .bind::<BigInt, _>(now)
+    .bind::<BigInt, _>(now + crate::identity::CLAIM_WINDOW_MS)
     .get_result::<Clock>(db)
     .await?
     .now;
@@ -179,15 +179,23 @@ impl DomainStore {
         if let Some(id) = &input.after {
             key(id)?;
         }
-        let mut db = self.db.lock().await?;
-        (*db).transaction::<_,Error,_>(async |db:&mut AsyncPgConnection| {
+        self.db.write_transaction(async |db:&mut AsyncPgConnection| {
             Self::authorize(db,p,crate::api::now_ms()).await?;let now=clock(db).await?;sweep(db,p,now).await?;
             // Desktop returns the last challenge ID, not an assignment ID.
             // Resolve that cursor and wrap so expired checks can be renewed.
             let candidates=sql_query("SELECT m.* FROM hagency_agent_v1.management_agent_matrix m JOIN hagency_agent_v1.management_shared_assignments a ON a.id=m.assignment_id WHERE a.executor_owner_user_id=$1 AND a.executor_device_id=$2 AND m.state IN ('waiting_native','authorized') AND m.native_until_ms<=$4 ORDER BY (m.assignment_id<=COALESCE((SELECT assignment_id FROM hagency_agent_v1.management_agent_matrix_checks WHERE id=$3),$3)),m.assignment_id LIMIT 32").bind::<Text,_>(&p.user_id).bind::<Text,_>(device).bind::<Text,_>(input.after.as_deref().unwrap_or("")).bind::<BigInt,_>(now).load::<Membership>(db).await?;
             for m in candidates {
                 let w=original(db,&m).await?;
-                if p.device_generation!=Some(w.executor_generation)||!current(db,&m,&w,now).await? {continue;}
+                if p.device_generation!=Some(w.executor_generation) {continue;}
+                // An Agent whose authority cannot be read (the calendar of its
+                // pool grant no longer reads, say) is passed over, with a
+                // warning, so that the other Agents of this computer are checked.
+                match current(db,&m,&w,now).await {
+                    Ok(true)=>{}
+                    Ok(false)=>continue,
+                    Err(e@(Error::Invalid(_)|Error::Conflict(_)))=>{tracing::warn!(assignment_id=%m.assignment_id,request_id=%m.request_id,error=%e,"An Agent's authority cannot be read: the Matrix poll passes over it");continue;}
+                    Err(e)=>return Err(e),
+                }
                 if let Some(id)=&m.challenge_id {
                     let q=check(db,id).await?;
                     if q.expires_at_ms>now {return Ok(Some(delivery(db,p,&m,&w,&q,false).await?));}
@@ -195,7 +203,7 @@ impl DomainStore {
                 let a=super::projection(db,&m.request_id).await?.ok_or(Error::Conflict("agent_assignment_required"))?;
                 let reserve:ManagedAgentReserveCommand=decode(&w.payload)?;
                 let lifetime=super::reserve_lifetime(db,&reserve,now).await?;
-                let c=ManagedAgentMatrixChallenge {version:1,capability:AGENT_MATRIX_CAPABILITY.into(),operation:"agent.matrix.check".into(),command_id:format!("mmc_{}",entity_id()?),assignment_id:m.assignment_id.clone(),assignment_generation:a.generation,agent_reservation_id:a.agent_reservation_id,reserve_command:reserve.clone(),reserve_command_digest:w.digest.clone(),reserve_receipt_digest:a.reserve_receipt_digest,space_id:m.space_id.clone(),puppet_mxid:m.puppet_mxid.clone(),issued_at_ms:now,expires_at_ms:(now+30_000).min(lifetime)};
+                let c=ManagedAgentMatrixChallenge {version:1,capability:AGENT_MATRIX_CAPABILITY.into(),operation:"agent.matrix.check".into(),command_id:format!("mmc_{}",entity_id()?),assignment_id:m.assignment_id.clone(),assignment_generation:a.generation,agent_reservation_id:a.agent_reservation_id,reserve_command:reserve.clone(),reserve_command_digest:w.digest.clone(),reserve_receipt_digest:a.reserve_receipt_digest,space_id:m.space_id.clone(),puppet_mxid:m.puppet_mxid.clone(),issued_at_ms:now,expires_at_ms:(now+crate::identity::CLAIM_WINDOW_MS).min(lifetime)};
                 c.validate(&self.server)?;let digest=allocation_digest(&c)?;
                 sql_query("INSERT INTO hagency_agent_v1.management_agent_matrix_checks(id,assignment_id,payload,digest,expires_at_ms) VALUES($1,$2,$3,$4,$5)").bind::<Text,_>(&c.command_id).bind::<Text,_>(&m.assignment_id).bind::<Text,_>(wire(&c)?).bind::<Text,_>(&digest).bind::<BigInt,_>(c.expires_at_ms).execute(db).await?;
                 sql_query("UPDATE hagency_agent_v1.management_agent_matrix SET state='waiting_native',challenge_id=$2,native_until_ms=0,verified_at_ms=NULL WHERE assignment_id=$1").bind::<Text,_>(&m.assignment_id).bind::<Text,_>(&c.command_id).execute(db).await?;
@@ -212,9 +220,8 @@ impl DomainStore {
     ) -> Result<AgentMatrixDelivery> {
         enabled_matrix(policy)?;
         key(id)?;
-        let mut db = self.db.lock().await?;
-        (*db)
-            .transaction::<_, Error, _>(async |db: &mut AsyncPgConnection| {
+        self.db
+            .write_transaction(async |db: &mut AsyncPgConnection| {
                 Self::authorize(db, p, crate::api::now_ms()).await?;
                 let q = check(db, id).await?;
                 let m = membership(db, &q.assignment_id).await?;
@@ -237,8 +244,7 @@ impl DomainStore {
         enabled_matrix(policy)?;
         key(id)?;
         wire(&input)?;
-        let mut db = self.db.lock().await?;
-        (*db).transaction::<_,Error,_>(async |db:&mut AsyncPgConnection| {
+        self.db.write_transaction(async |db:&mut AsyncPgConnection| {
             Self::authorize(db,p,crate::api::now_ms()).await?;let now=clock(db).await?;let q=check(db,id).await?;let m=membership(db,&q.assignment_id).await?;let w=original(db,&m).await?;owner(&w,p)?;
             if q.digest!=input.command_digest {return Err(Error::Conflict("agent_matrix_challenge_conflict"));}
             let c:ManagedAgentMatrixChallenge=decode(&q.payload)?;input.observation.validate_for(&c)?;let digest=allocation_digest(&input.observation)?;
@@ -266,9 +272,8 @@ impl DomainStore {
     ) -> Result<Option<AgentMatrixReadiness>> {
         enabled_matrix(policy)?;
         key(request)?;
-        let mut db = self.db.lock().await?;
-        (*db)
-            .transaction::<_, Error, _>(async |db: &mut AsyncPgConnection| {
+        self.db
+            .write_transaction(async |db: &mut AsyncPgConnection| {
                 Self::authorize(db, p, crate::api::now_ms()).await?;
                 let r = row(db, request).await?;
                 let m = sql_query(
@@ -333,27 +338,24 @@ impl DomainStore {
         effect: bool,
         policy: Option<&ManagementPolicy>,
     ) -> Result<Option<Phase>> {
-        let mut db = self.db.lock().await?;
-        (*db).transaction::<_,Error,_>(async |db:&mut AsyncPgConnection| {
-            lock(db).await?;let m=membership(db,id).await?;let w=original(db,&m).await?;let now=clock(db).await?;
+        self.db.write_transaction(async |db:&mut AsyncPgConnection| {
+            let m=membership(db,id).await?;let w=original(db,&m).await?;let now=clock(db).await?;
             if !current(db,&m,&w,now).await? {return Ok(None);}
             if effect && (!issuing(policy)||m.native_until_ms<=now||m.state!="authorized"||m.challenge_id.as_deref()!=challenge) {return Err(Error::Conflict("agent_matrix_native_check_required"));}
             let r=row(db,&m.request_id).await?;let cx=if r.pool_contribution_id.is_some() {None} else {Some(context(db,&r.plan_id,now).await?)};
             let manager_mxid=sql_query("SELECT mxid AS payload FROM hagency_agent_v1.users WHERE id=$1").bind::<Text,_>(&r.manager_user_id).get_result::<Json>(db).await?.payload;
             let agent:Agent=sql_query("SELECT id,owner_user_id,puppet_mxid,display_name,state,generation,owner_direct_room_id,execution_device_id,visibility FROM hagency_agent_v1.agents WHERE id=$1 AND execution_kind='shared_project'").bind::<Text,_>(&m.agent_id).get_result(db).await?;
-            if agent.owner_user_id!=r.manager_user_id||agent.puppet_mxid!=m.puppet_mxid||agent.state!="suspended"||agent.execution_device_id.is_some()||agent.owner_direct_room_id.is_some()||cx.as_ref().is_some_and(|c|c.setup.space_id.as_deref()!=Some(&m.space_id)||c.setup.room_id.as_deref()!=Some(&m.room_id))||cx.is_none()&&(!m.space_id.is_empty()||m.room_id!=r.room_id) {fence(db,&w.intent_id).await?;return Ok(None);}
+            if agent.owner_user_id!=r.manager_user_id||agent.puppet_mxid!=m.puppet_mxid||agent.state!="suspended"||agent.execution_device_id.is_some()||agent.owner_direct_room_id.is_some()||cx.as_ref().is_some_and(|c|c.setup.space_id.as_deref()!=Some(&m.space_id)||c.setup.room_id.as_deref()!=Some(&m.room_id))||cx.is_none()&&(!m.space_id.is_empty()||m.room_id!=r.room_id) {fence(db,&w.intent_id,"matrix_identity").await?;return Ok(None);}
             if effect {sql_query("UPDATE hagency_agent_v1.management_agent_matrix SET effect_started=true WHERE assignment_id=$1").bind::<Text,_>(id).execute(db).await?;}
             Ok(Some(Phase {membership:m,context:cx,manager_mxid,agent}))
         }).await
     }
-    async fn matrix_fence(&self, id: &str) -> Result<()> {
-        let mut db = self.db.lock().await?;
-        (*db)
-            .transaction::<_, Error, _>(async |db: &mut AsyncPgConnection| {
-                lock(db).await?;
+    async fn matrix_fence(&self, id: &str, source: &str) -> Result<()> {
+        self.db
+            .write_transaction(async |db: &mut AsyncPgConnection| {
                 let m = membership(db, id).await?;
                 let w = original(db, &m).await?;
-                fence(db, &w.intent_id).await
+                fence(db, &w.intent_id, source).await
             })
             .await
     }
@@ -385,7 +387,7 @@ impl DomainStore {
         let (at, events) = match observation {
             Ok(v) => v,
             Err(Error::Conflict(_) | Error::Unauthorized(_)) => {
-                self.matrix_fence(id).await?;
+                self.matrix_fence(id, "matrix_observation").await?;
                 return Ok(None);
             }
             Err(e) => return Err(e),
@@ -400,19 +402,16 @@ impl DomainStore {
         at: i64,
         joined: bool,
     ) -> Result<()> {
-        let mut db = self.db.lock().await?;
-        (*db).transaction::<_,Error,_>(async |db:&mut AsyncPgConnection| {
-            lock(db).await?;let m=membership(db,id).await?;let w=original(db,&m).await?;let now=clock(db).await?;fresh(at,now)?;
+        self.db.write_transaction(async |db:&mut AsyncPgConnection| {
+            let m=membership(db,id).await?;let w=original(db,&m).await?;let now=clock(db).await?;fresh(at,now)?;
             if !current(db,&m,&w,now).await? {return Ok(());}
             if m.challenge_id.as_deref()!=challenge || m.state!="matrix_verified"&&(m.state!="authorized"||m.native_until_ms<=now) {return Err(Error::Conflict("agent_matrix_native_check_required"));}
             sql_query("UPDATE hagency_agent_v1.management_agent_matrix SET state=CASE WHEN $2 THEN 'matrix_verified' ELSE 'waiting_native' END,verified_at_ms=$3,native_until_ms=CASE WHEN $2 THEN native_until_ms ELSE 0 END,blocking_reason=CASE WHEN $2 THEN NULL ELSE 'matrix_membership_missing' END WHERE assignment_id=$1").bind::<Text,_>(id).bind::<Bool,_>(joined).bind::<Nullable<BigInt>,_>(joined.then_some(at)).execute(db).await?;Ok(())
         }).await
     }
     async fn matrix_cleanup_desired(&self, id: &str) -> Result<bool> {
-        let mut db = self.db.lock().await?;
-        (*db)
-            .transaction::<_, Error, _>(async |db: &mut AsyncPgConnection| {
-                lock(db).await?;
+        self.db.write_transaction(async |db: &mut AsyncPgConnection| {
+
                 let m=membership(db,id).await?;
                 let replacement=sql_query("SELECT EXISTS(SELECT 1 FROM hagency_agent_v1.management_shared_assignments WHERE agent_id=$1 AND id<>$2 AND state='pending_native') AS matched").bind::<Text,_>(&m.agent_id).bind::<Text,_>(id).get_result::<Flag>(db).await?.matched;
                 Ok(m.state=="fenced" && !replacement)
@@ -426,8 +425,9 @@ impl DomainStore {
         matrix: &MatrixClient,
     ) -> Result<()> {
         let m = {
-            let mut db = self.db.lock().await?;
-            membership(&mut db, id).await?
+            self.db
+                .transaction(async |db| Ok(membership(db, id).await?))
+                .await?
         };
         if !self.matrix_cleanup_desired(id).await? {
             return Ok(());
@@ -453,8 +453,8 @@ impl DomainStore {
         }
         let member = puppet_membership(&after?, &m.puppet_mxid)?;
         if !matches!(member.as_str(), "join" | "invite") {
-            let mut db = self.db.lock().await?;
-            (*db).transaction::<_,Error,_>(async |db:&mut AsyncPgConnection| {lock(db).await?;sql_query("UPDATE hagency_agent_v1.management_agent_matrix SET cleanup_observed_at_ms=$2 WHERE assignment_id=$1 AND state='fenced'").bind::<Text,_>(id).bind::<BigInt,_>(clock(db).await?).execute(db).await?;Ok(())}).await?;
+            self.db.write_transaction(async |db:&mut AsyncPgConnection| {
+            sql_query("UPDATE hagency_agent_v1.management_agent_matrix SET cleanup_observed_at_ms=$2 WHERE assignment_id=$1 AND state='fenced'").bind::<Text,_>(id).bind::<BigInt,_>(clock(db).await?).execute(db).await?;Ok(())}).await?;
         }
         Ok(())
     }
@@ -485,7 +485,7 @@ impl DomainStore {
             {
                 Ok(invited) => invited,
                 Err(Error::Conflict(_) | Error::Unauthorized(_)) => {
-                    self.matrix_fence(id).await?;
+                    self.matrix_fence(id, "matrix_pool_invitation").await?;
                     return self.matrix_cleanup(id, gateway, matrix).await;
                 }
                 Err(error) => return Err(error),
@@ -577,8 +577,9 @@ impl DomainStore {
         after: &str,
         limit: i64,
     ) -> Result<Vec<String>> {
-        let mut db = self.db.lock().await?;
-        let rows=sql_query("SELECT assignment_id AS payload FROM hagency_agent_v1.management_agent_matrix WHERE assignment_id>$1 ORDER BY assignment_id LIMIT $2").bind::<Text,_>(after).bind::<BigInt,_>(limit.clamp(1,20)).load::<Json>(&mut *db).await?;
-        Ok(rows.into_iter().map(|r| r.payload).collect())
+        self.db.transaction(async |db| {
+            let rows=sql_query("SELECT assignment_id AS payload FROM hagency_agent_v1.management_agent_matrix WHERE assignment_id>$1 ORDER BY assignment_id LIMIT $2").bind::<Text,_>(after).bind::<BigInt,_>(limit.clamp(1,20)).load::<Json>(db).await?;
+            Ok(rows.into_iter().map(|r| r.payload).collect())
+        }).await
     }
 }

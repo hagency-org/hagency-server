@@ -1,6 +1,6 @@
 # Owner Agent v1：Docker 发布验证
 
-Docker 镜像从固定的 Cargo lock、Palpo/Pasion 源码 revision 和本仓库源码构建；它内置必要的 Agent appservice。服务以 UID 10001 运行，私密配置和持久身份文件保存在 0700 目录、0600 文件中。`/healthz` 只证明 HTTP listener 可用；镜像 HEALTHCHECK 使用 `/readyz`，要求真实 Matrix → appservice 启动探针往返成功。
+Docker 镜像从固定的 Cargo lock、Palpo/Pasion 源码 revision 和本仓库源码构建；它内置必要的 Agent appservice。服务以 UID 10001 运行，私密配置和持久身份文件保存在 0700 目录、0600 文件中。`/healthz` 只证明 HTTP listener 可用；镜像 HEALTHCHECK 使用该端点。冒烟测试另外检查真实 Matrix → appservice 启动探针往返和队列运行状态。
 
 ## 隔离验收
 

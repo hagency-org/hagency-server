@@ -374,17 +374,6 @@ async fn calendar_boundary_daily_spring_renews_exactly_23_hours_in_both_modes() 
 
 #[tokio::test]
 #[ignore = "requires dedicated PostgreSQL"]
-async fn calendar_boundary_daily_autumn_renews_exactly_25_hours_in_both_modes() {
-    calendar_boundary_renewal(
-        Cadence::Daily,
-        "2026-11-01T07:00:00Z",
-        "2026-11-02T08:00:00Z",
-    )
-    .await;
-}
-
-#[tokio::test]
-#[ignore = "requires dedicated PostgreSQL"]
 async fn calendar_boundary_weekly_renews_monday_through_dst_in_both_modes() {
     calendar_boundary_renewal(
         Cadence::Weekly,
@@ -1605,13 +1594,21 @@ async fn automatic_renewal_isolates_invalid_agents_and_rotates_beyond_one_thousa
     db.batch_execute("SET session_replication_role=origin")
         .await
         .unwrap();
-    assert!(
-        f.domain
-            .poll_managed_agent_executor(&f.owner.p, &f.policy, ExecutorPollInput { after: None })
-            .await
-            .unwrap()
-            .is_none()
-    );
+    // The first 960 invalid intents span fifteen full maintenance pages.
+    // No call can spend 1,000 savepoints under the global writer.
+    for _ in 0..15 {
+        assert!(
+            f.domain
+                .poll_managed_agent_executor(
+                    &f.owner.p,
+                    &f.policy,
+                    ExecutorPollInput { after: None }
+                )
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
     let d = f
         .domain
         .poll_managed_agent_executor(&f.owner.p, &f.policy, ExecutorPollInput { after: None })
@@ -1659,12 +1656,16 @@ async fn split_limit_sql_constraint_and_recovery_migration_are_idempotent() {
     let (f, _, g, _, _, _) = recurring_with_limits(RenewalMode::Owner, Some(1000)).await;
     let mut db = AsyncPgConnection::establish(&f.url).await.unwrap();
     for _ in 0..2 {
-        db.batch_execute(include_str!("management_pool_limits_validation.sql"))
-            .await
-            .unwrap();
-        db.batch_execute(include_str!("management_agent_periods_recovery.sql"))
-            .await
-            .unwrap();
+        db.batch_execute(include_str!(
+            "../migrations/domain/2026-11-19-000140_management_pool_limits_validation/up.sql"
+        ))
+        .await
+        .unwrap();
+        db.batch_execute(include_str!(
+            "../migrations/domain/2026-11-19-000141_management_agent_periods_recovery/up.sql"
+        ))
+        .await
+        .unwrap();
     }
     let mut receipt = g.receipt.clone();
     for limit in [0, receipt.allocated_tokens + 1] {

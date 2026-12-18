@@ -110,6 +110,18 @@ async fn postgres_room_discovery_and_roster_require_live_independent_memberships
             .await
             .unwrap();
     }
+    // Another active project whose Space can no longer be read must not make
+    // the project list unavailable for every caller.
+    let unreadable_space = format!("!unreadable_{suffix}:example.test");
+    let unreadable = domain
+        .register_project(
+            &owner,
+            &unreadable_space,
+            &admin(&owner, &unreadable_space, true, None),
+            now_ms(),
+        )
+        .await
+        .unwrap();
     let mut facts = RoomFacts {
         owner_direct_valid: false,
         owner_mxid: owner.mxid.clone(),
@@ -177,10 +189,17 @@ async fn postgres_room_discovery_and_roster_require_live_independent_memberships
         (secret.clone(), vec![member(&owner.mxid)]),
     ])));
     let reader = states.clone();
+    let unreadable_reader = unreadable_space.clone();
     let gateway = Gateway::new(
         Arc::new(move |room| {
             let state = reader.read().unwrap().get(&room).cloned();
-            Box::pin(async move { Ok(state.unwrap_or_default()) })
+            let unreadable = room == unreadable_reader;
+            Box::pin(async move {
+                if unreadable {
+                    return Err(crate::Error::Unavailable("matrix_state_unavailable"));
+                }
+                Ok(state.unwrap_or_default())
+            })
         }),
         "@_hagency_service:example.test".into(),
     );
@@ -340,6 +359,13 @@ async fn postgres_room_discovery_and_roster_require_live_independent_memberships
         .unwrap();
     assert_eq!(project_view["name"], "Research Project");
     assert_eq!(project_view["topic"], "Space topic");
+    assert!(
+        projects["projects"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|v| v["id"] != unreadable.id)
+    );
     states
         .write()
         .unwrap()
@@ -997,7 +1023,6 @@ async fn postgres_public_discovery_identifies_hagency_without_granting_authority
             "execution-device-v1",
             "owner-direct-v1",
             "agent-e2ee-device-v1",
-            "shared-agent-e2ee-v1",
             "processing-reaction-v1",
             "execution-configuration-v1",
             "shared-durable-demand-v1",
@@ -1006,7 +1031,9 @@ async fn postgres_public_discovery_identifies_hagency_without_granting_authority
             "shared-budget-execution-v1",
             "shared-claude-execution-v1",
             "shared-octos-execution-v1",
-            "agent-settlement-v1"
+            "shared-antigravity-execution-v1",
+            "agent-settlement-v1",
+            "contribution-account-v1"
         ])
     );
     assert!(value.get("token").is_none());

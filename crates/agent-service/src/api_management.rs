@@ -1,8 +1,13 @@
 //! Exact bounded management routes, authenticated with the existing device grant.
-use crate::{Error, Result, domain::DomainStore, management_types::*, store::Store};
-use salvo::{http::Method, prelude::*};
+use salvo::http::Method;
+use salvo::prelude::*;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
+
+use crate::domain::DomainStore;
+use crate::management_types::*;
+use crate::store::Store;
+use crate::{Error, Result};
 mod agents;
 mod budget;
 mod budget_execution;
@@ -26,11 +31,11 @@ async fn body_with_limit<T: DeserializeOwned>(req: &mut Request, max_bytes: usiz
 pub(crate) async fn call(
     req: &mut Request,
     store: &Store,
-    domain: &DomainStore,
+    (domain, gateway): &(DomainStore, crate::gateway::Gateway),
     policy: Option<&ManagementPolicy>,
     credential: &str,
-    gateway: &crate::gateway::Gateway,
     matrix: Option<&crate::matrix_client::MatrixClient>,
+    shared_encryption: bool,
 ) -> Result<Option<Value>> {
     let path = req.uri().path().to_owned();
     let Some(suffix) = path.strip_prefix("/hagency/api/v1/management/") else {
@@ -43,7 +48,20 @@ pub(crate) async fn call(
     let p = store
         .authenticate(credential, crate::api::now_ms(), true)
         .await?;
+    let policy = policy.resolve().await?;
+    let policy = policy.as_ref();
     let parts = suffix.split('/').collect::<Vec<_>>();
+    // A disabled crypto poll or device grant must not refresh a worker's
+    // readiness. In-flight sends and confirmations keep their own checks.
+    if req.method() == Method::POST
+        && matches!(
+            parts.as_slice(),
+            ["shared-execution", "crypto", "poll" | "device"]
+        )
+        && !shared_encryption
+    {
+        return Err(Error::Unavailable("shared_encryption_unavailable"));
+    }
     if req.method() == Method::POST
         && let Some(required) = crate::domain::shared_protocol::worker_route(&parts)
     {
@@ -62,11 +80,20 @@ pub(crate) async fn call(
         }
     }
     // Separate protocol groups keep the debug poll stack bounded as routes grow.
-    let mut result = if let Some(value) =
-        Box::pin(session::call(req, domain, policy, &p, gateway, &parts)).await?
+    let mut result = if let Some(value) = Box::pin(session::call(
+        req,
+        domain,
+        policy,
+        &p,
+        shared_encryption,
+        &parts,
+    ))
+    .await?
     {
         value
-    } else if let Some(value) = Box::pin(pools::call(req, domain, policy, &p, &parts)).await? {
+    } else if let Some(value) =
+        Box::pin(pools::call(req, domain, policy, &p, gateway, &parts)).await?
+    {
         value
     } else if let Some(value) = Box::pin(shared::call(
         req, domain, policy, &p, gateway, &parts, matrix,

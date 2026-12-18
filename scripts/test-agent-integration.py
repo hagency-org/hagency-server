@@ -7,6 +7,13 @@ HAGENCY_TEST_BACKUP_RESTORE=1 enables the full native PKCE flow plus stopped
 three-database restoration into separate disposable databases.
 HAGENCY_TEST_MANAGEMENT=1 enables pooled execution only in the generated
 loopback fixture, with its fresh bootstrap owner as management administrator.
+HAGENCY_TEST_NATIVE_ONLY=1 omits browser asset checks for native-client-only
+acceptance; the real Pasion/Palpo APIs and Appservice roundtrip remain required.
+HAGENCY_TEST_CLIENT_TIMEOUT_SECONDS optionally extends the cooperating native
+client deadline (default 600, maximum 3600 seconds).
+HAGENCY_TEST_POSTGRES_FIXTURE optionally selects a private JSON descriptor for
+an isolated native loopback PostgreSQL (binDir, port, user, password), instead
+of the Docker container. No installed database credentials are discovered.
 """
 import json
 import contextlib
@@ -31,8 +38,21 @@ import uuid
 ROOT = Path(__file__).resolve().parent.parent
 CONTAINER = os.environ.get("HAGENCY_TEST_POSTGRES_CONTAINER", "hagency-server-postgres-1")
 PORT = os.environ.get("HAGENCY_TEST_POSTGRES_PORT", "55438")
-USER = subprocess.check_output(["docker", "exec", CONTAINER, "printenv", "POSTGRES_USER"], text=True).strip()
-PASSWORD = subprocess.check_output(["docker", "exec", CONTAINER, "printenv", "POSTGRES_PASSWORD"], text=True).strip()
+POSTGRES_FIXTURE = os.environ.get("HAGENCY_TEST_POSTGRES_FIXTURE")
+POSTGRES_BIN = None
+if POSTGRES_FIXTURE:
+    descriptor = Path(POSTGRES_FIXTURE)
+    assert descriptor.stat().st_mode & 0o077 == 0, "PostgreSQL fixture must be private"
+    postgres = json.loads(descriptor.read_text())
+    assert postgres["kind"] == "disposable-loopback", "isolated PostgreSQL fixture required"
+    POSTGRES_BIN = Path(postgres["binDir"])
+    assert POSTGRES_BIN.is_absolute() and (POSTGRES_BIN / "psql").is_file()
+    PORT = str(int(postgres["port"]))
+    assert 1024 <= int(PORT) <= 65535
+    USER, PASSWORD = postgres["user"], postgres["password"]
+else:
+    USER = subprocess.check_output(["docker", "exec", CONTAINER, "printenv", "POSTGRES_USER"], text=True).strip()
+    PASSWORD = subprocess.check_output(["docker", "exec", CONTAINER, "printenv", "POSTGRES_PASSWORD"], text=True).strip()
 PREFIX = "hagency_smoke_" + uuid.uuid4().hex[:12]
 DBS = [PREFIX + suffix for suffix in ["_agent", "_matrix", "_auth"]]
 CREATED = []
@@ -42,14 +62,23 @@ FOLDER = None
 FIXTURE_FOLDERS = []
 BACKUP_RESTORE = os.environ.get("HAGENCY_TEST_BACKUP_RESTORE") == "1"
 NATIVE_PKCE = BACKUP_RESTORE or os.environ.get("HAGENCY_TEST_NATIVE_PKCE") == "1"
+POOLED_EXECUTION = os.environ.get("HAGENCY_TEST_MANAGEMENT") == "1"
 
 def entity_id(value, prefix):
     assert re.fullmatch(re.escape(prefix) + r"[0-7][0-9abcdefghjkmnpqrstvwxyz]{25}", value), "invalid lowercase ULID entity ID"
 
+def pg_command(tool, interactive=False):
+    if POSTGRES_BIN:
+        return [str(POSTGRES_BIN / tool), "-h", "127.0.0.1", "-p", PORT, "-U", USER]
+    return ["docker", "exec"] + (["-i"] if interactive else []) + [CONTAINER, tool, "-U", USER]
+
+def pg_env():
+    return dict(os.environ, PGPASSWORD=PASSWORD) if POSTGRES_BIN else None
+
 def sql(database, statement, capture=False):
-    result = subprocess.run(["docker", "exec", CONTAINER, "psql", "-U", USER,
+    result = subprocess.run(pg_command("psql") + [
         "-d", database, "-v", "ON_ERROR_STOP=1", "-At", "-c", statement],
-        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        env=pg_env(), stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
     if result.returncode:
         raise RuntimeError("isolated database operation failed")
     return result.stdout.strip() if capture else None
@@ -81,6 +110,18 @@ def request(origin, method, path, body=None, token=None, expected_status=None):
         except Exception:
             code = "request_failed"
         raise RuntimeError("HTTP " + str(e.code) + " at " + path.split("?")[0] + ": " + str(code)) from None
+
+def dispatch_expiry_health(origin):
+    try:
+        try:
+            response = urlopen(origin + "/workers-healthz", timeout=2)
+        except HTTPError as error:
+            response = error  # 503 also carries the worker health snapshot.
+        with response:
+            queues = json.load(response)["workers"]["queues"]
+        return next((q for q in queues if q["name"] == "dispatch_expiry"), None)
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
 
 def native_oauth(origin, password):
     class NoRedirect(HTTPRedirectHandler):
@@ -175,7 +216,10 @@ def browser_api_paths(origin, password):
     assert isinstance(call("/hagency/api/browser/v1/agents")["agents"], list)
     assert call("/hagency/api/browser/v1/agents", expected=403,
                 extra={"x-csrf-token": ""})["code"] == "csrf_forbidden"
-    assert call("/hagency/api/browser/v1/agents", "POST", {}, 403)["code"] == "csrf_forbidden"
+    assert call("/hagency/api/browser/v1/agents/a_1/pause", "POST", {}, 403)["code"] == "csrf_forbidden"
+    for method, path in [("POST", "agents"), ("PUT", "agents/a_1/execution-device")]:
+        assert call("/hagency/api/browser/v1/" + path, method, {}, 404,
+                    extra={"x-csrf-token": csrf})["code"] == "not_found"
     assert call("/hagency/api/browser/v1/unknown", expected=404)["code"] == "not_found"
     for path in ["/api/login/token", "/api/session", "/api/logout", "/api/browser/hagency/v1/agents"]:
         call(path, expected=404)
@@ -217,7 +261,7 @@ try:
             'data_dir = ' + json.dumps(str(folder / "data")),
             'palpo_config = "palpo.toml"', 'pasion_config = "pasion.toml"',
             'public_dir = ' + json.dumps(os.environ.get("HAGENCY_TEST_FRONTEND_RESOURCES", str(ROOT / "resources/frontend/public"))), ""])
-        if os.environ.get("HAGENCY_TEST_MANAGEMENT") == "1":
+        if POOLED_EXECUTION:
             host += '\n[management]\nadministrator = ' + json.dumps("@agent_smoke_owner:" + server_name) + '\n'
             for capability in ["project_reservations", "parent_settlement", "project_setup",
                                "agent_admission", "agent_executor", "agent_matrix_provisioning",
@@ -240,6 +284,8 @@ try:
                 try:
                     discovery = request(origin, "GET", "/hagency/api/v1/discovery")
                     assert discovery["protocolVersion"] == 3
+                    assert "agent-e2ee-device-v1" in discovery["capabilities"]
+                    assert ("shared-agent-e2ee-v1" in discovery["capabilities"]) == POOLED_EXECUTION
                     assert discovery["serverName"] == server_name
                     assert discovery["issuer"] == origin + "/auth/"
                     assert discovery["authorizationEndpoint"] == origin + "/auth/authorize"
@@ -256,13 +302,16 @@ try:
             else:
                 raise RuntimeError("production startup roundtrip gate did not become ready")
             print("PASS: production startup gate verified its own Matrix event in durable AS inbox")
-            homepage = urlopen(origin + "/").read().decode()
-            assert '<title>Hagency Server</title>' in homepage
-            console = urlopen(origin + "/hagency/home").read().decode()
-            assert '<title>Hagency Server</title>' in console and console == homepage
-            assert urlopen(origin + "/login").read().decode() == homepage
-            assert urlopen(origin + "/hagency/projects").read().decode() == console
-            print("PASS: public sign-in and authenticated console routes share the bundled frontend")
+            if os.environ.get("HAGENCY_TEST_NATIVE_ONLY") != "1":
+                homepage = urlopen(origin + "/").read().decode()
+                assert '<title>Hagency Server</title>' in homepage
+                console = urlopen(origin + "/hagency/home").read().decode()
+                assert '<title>Hagency Server</title>' in console and console == homepage
+                assert urlopen(origin + "/login").read().decode() == homepage
+                assert urlopen(origin + "/hagency/projects").read().decode() == console
+                print("PASS: public sign-in and authenticated console routes share the bundled frontend")
+            else:
+                print("INFO: native-client acceptance; browser assets are outside this run", flush=True)
             for legacy in ["/api/fleets", "/api/approvals", "/api/accounts", "/api/registrations",
                            "/api/hagency/v1/discovery", "/api/browser/hagency/v1/agents",
                            "/api/login/token", "/api/session", "/api/logout",
@@ -328,7 +377,9 @@ try:
                 if os.environ.get("HAGENCY_TEST_CROSS_DEVICE") == "1":
                     subprocess.run([sys.executable, str(ROOT / "scripts/test-cross-device-config.py"),
                                     str(folder / "client-fixture.json")], check=True)
-                for _ in range(600):
+                client_timeout = int(os.environ.get("HAGENCY_TEST_CLIENT_TIMEOUT_SECONDS", "600"))
+                assert 1 <= client_timeout <= 3600, "native client timeout must be between 1 and 3600 seconds"
+                for _ in range(client_timeout):
                     done = folder / "client-done.json"
                     if done.exists():
                         assert done.stat().st_mode & 0o077 == 0
@@ -388,6 +439,9 @@ try:
             device = request(origin, "POST", "/hagency/api/v1/devices", {"installationId": "smoke_device", "name": "disposable integration device"}, user_token)
             request(origin, "POST", "/hagency/api/v1/sessions/current/renew", {"accessToken": matrix_token}, user_token)
             device_token = device["token"]
+            management = request(origin, "GET", "/hagency/api/v1/management/session", token=device_token)
+            assert management["encryptedDeliveryEnabled"] is POOLED_EXECUTION
+            print("PASS: discovery and device-authenticated encrypted delivery agree")
             create_body = {"displayName": "Smoke Agent", "idempotencyKey": "smoke_create", "visibility": "public"}
             assert request(origin,"GET","/hagency/api/v1/commands/agent.create/smoke_create",token=user_token,expected_status=404)["code"]=="command_not_found"
             creation = request(origin, "POST", "/hagency/api/v1/agents", create_body, device_token)
@@ -484,37 +538,6 @@ try:
             unchanged=request(origin,"PUT",device_path,{"expectedGeneration":agent["generation"]},device_token)["agent"]
             assert unchanged["generation"]==agent["generation"]
             assert any(d["id"]==device["deviceId"] for d in request(origin,"GET","/hagency/api/v1/devices",token=user_token)["devices"])
-            # Exercise the production broker against embedded Palpo, rather
-            # than assuming a Synapse or in-process Matrix double is equivalent.
-            crypto_path = f"/hagency/agent-crypto/{agent['id']}/{agent['generation']}"
-            expected_device = "HAGENCY_" + hashlib.sha256(json.dumps(
-                ["agent-crypto-v1", agent["id"], device["deviceId"]], separators=(",", ":")
-            ).encode()).hexdigest()
-            provision = request(origin, "POST", crypto_path + "/provision", token=device_token)
-            assert set(provision) == {"agentId", "agentGeneration", "executionDeviceId",
-                "deviceGeneration", "matrixUserId", "matrixDeviceId", "serverVersions", "homeserver"}
-            assert provision["agentId"] == agent["id"] and provision["agentGeneration"] == agent["generation"]
-            assert provision["executionDeviceId"] == device["deviceId"] and provision["deviceGeneration"] == device["generation"]
-            assert provision["matrixUserId"] == agent["puppetMxid"] and provision["matrixDeviceId"] == expected_device
-            assert provision["homeserver"] == origin + crypto_path and provision["serverVersions"]
-            assert request(origin, "POST", crypto_path + "/provision", token=device_token) == provision
-            receive = request(origin, "POST", crypto_path + "/receive", token=device_token)
-            assert receive == dict(provision, homeserver=provision["homeserver"] + "/receive")
-            for path in [crypto_path, crypto_path + "/receive"]:
-                who = request(origin, "GET", path + "/_matrix/client/v3/account/whoami", token=device_token)
-                assert who["user_id"] == agent["puppetMxid"] and who["device_id"] == expected_device
-                assert not who.get("is_guest", False)
-            request(origin, "POST", crypto_path + "/provision", token=user_token, expected_status=401)
-            assert sql(DBS[1], "SELECT count(*) FROM user_access_tokens WHERE token IN "
-                "(SELECT as_token FROM appservice_registrations WHERE id='hagency_agents_v1')", capture=True) == "0"
-            print("PASS: actual embedded Palpo provisions the pinned Agent device in both broker scopes without creating a user token")
-            # Palpo may return room or global account data despite the restrictive
-            # filter. The device broker must expose only the crypto mailbox.
-            synced = request(origin, "GET", crypto_path + "/receive/_matrix/client/v3/sync?timeout=1&use_state_after=true", token=device_token)
-            assert isinstance(synced["next_batch"], str) and synced["next_batch"]
-            assert set(synced) <= {"next_batch", "to_device", "device_lists", "device_one_time_keys_count",
-                                   "device_unused_fallback_key_types", "org.matrix.msc2732.device_unused_fallback_key_types"}
-            print("PASS: embedded Palpo receiver sync exposes only its crypto mailbox")
             history = request(origin, "POST", "/hagency/api/v1/execution/history", {"agentId": agent["id"], "cursor": None, "snapshot": None}, device_token)["history"]
             assert history["snapshot"]["count"] == 0 and history["executions"] == []
             lease = request(origin, "POST", "/hagency/api/v1/execution/leases/acquire", {"agentId": agent["id"], "ttlMs": 20000, "takeover": False, "historySnapshot": history["snapshot"]}, device_token)["lease"]
@@ -653,13 +676,13 @@ try:
                     dump=dumps/(str(index)+".dump")
                     fd=os.open(str(dump),os.O_WRONLY|os.O_CREAT|os.O_EXCL,0o600)
                     with os.fdopen(fd,"wb") as output:
-                        status=subprocess.run(["docker","exec",CONTAINER,"pg_dump","-U",USER,"-d",database,"--format=custom"],stdout=output,stderr=subprocess.PIPE)
+                        status=subprocess.run(pg_command("pg_dump")+["-d",database,"--format=custom"],env=pg_env(),stdout=output,stderr=subprocess.PIPE)
                     assert status.returncode==0,"isolated pg_dump failed"
                     target=PREFIX+"_restore_"+str(index)
                     sql("postgres","CREATE DATABASE "+target)
                     CREATED.append(target)
                     with dump.open("rb") as input_file:
-                        status=subprocess.run(["docker","exec","-i",CONTAINER,"pg_restore","-U",USER,"-d",target,"--exit-on-error"],stdin=input_file,stdout=subprocess.PIPE,stderr=subprocess.PIPE)
+                        status=subprocess.run(pg_command("pg_restore",interactive=True)+["-d",target,"--exit-on-error"],env=pg_env(),stdin=input_file,stdout=subprocess.PIPE,stderr=subprocess.PIPE)
                     assert status.returncode==0,"isolated pg_restore failed"
                     restored.append(target)
                 # Snapshot complete private data/media and all fixture config/key
@@ -844,7 +867,18 @@ try:
                 if sql(DBS[0],"SELECT state FROM hagency_agent_v1.reply_outbox WHERE id='"+resumed_reply["id"]+"'",True)=="sent":break
                 time.sleep(0.5)
             else:raise RuntimeError("fresh resumed-generation reply did not reach Matrix")
-            assert sql(DBS[0],"SELECT state FROM hagency_agent_v1.owner_events WHERE id='"+membership_dispatch["id"]+"'",True)=="unknown"
+            # The generation fence above takes effect immediately. Its running
+            # dispatch is marked unknown by the periodic, contention-aware sweep.
+            state_query = "SELECT state FROM hagency_agent_v1.owner_events WHERE id='" + membership_dispatch["id"] + "'"
+            deadline = time.monotonic() + 15
+            while True:
+                state = sql(DBS[0], state_query, True)
+                if state == "unknown":
+                    break
+                if state != "running" or time.monotonic() >= deadline:
+                    queue = dispatch_expiry_health(origin)
+                    raise AssertionError(f"fenced running dispatch did not converge to unknown: {state!r}; dispatch_expiry={queue}")
+                time.sleep(0.25)
             print("PASS: actual puppet kick persisted departure through denied tool authorization; rejoin and resume did not restore authority, explicit owner rebind fenced old dispatch, independent binding remained active and fresh request replied")
             request(origin,"POST","/hagency/api/v1/sessions/current/renew",{"accessToken":matrix_token},user_token)
             request(origin,"POST","/hagency/api/v1/execution/leases/renew",{"lease":reference,"ttlMs":60000},device_token)

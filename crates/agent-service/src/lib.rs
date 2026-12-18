@@ -6,16 +6,16 @@ mod api_discovery_tests;
 mod api_management;
 mod api_transport;
 pub mod appservice;
-pub mod attachments;
 #[cfg(test)]
 mod configuration_tests;
 pub mod configuration_types;
 mod database;
+pub use database::AgentDatabase;
 #[cfg(test)]
 mod device_resume_tests;
 pub mod domain;
 mod executor_matrix_device;
-pub mod file_delivery;
+mod migrations;
 mod schema;
 pub use domain::project_board;
 mod api_project_board;
@@ -44,10 +44,16 @@ pub mod management_shared_work_types;
 mod management_tests;
 pub mod management_types;
 pub mod matrix_client;
+#[cfg(test)]
+mod project_folders_tests;
+pub mod readiness;
 pub mod recurring_quota;
 mod reply_format;
+mod storage_diagnostics;
 pub mod store;
 pub mod transport;
+#[cfg(test)]
+mod unavailable_codes_tests;
 #[cfg(test)]
 mod upgrade_tests;
 pub mod worker_runtime;
@@ -67,7 +73,17 @@ pub enum Error {
     #[error("{0}")]
     Unavailable(&'static str),
     #[error("storage_unavailable")]
-    Database(#[from] diesel::result::Error),
+    Database(#[source] diesel::result::Error),
+}
+impl From<diesel::result::Error> for Error {
+    fn from(error: diesel::result::Error) -> Self {
+        Self::Database(error)
+    }
+}
+impl From<horme::Error> for Error {
+    fn from(error: horme::Error) -> Self {
+        hagency_db_runtime::query_error(error).into()
+    }
 }
 impl Error {
     pub fn status(&self) -> u16 {

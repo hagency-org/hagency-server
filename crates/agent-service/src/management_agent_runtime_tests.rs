@@ -9,7 +9,7 @@ struct Revision {
 }
 pub(super) async fn remove_migration(db: &mut AsyncPgConnection) {
     shared::remove_migration(db).await;
-    db.batch_execute("DROP TRIGGER queue_managed_runtime_stop ON hagency_agent_v1.management_shared_assignments;DROP TABLE hagency_agent_v1.management_agent_runtime_observations,hagency_agent_v1.management_agent_runtime_commands;DROP FUNCTION hagency_agent_v1.queue_managed_runtime_stop(),hagency_agent_v1.retain_managed_runtime(),hagency_agent_v1.validate_managed_runtime();ALTER TABLE hagency_agent_v1.management_deployment DROP CONSTRAINT management_deployment_version_check;UPDATE hagency_agent_v1.management_deployment SET version=10;ALTER TABLE hagency_agent_v1.management_deployment ADD CONSTRAINT management_deployment_version_check CHECK(version=10)").await.unwrap();
+    db.batch_execute("DROP TRIGGER queue_managed_runtime_stop ON hagency_agent_v1.management_shared_assignments;DROP TABLE hagency_agent_v1.management_agent_runtime_observations,hagency_agent_v1.management_agent_runtime_commands;DROP FUNCTION hagency_agent_v1.queue_managed_runtime_stop(),hagency_agent_v1.retain_managed_runtime(),hagency_agent_v1.validate_managed_runtime();ALTER TABLE hagency_agent_v1.management_deployment DROP CONSTRAINT management_deployment_version_check;DROP TABLE IF EXISTS public.__diesel_schema_migrations; UPDATE hagency_agent_v1.management_deployment SET version=10;ALTER TABLE hagency_agent_v1.management_deployment ADD CONSTRAINT management_deployment_version_check CHECK(version=10)").await.unwrap();
 }
 async fn ready() -> (
     Fixture,
@@ -160,6 +160,30 @@ async fn runtime_roles_default_off_closed_body_and_exact_receipt_replay() {
             .is_err()
     );
     let d = poll_runtime(&f).await;
+    let mut writer = AsyncPgConnection::establish(&f.url).await.unwrap();
+    writer
+        .batch_execute("BEGIN; SELECT pg_advisory_xact_lock(5210750088328904)")
+        .await
+        .unwrap();
+    tokio::time::timeout(std::time::Duration::from_millis(500), async {
+        assert!(
+            f.domain
+                .managed_runtime(&f.owner.p, &f.policy, &r.id)
+                .await
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            f.domain
+                .poll_managed_runtime(&admin.p, &f.policy, ExecutorPollInput::default())
+                .await
+                .unwrap()
+                .is_none()
+        );
+    })
+    .await
+    .expect("current readiness and an empty poll must not wait for a writer");
+    writer.batch_execute("ROLLBACK").await.unwrap();
     for p in [&f.admin.p, &f.coordinator.p, &f.outsider.p, &admin.p] {
         assert!(
             f.domain

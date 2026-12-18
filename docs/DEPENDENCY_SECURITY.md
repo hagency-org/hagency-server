@@ -2,25 +2,75 @@
 
 The 2026-10-30 hardening updates Rustls, WebPKI, root certificates, ctutils,
 pulldown-cmark, webpage, Tokio and the embedded Pasion/OpenDAL graph. Palpo and
-Pasion remain on their upstream `main` branches with exact commits in Cargo.lock.
+Pasion use reviewed upstream commits explicitly pinned in the manifest and Cargo.lock.
 The host OpenTelemetry version follows the embedded Pasion version.
 
-The original lockfile had 14 vulnerability records. The updated graph has two
-unresolved vulnerability records and five informational warnings. A successful
-dependency-policy check **does not mean that cargo-audit is clean**.
+The 2026-11-18 integration pins Palpo at `36d5ab61` and Pasion at
+`22d3109c` to use Salvo 1.2.1 throughout the embedded server. Pasion includes
+the upstream JOSE and keystore migration. Cargo.lock now contains rsa 0.10.0
+and crypto-bigint 0.7.11, and the previous RSA and crypto-bigint advisories
+no longer appear in the full lockfile audit. That revision also removed
+async-std, unsafe-libyaml and smartstring.
 
-## Unresolved upstream cryptography
+The 2026-11-20 update pins Palpo 0.6.0 at `3e036e82` and Pasion 1.8.0 at
+`591aa3b5`. Pasion's reviewed JOSE change uses Jiff for claim time checks and
+retains integer epoch seconds on the wire. Pasion now uses the crates.io Lettre
+release. Its optional async-std dependency appears in Cargo.lock, while the
+server uses Tokio for email.
 
-| Advisory | Locked dependency | Disposition |
-| --- | --- | --- |
-| [RUSTSEC-2026-0387](https://rustsec.org/advisories/RUSTSEC-2026-0387.html) | crypto-bigint 0.5.5 through Pasion JOSE and elliptic-curve 0.13 | The fixed 0.7.6 API is incompatible with this curve generation. A coordinated cryptography migration is required. Secret-dependent arithmetic remains an open timing risk; this review does not establish non-exploitability. |
-| [RUSTSEC-2023-0071](https://rustsec.org/advisories/RUSTSEC-2023-0071.html) | rsa 0.9.10 through Pasion JOSE/keystore | RustSec has no patched release. Reviewed JOSE code signs/verifies JWTs and does not call RSA padding decryption. The advisory remains unresolved, including its broader warning about observable private-key timing. |
+The November 20 audit reported zero vulnerability records and five maintenance warnings
+covering paste, pin-utils, chrono, chrono-tz and async-std. That review expired on 2026-11-29. The original review started with 14
+vulnerability records.
 
-These are retained existing risks, not newly fixed vulnerabilities. They must
-remain visible during deployment risk assessment. No persistent signing keys
-are deleted or silently rotated to make an audit pass. Updating crypto-bigint
-as an additional direct dependency would not replace the vulnerable transitive
-version and is not a fix.
+The 2026-11-23 update pins [Pasion #190](https://github.com/meldry-com/pasion/pull/190)
+at `596596d2`. Its JOSE and keystore source trees match the previously reviewed
+revision. The server resolves ruma-identifiers-validation 0.14.1 through
+ruma-common 0.21.0, plus url 2.5.9 and cookie 0.18.3. These releases address
+RUSTSEC-2026-0588, RUSTSEC-2026-0589, RUSTSEC-2026-0592 and RUSTSEC-2026-0594.
+
+The subsequent [Palpo #700](https://github.com/palpo-im/palpo/pull/700) update
+pins the embedded server and core to `3d44c435`. Matrix token introspection
+now surfaces issuer outages as gateway or service errors. An inactive or expired
+token still returns HTTP 401.
+
+The subsequent [Palpo #701](https://github.com/palpo-im/palpo/pull/701) and
+[Palpo #703](https://github.com/palpo-im/palpo/pull/703) update pins the embedded
+server and core to `51e48a89`. Sliding sync now sends an accepted invitation as a
+new joined room, and the targets of the membership events in a room's timeline as
+lazily loaded members. No dependency of the embedded server changed.
+
+The subsequent [Palpo #704](https://github.com/palpo-im/palpo/pull/704) and
+[Palpo #705](https://github.com/palpo-im/palpo/pull/705) update pins the embedded
+server and core to `216c13c3`. Sliding sync now sends a room by the user's
+membership of it: a room subscription no longer serves a room to a user who has
+no part in it, and a user who has left or knocks gets no room state. The summary
+of a thread is now put together for the user who reads the thread's first event,
+and holds the latest reply only for a user who may see that reply. No dependency
+of the embedded server changed.
+
+The subsequent [Palpo #706](https://github.com/palpo-im/palpo/pull/706) update pins
+the embedded server and core to `50511ee0`. It adds the server option
+`invite_state_member_limit`: with a value above zero, an invitation of one of this
+server's users also names the room's joined and invited members, up to that
+number. With the default of zero nothing changes. Knocks and invitations of users
+on other servers are not changed. No dependency of the embedded server changed.
+
+The 2026-12-10 update pins [Pasion #202](https://github.com/meldry-com/pasion/pull/202)
+at `e2bf2406`. It includes the GitCode token response fix and the URL prefix
+fixes for upstream sign-in. The reviewed JOSE changes migrate claim checks
+from Jiff to time while retaining integer epoch seconds and the five-minute
+default leeway. The keystore source is unchanged.
+
+The 2026-12-18 integration updates Pasion to `76ec42b8` and Palpo to
+`2e378db3` (upstream main after the Salvo 2.0.0-rc.2 upgrade). Pasion's JOSE
+and keystore trees are identical to the previous reviewed revision. The Palpo
+update includes stricter identifier validation, a common registration policy
+and delegated identity caching. The embedded host continues to configure
+delegated introspection with a zero cache TTL and invalidates the local
+appservice registration cache after directly modifying its registration.
+The complete lockfile audit reports zero vulnerability records and the same
+five informational warnings with unchanged advisory fingerprints. The review
+dispositions and expiration date are unchanged.
 
 ## Automated review policy
 
@@ -29,13 +79,17 @@ database, preserves its complete JSON result, and compares every vulnerability
 and informational warning with `security/dependency-policy.json`. It rejects:
 
 - New advisory IDs, finding kinds, packages or affected versions.
-- Changes to the reviewed Pasion JOSE source commit.
+- Changed advisory content, affected operations or patched/unaffected ranges,
+  even when the advisory ID and locked version are unchanged. Version 2 policy
+  records pin a SHA-256 of the reviewed advisory, version ranges and affected
+  metadata; updating that fingerprint requires re-review, not automatic renewal.
+- Changes to the reviewed source commits for Pasion JOSE, Palpo or Palpo Core.
 - Expired, future-dated, duplicated or longer-than-30-day review records.
 - Stale dispositions after a vulnerable dependency is fixed or removed.
 - Malformed reports or a disposition that calls a vulnerable version resolved.
 
 It does not use `cargo audit --ignore`. Existing unresolved findings and warnings
-are printed on every run. The current review expires on **2026-11-29**. Updating
+are printed on every run. The current expiration date is recorded in the [review policy](../security/dependency-policy.json) under `expires_on`. Updating
 that date requires rechecking the call paths, affected operations, upstream fixes
 and source revisions; it is not an automatic renewal.
 Review dates explicitly use Asia/Shanghai, including on UTC GitHub runners.
@@ -56,13 +110,18 @@ The `Dependency risk policy` workflow runs on PRs, main pushes, weekly and manua
 dispatch. Cargo Dependabot updates run weekly. Local offline reproduction may use
 `--no-fetch` only after the advisory database has already been fetched.
 
-Informational warnings currently cover async-std, paste, smartstring,
-unsafe-libyaml and legacy rand. These remain replacement/review work; they are
-not included in the two vulnerability-record count.
-
 On 2026-11-04, upstream main advanced to `37d6e30`. Pasion's JOSE,
 keystore, registration handler and browser source trees remain identical to
 `83e52e5`. The Server graph updates the process/Tokio OpenTelemetry
 instrumentation to 0.3.0 and drops its unused OpenTelemetry 0.32 generation.
 The reviewed source pin follows the new revision; existing risk dispositions
 and their expiration remain unchanged.
+
+On 2026-11-16, the repair review moved the Pasion source pin to
+`716abc5e684be44e7b2883c38f328fdae500f769`. Its JOSE and keystore source trees
+are identical to the prior `37d6e30` review. That graph still had two
+vulnerability records and five informational warnings; legacy rand 0.7.3 has
+left the graph and its stale disposition was removed. Fresh RustSec database
+commit `02e2517f457a359fc6d3440ea4560c8ea188fee8` confirms the RSA patched range.
+The review date and advisory fingerprints were updated explicitly; the
+expiration remains **2026-11-29**. No vulnerable package was relabeled fixed.
