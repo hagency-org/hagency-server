@@ -494,6 +494,14 @@ fn canned(answers: Vec<&'static str>) -> (String, std::sync::Arc<std::sync::atom
     (api, seen)
 }
 
+// Keep the canned server local even on machines with a system HTTP proxy.
+fn local_http(backend: Backend, api: &str) -> Http {
+    Http {
+        client: reqwest::Client::builder().no_proxy().build().unwrap(),
+        ..Http::new(backend, Some(api), "t".into())
+    }
+}
+
 #[tokio::test]
 async fn a_rate_limited_call_waits_as_asked_and_retries() {
     use std::sync::atomic::Ordering::SeqCst;
@@ -501,10 +509,7 @@ async fn a_rate_limited_call_waits_as_asked_and_retries() {
         "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 0",
         "HTTP/1.1 200 OK",
     ]);
-    let forge = Forge::new(
-        Backend::GitHub,
-        Http::new(Backend::GitHub, Some(&api), "t".into()),
-    );
+    let forge = Forge::new(Backend::GitHub, local_http(Backend::GitHub, &api));
     assert_eq!(forge.repo(&repo()).await.unwrap().default_branch, "main");
     assert_eq!(seen.load(SeqCst), 2);
 
@@ -513,10 +518,7 @@ async fn a_rate_limited_call_waits_as_asked_and_retries() {
         "HTTP/1.1 403 Forbidden\r\nx-ratelimit-remaining: 0\r\nx-ratelimit-reset: 0",
         "HTTP/1.1 200 OK",
     ]);
-    let forge = Forge::new(
-        Backend::GitHub,
-        Http::new(Backend::GitHub, Some(&api), "t".into()),
-    );
+    let forge = Forge::new(Backend::GitHub, local_http(Backend::GitHub, &api));
     assert!(forge.repo(&repo()).await.is_ok());
     assert_eq!(seen.load(SeqCst), 2);
 }
@@ -526,10 +528,7 @@ async fn a_refusal_or_a_long_rate_limit_is_returned_not_waited_for() {
     use std::sync::atomic::Ordering::SeqCst;
     // A plain 403 is a refusal: no retry.
     let (api, seen) = canned(vec!["HTTP/1.1 403 Forbidden", "HTTP/1.1 200 OK"]);
-    let forge = Forge::new(
-        Backend::GitHub,
-        Http::new(Backend::GitHub, Some(&api), "t".into()),
-    );
+    let forge = Forge::new(Backend::GitHub, local_http(Backend::GitHub, &api));
     let error = forge.repo(&repo()).await.unwrap_err();
     assert!(
         matches!(error, Error::Status { status: 403, .. }),
@@ -542,8 +541,7 @@ async fn a_refusal_or_a_long_rate_limit_is_returned_not_waited_for() {
         "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 3600",
         "HTTP/1.1 200 OK",
     ]);
-    let http = Http::new(Backend::GitCode, Some(&api), "t".into())
-        .with_max_wait(std::time::Duration::from_secs(5));
+    let http = local_http(Backend::GitCode, &api).with_max_wait(std::time::Duration::from_secs(5));
     let started = std::time::Instant::now();
     let error = Forge::new(Backend::GitCode, http)
         .repo(&repo())
@@ -559,10 +557,7 @@ async fn a_refusal_or_a_long_rate_limit_is_returned_not_waited_for() {
     // Retries stop after three.
     let limited = "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 0";
     let (api, seen) = canned(vec![limited; 5]);
-    let forge = Forge::new(
-        Backend::GitHub,
-        Http::new(Backend::GitHub, Some(&api), "t".into()),
-    );
+    let forge = Forge::new(Backend::GitHub, local_http(Backend::GitHub, &api));
     assert!(forge.repo(&repo()).await.is_err());
     assert_eq!(seen.load(SeqCst), 4);
 }

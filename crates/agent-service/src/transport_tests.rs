@@ -4141,9 +4141,14 @@ async fn postgres_orchestrator_run_is_one_per_thread_and_saves_with_a_revision()
     let f = fixture().await;
     let now = crate::api::now_ms();
     let init = OrchestratorRunInit {
-        project_id: "proj_gitfab".into(),
+        project_id: f
+            .transport
+            .room_project(&f.facts.room_id)
+            .await
+            .unwrap()
+            .unwrap(),
         task_id: "task_1".into(),
-        room_id: "!gitfab-run:example.test".into(),
+        room_id: f.facts.room_id.clone(),
         thread_root: "$gitfab-run-root".into(),
         requester_mxid: "@owner:example.test".into(),
         bindings: serde_json::json!({"coordinator": f.binding, "implementer": f.binding, "reviewer": f.binding}),
@@ -4291,13 +4296,40 @@ async fn postgres_orchestrator_run_is_one_per_thread_and_saves_with_a_revision()
         (cleared.pending_events, cleared.revision),
         (serde_json::json!([]), 2)
     );
+    // A pending first page must not hide later work. Fetch one row at a time and
+    // compare with the full ordered scan, including runs left by earlier tests.
+    let mut later = init.clone();
+    later.task_id = "task_later".into();
+    later.thread_root = "$gitfab-later".into();
+    let other = f
+        .transport
+        .create_orchestrator_run(&later, now)
+        .await
+        .unwrap();
+    let all = f
+        .transport
+        .active_orchestrator_runs("", i64::MAX)
+        .await
+        .unwrap();
+    assert!(all.iter().any(|r| r.id == run.id));
+    assert!(all.iter().any(|r| r.id == other.id));
+    let mut cursor = String::new();
+    for expected in all {
+        let page = f
+            .transport
+            .active_orchestrator_runs(&cursor, 1)
+            .await
+            .unwrap();
+        assert_eq!(page.len(), 1);
+        assert_eq!(page[0].id, expected.id);
+        cursor = expected.id;
+    }
     assert!(
         f.transport
-            .active_orchestrator_runs(10)
+            .active_orchestrator_runs(&cursor, 1)
             .await
             .unwrap()
-            .iter()
-            .any(|r| r.id == run.id)
+            .is_empty()
     );
 
     f.transport
@@ -4311,7 +4343,7 @@ async fn postgres_orchestrator_run_is_one_per_thread_and_saves_with_a_revision()
         .unwrap();
     assert!(
         !f.transport
-            .active_orchestrator_runs(10)
+            .active_orchestrator_runs("", i64::MAX)
             .await
             .unwrap()
             .iter()
@@ -4331,9 +4363,14 @@ async fn postgres_a_finished_task_can_be_started_again_in_a_new_thread() {
     let f = fixture().await;
     let now = crate::api::now_ms();
     let init = OrchestratorRunInit {
-        project_id: "proj_gitfab".into(),
+        project_id: f
+            .transport
+            .room_project(&f.facts.room_id)
+            .await
+            .unwrap()
+            .unwrap(),
         task_id: "task_again".into(),
-        room_id: "!gitfab-again:example.test".into(),
+        room_id: f.facts.room_id.clone(),
         thread_root: "$gitfab-again-1".into(),
         requester_mxid: "@owner:example.test".into(),
         bindings: serde_json::json!({"coordinator": f.binding, "implementer": f.binding, "reviewer": f.binding}),

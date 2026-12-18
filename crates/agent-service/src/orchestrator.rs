@@ -286,9 +286,13 @@ enum Cause<'r> {
 }
 
 impl<R: StageRoom> Orchestrator<'_, R> {
-    /// One pass over the unfinished runs. A failing run does not hold up the others; the first error is
-    /// returned after all were tried.
+    #[cfg(test)]
     pub(crate) async fn pass(&self, now: i64) -> Result<()> {
+        self.pass_page(now, &mut String::new()).await
+    }
+
+    /// Keep each tick bounded. Runs awaiting a human decision must not starve later pages.
+    async fn pass_page(&self, now: i64, after: &mut String) -> Result<()> {
         let mut first = None;
         for command in self.transport.pending_orchestrator_commands(20).await? {
             if let Err(e) = self.command(&command, now).await {
@@ -296,7 +300,13 @@ impl<R: StageRoom> Orchestrator<'_, R> {
                 first.get_or_insert(e);
             }
         }
-        for run in self.transport.active_orchestrator_runs(50).await? {
+        const PAGE: i64 = 50;
+        let runs = self.transport.active_orchestrator_runs(after, PAGE).await?;
+        after.clear();
+        if runs.len() == PAGE as usize {
+            after.clone_from(&runs[PAGE as usize - 1].id);
+        }
+        for run in runs {
             match self.step(run, now).await {
                 Ok(()) | Err(Error::Conflict("orchestrator_run_revision_changed")) => {}
                 Err(e) => {
@@ -1500,6 +1510,7 @@ pub(crate) fn start_controlled(
             stage_timeout_ms,
             team: team.as_deref(),
         };
+        let mut after = String::new();
         let mut interval = tokio::time::interval(std::time::Duration::from_secs(5));
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
@@ -1507,7 +1518,9 @@ pub(crate) fn start_controlled(
             if ctx.stopping() {
                 break;
             }
-            let result = orchestrator.pass(crate::api::now_ms()).await;
+            let result = orchestrator
+                .pass_page(crate::api::now_ms(), &mut after)
+                .await;
             ctx.finish(&result);
         }
     })

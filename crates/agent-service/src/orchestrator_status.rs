@@ -99,7 +99,7 @@ impl BoardStatus {
             res.render(Json(json!({"code": "board_token_required"})));
             return;
         }
-        match self.transport.active_orchestrator_runs(200).await {
+        match self.transport.active_orchestrator_runs("", 200).await {
             Ok(runs) => res.render(Json(agents(&runs))),
             Err(_) => {
                 res.status_code(StatusCode::SERVICE_UNAVAILABLE);

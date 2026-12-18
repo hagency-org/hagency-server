@@ -345,7 +345,7 @@ async fn postgres_a_run_goes_from_spec_to_release_with_one_rework_and_a_signed_j
     assert_eq!(run(&h, &id).await.state, State::Completed);
     assert!(
         !h.f.transport
-            .active_orchestrator_runs(50)
+            .active_orchestrator_runs("", i64::MAX)
             .await
             .unwrap()
             .iter()
@@ -690,7 +690,7 @@ async fn postgres_journal_entries_saved_before_a_crash_are_written_once_on_the_n
 
 fn command(h: &Harness, id: &str, thread: Option<&str>, body: &str) -> RoutedEvent {
     RoutedEvent {
-        event_id: format!("${id}"),
+        event_id: format!("${id}-{}", h.f.binding),
         room_id: h.f.facts.room_id.clone(),
         sender_mxid: h.f.facts.requester_mxid.clone(),
         body: body.into(),
@@ -724,7 +724,7 @@ async fn postgres_encrypted_room_commands_never_post_plaintext() {
     o.pass(now()).await.unwrap();
     assert!(
         h.f.transport
-            .orchestrator_run_in_thread(&h.f.facts.room_id, "$gitfab-cmd-encrypted")
+            .orchestrator_run_in_thread(&h.f.facts.room_id, &start.event_id)
             .await
             .unwrap()
             .is_none(),
@@ -763,7 +763,7 @@ async fn postgres_humans_start_and_confirm_a_run_with_room_commands() {
     // The command message became the task thread; the single Agent of the Room serves every role.
     let run =
         h.f.transport
-            .orchestrator_run_in_thread(&h.f.facts.room_id, "$gitfab-cmd-start")
+            .orchestrator_run_in_thread(&h.f.facts.room_id, &start.event_id)
             .await
             .unwrap()
             .expect("a run for the thread");
@@ -800,7 +800,7 @@ async fn postgres_humans_start_and_confirm_a_run_with_room_commands() {
     let mut stranger = command(
         &h,
         "gitfab-cmd-stranger",
-        Some("$gitfab-cmd-start"),
+        Some(&start.event_id),
         "/gitfab approve",
     );
     stranger.sender_mxid = "@someone-else:example.test".into();
@@ -832,7 +832,7 @@ async fn postgres_humans_start_and_confirm_a_run_with_room_commands() {
     let approve = command(
         &h,
         "gitfab-cmd-approve",
-        Some("$gitfab-cmd-start"),
+        Some(&start.event_id),
         "/gitfab approve",
     );
     h.f.transport

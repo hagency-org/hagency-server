@@ -1079,14 +1079,15 @@ impl TransportStore {
             row.map(OrchestratorRunRow::into_run).transpose()
         }).await
     }
-    /// Runs that have not finished, oldest first.
+    /// Page through unfinished runs in stable order, even when the preceding run has finished.
     pub(crate) async fn active_orchestrator_runs(
         &self,
+        after: &str,
         limit: i64,
     ) -> Result<Vec<OrchestratorRun>> {
         self.db.read_transaction(async |db: &mut AsyncPgConnection| {
-            let rows = sql_query(format!("SELECT {ORCHESTRATOR_RUN_COLUMNS} FROM hagency_agent_v1.orchestrator_runs WHERE state->>'kind' NOT IN ('completed','failed') ORDER BY created_at_ms,id LIMIT $1"))
-                .bind::<BigInt,_>(limit).load::<OrchestratorRunRow>(db).await?;
+            let rows = sql_query(format!("SELECT {ORCHESTRATOR_RUN_COLUMNS} FROM hagency_agent_v1.orchestrator_runs WHERE state->>'kind' NOT IN ('completed','failed') AND id > $2 ORDER BY id LIMIT $1"))
+                .bind::<BigInt,_>(limit).bind::<Text,_>(after).load::<OrchestratorRunRow>(db).await?;
             rows.into_iter().map(OrchestratorRunRow::into_run).collect()
         }).await
     }
