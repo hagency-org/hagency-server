@@ -716,6 +716,29 @@ pub(crate) fn start_shared_controlled(
     )>,
     control: WorkerRuntime,
 ) -> tokio::task::JoinHandle<()> {
+    start_shared_with_interval(
+        inbox,
+        t,
+        g,
+        m,
+        shared,
+        control,
+        std::time::Duration::from_secs(1),
+    )
+}
+
+pub(crate) fn start_shared_with_interval(
+    inbox: Inbox,
+    t: TransportStore,
+    g: Gateway,
+    m: MatrixClient,
+    shared: Option<(
+        crate::domain::DomainStore,
+        crate::management_types::ManagementPolicy,
+    )>,
+    control: WorkerRuntime,
+    poll_interval: std::time::Duration,
+) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let mut route_cursor = String::new();
         let mut reply_cursor = String::new();
@@ -731,7 +754,7 @@ pub(crate) fn start_shared_controlled(
             ($name:literal, $wake:expr, $ctx:ident, $pass:expr) => {
                 async {
                     let $ctx = control.queue($name);
-                    let mut interval = tokio::time::interval(std::time::Duration::from_secs(1));
+                    let mut interval = tokio::time::interval(poll_interval);
                     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
                     loop {
                         tokio::select! {

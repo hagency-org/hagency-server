@@ -2929,13 +2929,15 @@ async fn committed_inbox_and_reply_wake_idle_workers() {
         )
         .unwrap();
         let control = WorkerRuntime::default();
-        let worker = crate::workers::start_shared_controlled(
+        let worker = crate::workers::start_shared_with_interval(
             inbox.clone(),
             f.transport.clone(),
             gateway,
             matrix,
             None,
             control.clone(),
+            // Keep fallback polling outside both deadlines even on a busy CI runner.
+            Duration::from_secs(60),
         );
 
         // Consume the immediate startup ticks before enqueueing either job.
@@ -2960,7 +2962,7 @@ async fn committed_inbox_and_reply_wake_idle_workers() {
             .accept("wake-routing", serde_json::json!({"events":[]}), now)
             .await
             .unwrap();
-        timeout(Duration::from_millis(75), async {
+        timeout(Duration::from_secs(5), async {
             while inbox
                 .pending()
                 .await
@@ -2968,7 +2970,7 @@ async fn committed_inbox_and_reply_wake_idle_workers() {
                 .iter()
                 .any(|row| row.id == "wake-routing")
             {
-                tokio::task::yield_now().await;
+                tokio::time::sleep(Duration::from_millis(10)).await;
             }
         })
         .await
@@ -2987,7 +2989,7 @@ async fn committed_inbox_and_reply_wake_idle_workers() {
             )
             .await
             .unwrap();
-        timeout(Duration::from_millis(75), observed.notified())
+        timeout(Duration::from_secs(5), observed.notified())
             .await
             .expect("reply worker should reach the gateway before the next tick");
         control.begin_shutdown();
