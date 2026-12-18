@@ -12,7 +12,7 @@ repository = "https://github.com/chrislearn/hagency-server"
 publish = false
 
 [workspace.dependencies]
-# Git branches select upstream sources; Cargo.lock pins exact embedded revisions.
+# Embedded upstream sources are pinned to exact revisions in both manifests.
 anyhow = "1"
 base64 = "0.23"
 camino = "1"
@@ -35,8 +35,8 @@ ipnet = "2.12"
 js-sys = "0.3.95"
 libc = "0.2"
 log = "0.4.29"
-palpo = { git = "https://github.com/palpo-im/palpo.git", rev = "0ed15e81e2276add65fac8581be8c5c2abc8467e" }
-palpo-core = { git = "https://github.com/palpo-im/palpo.git", rev = "0ed15e81e2276add65fac8581be8c5c2abc8467e", features = ["markdown", "html"] }
+palpo = { git = "https://github.com/palpo-im/palpo.git", rev = "5b4dc1ebbb267647b42785e37a30bb549a6a6d5b" }
+palpo-core = { git = "https://github.com/palpo-im/palpo.git", rev = "5b4dc1ebbb267647b42785e37a30bb549a6a6d5b", features = ["markdown", "html"] }
 pasion-backend = { git = "https://github.com/meldry-com/pasion.git", rev = "c027173d7d953c6cc78b5d9dfe90fcbfb58b05f9", features = ["cedar"] }
 pasion-config = { git = "https://github.com/meldry-com/pasion.git", rev = "c027173d7d953c6cc78b5d9dfe90fcbfb58b05f9" }
 pasion-data = { git = "https://github.com/meldry-com/pasion.git", rev = "c027173d7d953c6cc78b5d9dfe90fcbfb58b05f9" }

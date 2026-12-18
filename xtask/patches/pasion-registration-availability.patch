@@ -1,30 +1,36 @@
 --- a/crates/frontend/src/pages/register.rs
 +++ b/crates/frontend/src/pages/register.rs
-@@ -37,14 +37,11 @@
+@@ -50,7 +50,16 @@
+                 div { class: "alert alert-critical", "{e}" }
+             }
          },
-         None => rsx! {
-             Layout {
--                RegisterPage {
--                    authorization_grant_id: authorization_grant_id.clone(),
--                    providers: ProvidersResponse {
--                        providers: vec![],
--                        password_login_enabled: true,
--                        password_registration_enabled: true,
--                        account_recovery_allowed: true,
--                    },
+-        None => rsx! { Layout { p { "Loading…" } } },
++        None => rsx! {
++            Layout {
 +                div { class: "login-page",
 +                    div { class: "login-container", role: "status",
 +                        LoadingSpinner {}
 +                        p { "Checking registration availability…" }
 +                    }
-                 }
-             }
-         },
-@@ -58,11 +56,29 @@
++                }
++            }
++        },
+     }
+ }
+
+@@ -137,18 +146,34 @@
+     let mut submitting = use_signal(|| false);
+     let mut error = use_signal(|| None::<String>);
      let nav = navigator();
-     let has_providers = !providers.providers.is_empty();
+-    if providers.registration_mode.as_deref() == Some("closed") {
+-        return rsx! { p { "Registration is closed. Contact your administrator for an account." } };
+-    }
+     let needs_token = providers.registration_token_required;
+     let has_providers = !providers.providers.is_empty()
+         && providers.registration_mode.as_deref() != Some("invite_only");
      let reg_enabled = providers.password_registration_enabled;
-+    let registration_closed = !reg_enabled && !has_providers;
++    let registration_closed = providers.registration_mode.as_deref() == Some("closed")
++        || (!reg_enabled && !has_providers);
 
      rsx! {
          div { class: "login-page",
@@ -52,9 +58,18 @@
 
                  if let Some(ref err) = *error.read() {
                      div { class: "alert alert-critical",
-@@ -82,13 +97,17 @@
-                             e.prevent_default();
+@@ -156,7 +181,7 @@
+                     }
+                 }
+
+-                if reg_enabled {
++                if !registration_closed && reg_enabled {
+                     form {
+                         class: "form-root",
+                         onsubmit: move |e| {
+@@ -164,13 +189,17 @@
                              e.stop_propagation();
+                             let token = needs_token.then(|| invitation.to_string());
                              let user = username.to_string();
 -                            let em = email.to_string();
 +                            let em = email().trim().to_owned();
@@ -71,16 +86,16 @@
                                  return;
                              }
                              if pw.is_empty() {
-@@ -110,7 +129,7 @@
-                                     "/auth/register",
+@@ -193,7 +222,7 @@
                                      serde_json::json!({
                                          "username": user,
+                                         "registration_token": token,
 -                                        "email": if em.is_empty() { serde_json::Value::Null } else { serde_json::Value::String(em) },
 +                                        "email": em,
                                          "phone": if ph.is_empty() { serde_json::Value::Null } else { serde_json::Value::String(ph) },
                                          "password": pw,
                                          "password_confirm": pw2,
-@@ -160,10 +179,12 @@
+@@ -245,10 +274,12 @@
                          }
 
                          div { class: "form-field",
@@ -94,7 +109,23 @@
                                  autocomplete: "email",
                                  placeholder: "your@email.com",
                                  value: "{email}",
-@@ -211,10 +233,12 @@
+@@ -285,13 +316,13 @@
+                     }
+                 }
+
+-                if has_providers && reg_enabled {
++                if !registration_closed && has_providers && reg_enabled {
+                     div { class: "login-divider",
+                         span { "or" }
+                     }
+                 }
+
+-                if has_providers {
++                if !registration_closed && has_providers {
+                     div { class: "login-providers",
+                         for provider in providers.providers.iter() {
+                             a {
+@@ -303,10 +334,12 @@
                      }
                  }
 
