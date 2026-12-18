@@ -110,6 +110,7 @@ svg { display: block; }
 
 .inset-0 { top: 0; right: 0; bottom: 0; left: 0; }
 .top-0 { top: 0; }
+.top-1 { top: 0.25rem; }
 .top-2\.5 { top: 0.625rem; }
 .top-10 { top: 2.5rem; }
 .top-full { top: 100%; }
@@ -117,6 +118,7 @@ svg { display: block; }
 .left-2\.5 { left: 0.625rem; }
 .right-0 { right: 0; }
 .right-3 { right: 0.75rem; }
+.right-1 { right: 0.25rem; }
 .right-4 { right: 1rem; }
 .bottom-4 { bottom: 1rem; }
 .-top-1 { top: -0.25rem; }
@@ -167,6 +169,7 @@ svg { display: block; }
 .max-h-\[600px\] { max-height: 600px; }
 .max-h-\[60vh\] { max-height: 60vh; }
 .max-h-\[80vh\] { max-height: 80vh; }
+.max-h-\[90vh\] { max-height: 90vh; }
 
 .w-2 { width: 0.5rem; }
 .w-2\.5 { width: 0.625rem; }
@@ -235,6 +238,7 @@ svg { display: block; }
 .pb-1 { padding-bottom: 0.25rem; }
 .pb-2 { padding-bottom: 0.5rem; }
 .pl-8 { padding-left: 2rem; }
+.pr-11 { padding-right: 2.75rem; }
 
 .m-0 { margin: 0; }
 .-mx-4 { margin-left: -1rem; margin-right: -1rem; }
@@ -274,6 +278,7 @@ svg { display: block; }
 /* ── Grid ── */
 
 .grid-cols-2 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+.grid-cols-1 { grid-template-columns: minmax(0, 1fr); }
 .grid-cols-3 { grid-template-columns: repeat(3, minmax(0, 1fr)); }
 
 @media (min-width: 768px) {
@@ -287,6 +292,8 @@ svg { display: block; }
   .lg\:px-6 { padding-left: 1.5rem; padding-right: 1.5rem; }
 }
 @media (min-width: 640px) {
+  .sm\:grid-cols-2 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .sm\:col-span-2 { grid-column: span 2 / span 2; }
   .sm\:flex-row { flex-direction: row; }
   .sm\:justify-end { justify-content: flex-end; }
   .sm\:space-x-2 > :not(:first-child) { margin-left: 0.5rem; }
