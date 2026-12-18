@@ -2425,3 +2425,5 @@ fn version12_room_ids_are_opaque_but_user_ids_still_require_servers() {
         assert!(matrix_id(invalid, if invalid.starts_with('@') { '@' } else { '!' }).is_err());
     }
 }
+#[path = "domain_room_owners_tests.rs"]
+mod room_owners;

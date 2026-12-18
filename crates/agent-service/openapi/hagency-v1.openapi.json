@@ -17715,7 +17715,7 @@
     "crates/agent-service/src/workers.rs": "33bf918960828c3cabf3aa5a7debadce08a08a37fbe2b6ee7bda97dc5e4c0407",
     "crates/agent-service/src/transport.rs": "67219a466ef4f1d096b5727e87bb590ea6b5935327642793c370622d3a26dc39",
     "crates/agent-service/src/owner_direct.rs": "8b00c34274b1cc100c347cb46f96fd88dbee9f1611aa6eedfe3501dc31bf58fa",
-    "crates/agent-service/src/domain.rs": "c31be4dab8c7d61b4fb83851c24bac681179a108f96bc4fc5f9f996122a73f7b",
+    "crates/agent-service/src/domain.rs": "99bd0b69a81112b59b5e0fba7107377157db3784bbd3d5cae0b235dc769556fc",
     "crates/agent-service/src/matrix_client.rs": "20ddefe8bd2a726b0c06bc5a68ef212f6d88791d2c834459e066f057bba149c5",
     "crates/agent-service/src/worker_runtime.rs": "2f725dcb270b36913702c7073bca1d27a62c9c9672d8e9035a0854cf9cc39be2",
     "crates/agent-service/src/transport_e2ee.rs": "4a50ca66bf006dc9b2c6a08e671ebc22107aa17a185881f31d41a1cff4e8e13e",
