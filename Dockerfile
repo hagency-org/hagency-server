@@ -14,6 +14,8 @@ FROM rust:1.99-bookworm AS build
 RUN apt-get update && apt-get install -y --no-install-recommends libpq-dev cmake clang && rm -rf /var/lib/apt/lists/*
 WORKDIR /build
 COPY --from=workspace /workspace/ ./
+COPY crates/gitfab-events ./crates/gitfab-events
+COPY crates/gitfab-forge ./crates/gitfab-forge
 ARG SERVER_BUILD_JOBS=1
 # Store the dependency artifacts and their source paths in an exportable image
 # layer. Remove every locally compiled placeholder before copying real inputs.

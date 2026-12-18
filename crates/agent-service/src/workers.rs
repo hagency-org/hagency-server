@@ -185,6 +185,20 @@ pub(crate) async fn route_controlled(
             let Some(event) = parse_event(raw) else {
                 continue;
             };
+            if t.gitfab_commands()
+                && !event.encrypted
+                && !event.is_edit
+                && crate::orchestrator::is_command(&event.body)
+            {
+                if t.record_orchestrator_command(&event, transaction.received_at_ms)
+                    .await
+                    .is_err()
+                {
+                    ctx.failure("routing_unavailable");
+                    retry = true;
+                }
+                continue;
+            }
             let (event_id, room_id, sender) = (
                 event.event_id.as_str(),
                 event.room_id.as_str(),

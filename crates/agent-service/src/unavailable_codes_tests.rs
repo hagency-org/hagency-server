@@ -69,6 +69,7 @@ const COULD_NOT_SERVE: &[&str] = &[
     "domain_unavailable",
     "domain_writer_busy",
     "encoding_failed",
+    "gitfab_journal_poisoned",
     "encrypted_candidate_capacity",
     "entity_id_unavailable",
     "event_received_clock_changed",

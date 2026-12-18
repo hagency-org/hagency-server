@@ -18050,13 +18050,13 @@
     }
   },
   "x-source-sha256": {
-    "crates/agent-service/src/api.rs": "115fcf716676a918ea8d04d63b8284253e36061366a728e67508e3c341cf9d3d",
+    "crates/agent-service/src/api.rs": "811c15d58fce4d2e7cf3ac519ab7b8653a1278c2fa9bbdf7ab372d805940e2c7",
     "crates/agent-service/src/api_transport.rs": "d8297068dc37ef00d6fb88f59949074f98ea91553fe12d763456815099d1e508",
     "crates/agent-service/src/transport_history.rs": "94304dc22c09950731ab3dfbbdef23902eb1c3705a3eed2f145f24c062ca26df",
     "crates/agent-service/src/api_configuration.rs": "300a8bc39ea2de23d653b7492787d7392323cc37c2fb979d6a60c83d6fa6c81f",
     "crates/agent-service/src/api_project_board.rs": "e28504c9036e9a070e5481c85267e74d602fdb3e18185dd227b95b7effd82160",
-    "crates/agent-service/src/workers.rs": "35e8760c4bfc680e9381597be2519012b861d1bf0a2770a5457d6b86e2715eed",
-    "crates/agent-service/src/transport.rs": "d4315942b053e0e07278bc727175e47a6aeff559711a67a49e5274fb8ea0d01f",
+    "crates/agent-service/src/workers.rs": "84cef9f88090e216fb3f787efaaaefa72d58812da26107986ea6141787a8ae2c",
+    "crates/agent-service/src/transport.rs": "a4d088d9f1be4868fcffb7dc1ce3579cfcaeab8323921ea6f8b6ad2f36b41d2a",
     "crates/agent-service/src/owner_direct.rs": "8b00c34274b1cc100c347cb46f96fd88dbee9f1611aa6eedfe3501dc31bf58fa",
     "crates/agent-service/src/domain.rs": "99bd0b69a81112b59b5e0fba7107377157db3784bbd3d5cae0b235dc769556fc",
     "crates/agent-service/src/matrix_client.rs": "bb396e381b7b4a5c69a9892866f3609dab9544da33b151273747efee3c63a740",
