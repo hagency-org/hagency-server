@@ -14,7 +14,7 @@ chrono.workspace = true
 chrono-tz = { version = "=0.10.4", default-features = false, features = ["std"] }
 horme.workspace = true
 diesel.workspace = true
-diesel_migrations = "2.3"
+diesel_migrations = "2.4"
 diesel-async = { workspace = true, features = ["deadpool", "async-connection-wrapper"] }
 tokio.workspace = true
 tracing.workspace = true
