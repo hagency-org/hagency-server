@@ -16,9 +16,8 @@ publish = false
 anyhow = "1"
 base64 = "0.23"
 camino = "1"
-chrono = { version = "0.4.44", features = ["serde"] }
 clap = { version = "4", features = ["derive"] }
-diesel = { version = "2.4", features = ["postgres", "serde_json", "chrono"] }
+diesel = { version = "2.4", features = ["postgres", "serde_json", "jiff"] }
 diesel-async = { version = "~0.10.1", features = ["postgres", "deadpool"] }
 horme = { version = "=0.4.0", default-features = false, features = ["postgres", "deadpool"] }
 deadpool = { version = "0.13", features = ["rt_tokio_1"] }
@@ -31,6 +30,7 @@ gloo-net = "0.8"
 gloo-storage = "0.4.0"
 gloo-timers = "0.4"
 hex = "0.4"
+jiff = { version = "1.1.1", default-features = false, features = ["std"] }
 ipnet = "2.12"
 js-sys = "0.3.95"
 libc = "0.2"

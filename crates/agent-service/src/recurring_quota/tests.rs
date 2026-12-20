@@ -1,9 +1,7 @@
 use super::*;
 
 fn ms(value: &str) -> u64 {
-    DateTime::parse_from_rfc3339(value)
-        .unwrap()
-        .timestamp_millis() as u64
+    value.parse::<jiff::Timestamp>().unwrap().as_millisecond() as u64
 }
 fn calendar(cadence: Cadence, zone: &str) -> Calendar {
     Calendar {
@@ -103,8 +101,10 @@ fn nonexistent_midnight_starts_at_first_valid_instant() {
 #[test]
 fn repeated_midnight_starts_at_first_occurrence() {
     let c = calendar(Cadence::Daily, "America/Havana");
-    let p = c.period_at(ms("2026-11-01T12:00:00-05:00")).unwrap();
-    assert_eq!(p.start_ms, ms("2026-11-01T00:00:00-04:00"));
+    let p = c.period_at(ms("2025-11-02T00:30:00-04:00")).unwrap();
+    let repeated = c.period_at(ms("2025-11-02T00:30:00-05:00")).unwrap();
+    assert_eq!(p, repeated);
+    assert_eq!(p.start_ms, ms("2025-11-02T00:00:00-04:00"));
     assert_eq!(p.end_ms - p.start_ms, 25 * 3_600_000);
 }
 
@@ -139,7 +139,15 @@ fn rejects_fabricated_calendar_windows() {
 
 #[test]
 fn invalid_zone_time_and_amount_fail_without_defaults() {
-    for zone in ["", "local", "+08:00", "Mars/Olympus", " Asia/Shanghai"] {
+    for zone in [
+        "",
+        "local",
+        "+08:00",
+        "Mars/Olympus",
+        " Asia/Shanghai",
+        "Etc/Unknown",
+        "asia/shanghai",
+    ] {
         assert_eq!(
             calendar(Cadence::Daily, zone).validate(),
             Err(Error::TimeZone)

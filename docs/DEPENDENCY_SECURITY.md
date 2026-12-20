@@ -81,6 +81,12 @@ JOSE NumericDate values remain integer seconds. Fractional timestamps before
 the Unix epoch now round down to the containing second. The audit still
 reports zero unresolved vulnerabilities and the same five informational warnings.
 
+The server, Agent service and frontend now use Jiff directly. The Agent
+service uses the bundled IANA database for calendar boundaries. Removing
+`chrono-tz` leaves four informational warnings and zero unresolved
+vulnerability records. Palpo, Diesel and `cedar-policy-core` still pull in
+`chrono` transitively. The existing review expiration is unchanged.
+
 ## Automated review policy
 
 `python3 scripts/audit-dependencies.py` runs cargo-audit against a fresh RustSec

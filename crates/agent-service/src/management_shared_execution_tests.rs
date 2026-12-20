@@ -41,9 +41,10 @@ fn recurring_fixture_calendar(
 
 #[test]
 fn recurring_fixture_grant_survives_ticket_expiry_near_midnight() {
-    let now = chrono::DateTime::parse_from_rfc3339("2026-11-13T07:59:45Z")
+    let now = "2026-11-13T07:59:45Z"
+        .parse::<jiff::Timestamp>()
         .unwrap()
-        .timestamp_millis() as u64;
+        .as_millisecond() as u64;
     let (calendar, period) = recurring_fixture_calendar(now);
     assert_eq!(calendar.time_zone, "UTC");
     assert!(period.end_ms - now > 120_000);

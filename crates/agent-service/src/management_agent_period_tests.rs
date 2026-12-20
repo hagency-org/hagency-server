@@ -219,11 +219,7 @@ async fn pool_renewal_policy_manual_pool_publication_renews_existing_agents_with
 /// The same persistent approval/receipt path must respect each owner calendar,
 /// including the exact boundary and the short/long periods around DST.
 async fn calendar_boundary_renewal(cadence: Cadence, boundary: &str, end: &str) {
-    let ms = |value: &str| {
-        chrono::DateTime::parse_from_rfc3339(value)
-            .unwrap()
-            .timestamp_millis()
-    };
+    let ms = |value: &str| value.parse::<jiff::Timestamp>().unwrap().as_millisecond();
     let boundary = ms(boundary);
     let end = ms(end);
     let calendar = Calendar {
