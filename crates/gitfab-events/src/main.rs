@@ -448,7 +448,7 @@ fn run(command: Command) -> Result<bool, String> {
             Ok(failures.is_empty())
         }
         Command::Manifest { dir } => {
-            let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+            let now = format!("{:.0}", jiff::Timestamp::now());
             match evidence::manifest(&dir, &now) {
                 Ok(manifest) => {
                     let files = manifest["files"].as_array().map_or(0, Vec::len);

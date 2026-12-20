@@ -255,8 +255,17 @@ fn check(value: &Value, path: &str, kind: Kind) -> Result<(), Error> {
                 && s.bytes()
                     .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
         }),
-        Time => text()
-            .is_some_and(|s| s.ends_with('Z') && chrono::DateTime::parse_from_rfc3339(s).is_ok()),
+        Time => text().is_some_and(|s| {
+            // Jiff also accepts compact dates and times without seconds.
+            let bytes = s.as_bytes();
+            bytes.get(4) == Some(&b'-')
+                && bytes.get(7) == Some(&b'-')
+                && bytes.get(13) == Some(&b':')
+                && bytes.get(16) == Some(&b':')
+                && matches!(bytes.get(19), Some(b'.' | b'Z'))
+                && s.ends_with('Z')
+                && s.parse::<jiff::Timestamp>().is_ok()
+        }),
         Int => value.as_i64().is_some(),
         Array => value.is_array(),
         Object => value.as_object().is_some_and(|m| !m.is_empty()),
@@ -365,6 +374,20 @@ pub(crate) mod tests {
             "actor_id": "@coordinator:example.org", "input_digest": digest('a'), "output_digest": null,
             "artifact_refs": [], "request_id": "req-1", "signature": null
         })
+    }
+
+    #[test]
+    fn timestamps_require_utc_and_full_rfc3339_time() {
+        for valid in ["2026-11-12T03:00:00Z", "2026-11-12T03:00:00.123Z"] {
+            check(&json!(valid), "timestamp", Time).unwrap();
+        }
+        for invalid in [
+            "20261112T030000Z",
+            "2026-11-12T03:00Z",
+            "2026-11-12T03:00:00+00:00",
+        ] {
+            assert!(check(&json!(invalid), "timestamp", Time).is_err());
+        }
     }
 
     #[test]

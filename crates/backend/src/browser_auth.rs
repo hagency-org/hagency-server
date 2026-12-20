@@ -32,7 +32,7 @@ fn err(status: u16, code: &'static str, message: &'static str) -> AuthError {
     }
 }
 fn millis() -> i64 {
-    chrono::Utc::now().timestamp_millis()
+    jiff::Timestamp::now().as_millisecond()
 }
 fn secret() -> String {
     use base64::Engine;

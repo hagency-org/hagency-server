@@ -72,6 +72,21 @@ The complete lockfile audit reports zero vulnerability records and the same
 five informational warnings with unchanged advisory fingerprints. The review
 dispositions and expiration date are unchanged.
 
+The follow-up pins [Pasion #246](https://github.com/meldry-com/pasion/pull/246)
+at `90b799c2` and [Palpo #843](https://github.com/palpo-im/palpo/pull/843) at
+[its merge commit](https://github.com/palpo-im/palpo/commit/a745a0baf420f7469c8c37df3123b4354b34a33a). Both use Salvo 2.0.0-rc.3 alongside the host. Pasion now uses Jiff
+for timestamps and signed durations, keeps runtime timeouts on
+`std::time::Duration`, and converts timestamps at the Isochron boundary.
+JOSE NumericDate values remain integer seconds. Fractional timestamps before
+the Unix epoch now round down to the containing second. The audit still
+reports zero unresolved vulnerabilities and the same five informational warnings.
+
+The server, Agent service and frontend now use Jiff directly. The Agent
+service uses the bundled IANA database for calendar boundaries. Removing
+`chrono-tz` leaves four informational warnings and zero unresolved
+vulnerability records. Palpo, Diesel and `cedar-policy-core` still pull in
+`chrono` transitively. The existing review expiration is unchanged.
+
 ## Automated review policy
 
 `python3 scripts/audit-dependencies.py` runs cargo-audit against a fresh RustSec

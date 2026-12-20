@@ -389,7 +389,7 @@ fn container(project: &str) -> String {
 }
 
 fn now() -> String {
-    chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string()
+    format!("{:.0}", jiff::Timestamp::now())
 }
 
 fn sha256(bytes: &[u8]) -> String {

@@ -10,10 +10,10 @@ name = "gitfab-runner"
 path = "src/main.rs"
 
 [dependencies]
-chrono.workspace = true
 clap.workspace = true
 hagency-gitfab-events = { path = "../gitfab-events" }
 hex.workspace = true
+jiff.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 
