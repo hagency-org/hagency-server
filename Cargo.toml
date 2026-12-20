@@ -35,8 +35,8 @@ ipnet = "2.12"
 js-sys = "0.3.95"
 libc = "0.2"
 log = "0.4.29"
-palpo = { git = "https://github.com/palpo-im/palpo.git", rev = "693cd50ab9a4a5986d1278022c3da7127ac373d6" }
-palpo-core = { git = "https://github.com/palpo-im/palpo.git", rev = "693cd50ab9a4a5986d1278022c3da7127ac373d6", features = ["markdown", "html"] }
+palpo = { git = "https://github.com/palpo-im/palpo.git", rev = "a745a0baf420f7469c8c37df3123b4354b34a33a" }
+palpo-core = { git = "https://github.com/palpo-im/palpo.git", rev = "a745a0baf420f7469c8c37df3123b4354b34a33a", features = ["markdown", "html"] }
 pasion-backend = { git = "https://github.com/meldry-com/pasion.git", rev = "90b799c26dba069a15b26e5b9206aa0fd8dd1d13", features = ["cedar"] }
 pasion-config = { git = "https://github.com/meldry-com/pasion.git", rev = "90b799c26dba069a15b26e5b9206aa0fd8dd1d13" }
 pasion-data = { git = "https://github.com/meldry-com/pasion.git", rev = "90b799c26dba069a15b26e5b9206aa0fd8dd1d13" }
