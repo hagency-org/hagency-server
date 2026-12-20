@@ -74,7 +74,7 @@ dispositions and expiration date are unchanged.
 
 The follow-up pins [Pasion #246](https://github.com/meldry-com/pasion/pull/246)
 at `90b799c2` and [Palpo #843](https://github.com/palpo-im/palpo/pull/843) at
-`a745a0ba`. Both use Salvo 2.0.0-rc.3 alongside the host. Pasion now uses Jiff
+[its merge commit](https://github.com/palpo-im/palpo/commit/a745a0baf420f7469c8c37df3123b4354b34a33a). Both use Salvo 2.0.0-rc.3 alongside the host. Pasion now uses Jiff
 for timestamps and signed durations, keeps runtime timeouts on
 `std::time::Duration`, and converts timestamps at the Isochron boundary.
 JOSE NumericDate values remain integer seconds. Fractional timestamps before
