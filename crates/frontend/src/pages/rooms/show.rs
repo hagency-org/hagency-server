@@ -565,10 +565,7 @@ pub fn RoomShow(room_id: String) -> Element {
                                                         if date_str.is_empty() {
                                                             return;
                                                         }
-                                                        let ts_ms = chrono::NaiveDate::parse_from_str(&date_str, "%Y-%m-%d")
-                                                            .ok()
-                                                            .and_then(|d| d.and_hms_opt(0, 0, 0))
-                                                            .and_then(|dt| dt.and_utc().timestamp_millis().try_into().ok())
+                                                        let ts_ms = crate::utils::date::utc_date_ms(&date_str, jiff::civil::time(0, 0, 0, 0))
                                                             .unwrap_or(0u64);
                                                         if ts_ms == 0 {
                                                             show_toast("Invalid date", ToastVariant::Error);
@@ -823,13 +820,7 @@ fn RoomMessages(room_id: String) -> Element {
                                             format!("[{}]", msg.event_type)
                                         });
                                         let ts = msg.origin_server_ts;
-                                        let time_str = if ts > 0 {
-                                            chrono::DateTime::from_timestamp_millis(ts as i64)
-                                                .map(|dt| dt.format("%Y-%m-%d %H:%M:%S").to_string())
-                                                .unwrap_or_else(|| "-".to_string())
-                                        } else {
-                                            "-".to_string()
-                                        };
+                                        let time_str = crate::utils::date::format_timestamp(ts);
                                         let event_id = msg.event_id.clone();
                                         rsx! {
                                             div {
@@ -1019,13 +1010,7 @@ fn RoomForwardExtremities(room_id: String) -> Element {
                                     {
                                         let event_id = ext.event_id.clone();
                                         let ts = ext.received_ts;
-                                        let time_str = if ts > 0 {
-                                            chrono::DateTime::from_timestamp_millis(ts)
-                                                .map(|dt| dt.format("%Y-%m-%d %H:%M:%S").to_string())
-                                                .unwrap_or_else(|| "-".to_string())
-                                        } else {
-                                            "-".to_string()
-                                        };
+                                        let time_str = crate::utils::date::format_timestamp(ts.try_into().unwrap_or_default());
                                         rsx! {
                                             div {
                                                 key: "{event_id}",

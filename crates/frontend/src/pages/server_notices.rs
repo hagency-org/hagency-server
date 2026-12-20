@@ -41,8 +41,8 @@ fn save_notice_history(entries: &[NoticeHistoryEntry]) {
 
 fn add_notice_to_history(user_id: &str, message: &str, event_id: &str) {
     let mut history = load_notice_history();
-    let now = chrono::Utc::now()
-        .format("%Y-%m-%d %H:%M:%S UTC")
+    let now = jiff::Timestamp::now()
+        .strftime("%Y-%m-%d %H:%M:%S UTC")
         .to_string();
     history.insert(
         0,

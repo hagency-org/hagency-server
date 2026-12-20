@@ -45,7 +45,9 @@ pub fn add_typed_notification(
         *counter
     };
 
-    let timestamp = chrono::Utc::now().format("%Y-%m-%d %H:%M:%S").to_string();
+    let timestamp = jiff::Timestamp::now()
+        .strftime("%Y-%m-%d %H:%M:%S")
+        .to_string();
 
     let mut notifications = NOTIFICATIONS.write();
     notifications.insert(

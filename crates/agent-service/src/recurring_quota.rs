@@ -1,8 +1,9 @@
 //! Calendar and decision contract for owner-authorized recurring allowances.
 //! Pure descriptions only: callers must authenticate owner consent and commit
 //! each period atomically. No clock, process, database or spending authority.
-use chrono::{DateTime, Datelike, Days, NaiveDate, TimeZone, Utc};
-use chrono_tz::{GapInfo, Tz};
+use jiff::civil::Date;
+use jiff::tz::{TimeZone, TimeZoneDatabase};
+use jiff::{Timestamp, ToSpan};
 use serde::{Deserialize, Serialize};
 
 const MAX_EXACT: u64 = 9_007_199_254_740_991;
@@ -63,23 +64,13 @@ pub enum Error {
     Usage,
 }
 
-fn timestamp(value: DateTime<Tz>) -> Result<u64, Error> {
-    u64::try_from(value.timestamp_millis())
-        .ok()
-        .filter(|n| *n <= MAX_EXACT)
-        .ok_or(Error::Date)
-}
-
-/// Earliest valid boundary. Some zones change offset at midnight; adding 24 h
-/// or requiring midnight to be unique would issue the wrong period there.
-fn midnight(zone: Tz, date: NaiveDate) -> Result<u64, Error> {
-    let local = date.and_hms_opt(0, 0, 0).ok_or(Error::Date)?;
-    timestamp(
-        zone.from_local_datetime(&local)
-            .earliest()
-            .or_else(|| GapInfo::new(&local, &zone).and_then(|gap| gap.end))
-            .ok_or(Error::Date)?,
-    )
+/// Jiff resolves a date to its first valid instant, including midnight gaps
+/// and folds. A skipped date shares its boundary with the next real day.
+fn midnight(zone: &TimeZone, date: Date) -> Result<u64, Error> {
+    let start = date
+        .to_zoned_datetime(zone.clone())
+        .map_err(|_| Error::Date)?;
+    u64::try_from(start.timestamp().as_millisecond()).map_err(|_| Error::Date)
 }
 
 impl Calendar {
@@ -87,59 +78,55 @@ impl Calendar {
         self.zone().map(|_| ())
     }
 
-    fn zone(&self) -> Result<Tz, Error> {
+    fn zone(&self) -> Result<TimeZone, Error> {
         if self.time_zone.is_empty() || self.time_zone.len() > 128 {
             return Err(Error::TimeZone);
         }
+        let name = self.time_zone.as_str();
         #[cfg(test)]
-        if let Some(read) = test_zones::changed(&self.time_zone) {
-            return read
-                .ok_or(Error::TimeZone)?
-                .parse()
-                .map_err(|_| Error::TimeZone);
+        let changed = test_zones::changed(name);
+        #[cfg(test)]
+        let name = match &changed {
+            Some(read) => read.as_deref().ok_or(Error::TimeZone)?,
+            None => name,
+        };
+        // Use the same IANA rules on every executor, including minimal images.
+        let zone = TimeZoneDatabase::bundled()
+            .get(name)
+            .map_err(|_| Error::TimeZone)?;
+        // Jiff also accepts case variants and the non-IANA Etc/Unknown sentinel.
+        if zone.iana_name() != Some(name) {
+            return Err(Error::TimeZone);
         }
-        self.time_zone.parse().map_err(|_| Error::TimeZone)
+        Ok(zone)
     }
 
     pub fn period_at(&self, now_ms: u64) -> Result<Period, Error> {
         let zone = self.zone()?;
-        let now = i64::try_from(now_ms)
-            .ok()
-            .and_then(DateTime::<Utc>::from_timestamp_millis)
-            .filter(|_| now_ms <= MAX_EXACT)
-            .ok_or(Error::Date)?
-            .with_timezone(&zone);
-        if !(1970..=9998).contains(&now.year()) {
+        let now = Timestamp::from_millisecond(i64::try_from(now_ms).map_err(|_| Error::Date)?)
+            .map_err(|_| Error::Date)?;
+        let date = zone.to_datetime(now).date();
+        if !(1970..=9998).contains(&date.year()) {
             return Err(Error::Date);
         }
-        let date = now.date_naive();
-        let start = match self.cadence {
-            Cadence::Daily => date,
-            Cadence::Weekly => date
-                .checked_sub_days(Days::new(date.weekday().num_days_from_monday().into()))
-                .ok_or(Error::Date)?,
-            Cadence::Monthly => date.with_day(1).ok_or(Error::Date)?,
-        };
-        let end = match self.cadence {
-            Cadence::Daily => start.checked_add_days(Days::new(1)),
-            Cadence::Weekly => start.checked_add_days(Days::new(7)),
-            Cadence::Monthly => {
-                let (year, month) = if start.month() == 12 {
-                    (start.year() + 1, 1)
-                } else {
-                    (start.year(), start.month() + 1)
-                };
-                NaiveDate::from_ymd_opt(year, month, 1)
+        let (start, span) = match self.cadence {
+            Cadence::Daily => (date, 1.day()),
+            Cadence::Weekly => {
+                let monday = date
+                    .checked_sub(date.weekday().to_monday_zero_offset().days())
+                    .map_err(|_| Error::Date)?;
+                (monday, 1.week())
             }
-        }
-        .ok_or(Error::Date)?;
+            Cadence::Monthly => (date.first_of_month(), 1.month()),
+        };
+        let end = start.checked_add(span).map_err(|_| Error::Date)?;
         let period = Period {
             key: match self.cadence {
-                Cadence::Monthly => start.format("%Y-%m").to_string(),
-                _ => start.format("%Y-%m-%d").to_string(),
+                Cadence::Monthly => start.strftime("%Y-%m").to_string(),
+                _ => start.to_string(),
             },
-            start_ms: midnight(zone, start)?,
-            end_ms: midnight(zone, end)?,
+            start_ms: midnight(&zone, start)?,
+            end_ms: midnight(&zone, end)?,
         };
         if period.start_ms > now_ms || now_ms >= period.end_ms {
             return Err(Error::Period);

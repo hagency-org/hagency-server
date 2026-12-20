@@ -62,10 +62,13 @@ pub fn RegistrationTokenList() -> Element {
         let expiry = if expiry_str.is_empty() {
             None
         } else {
-            chrono::NaiveDate::parse_from_str(&expiry_str, "%Y-%m-%d")
-                .ok()
-                .and_then(|d| d.and_hms_opt(23, 59, 59))
-                .map(|dt| dt.and_utc().timestamp_millis() as u64)
+            let Some(ms) =
+                crate::utils::date::utc_date_ms(&expiry_str, jiff::civil::time(23, 59, 59, 0))
+            else {
+                show_toast("Invalid expiry date", ToastVariant::Error);
+                return;
+            };
+            Some(ms)
         };
         let length = if token.is_some() { None } else { Some(16) };
 

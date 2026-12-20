@@ -10,8 +10,7 @@ publish.workspace = true
 
 [dependencies]
 hagency-db-runtime = { path = "../db-runtime" }
-chrono.workspace = true
-chrono-tz = { version = "=0.10.4", default-features = false, features = ["std"] }
+jiff = { workspace = true, features = ["tzdb-bundle-always"] }
 horme.workspace = true
 diesel.workspace = true
 diesel_migrations = "2.4"
