@@ -262,12 +262,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "arraydeque"
-version = "0.5.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7d902e3d592a523def97af8f317b08ce16b7ab854c1985a0c671e6f15cebc236"
-
-[[package]]
 name = "arrayvec"
 version = "0.5.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -812,9 +806,6 @@ name = "bitflags"
 version = "2.13.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3ded4057c258ba199e2d26386d3af3780957ecaee6c4ef4041c6b4b8b97c0b06"
-dependencies = [
- "serde_core",
-]
 
 [[package]]
 name = "bitstream-io"
@@ -1581,26 +1572,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "config"
-version = "0.15.27"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "38e9fbc53afcec54441422f1c596cd054655b32e70e1cbac956651b7b175a404"
-dependencies = [
- "async-trait",
- "convert_case 0.6.0",
- "json5",
- "pathdiff",
- "ron",
- "rust-ini",
- "serde-untagged",
- "serde_core",
- "serde_json",
- "toml 1.1.6+spec-1.1.0",
- "winnow 1.0.4",
- "yaml-rust2",
-]
-
-[[package]]
 name = "const-hex"
 version = "1.19.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1738,15 +1709,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b7bda66e858c683005a53a9a60c69a4aca7eeaa45d124526e389f7aec8e62f38"
 dependencies = [
  "memchr",
-]
-
-[[package]]
-name = "convert_case"
-version = "0.6.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ec182b0ca2f35d8fc196cf3404988fd8b8c739a4d270ff118a398feb0cbec1ca"
-dependencies = [
- "unicode-segmentation",
 ]
 
 [[package]]
@@ -2461,7 +2423,6 @@ dependencies = [
  "bigdecimal",
  "bitflags 2.13.2",
  "byteorder",
- "chrono",
  "diesel_derives",
  "downcast-rs",
  "ipnetwork",
@@ -3347,17 +3308,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "877a4ace8713b0bcf2a4e7eec82529c029f1d0619886d18145fea96c3ffe5c0f"
 
 [[package]]
-name = "erased-serde"
-version = "0.4.10"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d2add8a07dd6a8d93ff627029c51de145e12686fbc36ecb298ac22e74cf02dec"
-dependencies = [
- "serde",
- "serde_core",
- "typeid",
-]
-
-[[package]]
 name = "errno"
 version = "0.3.14"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4146,27 +4096,9 @@ checksum = "e5274423e17b7c9fc20b6e7e208532f9b19825d82dfd615708b70edd83df41f1"
 
 [[package]]
 name = "hashbrown"
-version = "0.16.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "841d1cc9bed7f9236f321df977030373f4a4163ae1a7dbfe1a51a2c1a51d9100"
-dependencies = [
- "foldhash",
-]
-
-[[package]]
-name = "hashbrown"
 version = "0.17.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ed5909b6e89a2db4456e54cd5f673791d7eca6732202bbf2a9cc504fe2f9b84a"
-
-[[package]]
-name = "hashlink"
-version = "0.11.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "824e001ac4f3012dd16a264bec811403a67ca9deb6c102fc5049b32c4574b35f"
-dependencies = [
- "hashbrown 0.16.1",
-]
 
 [[package]]
 name = "headers"
@@ -5108,6 +5040,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "itertools"
+version = "0.16.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "de7aab33a5f321dcd218eee5771b2b5fab21fcc09c39b40b7e2adb8fd882bfe8"
+dependencies = [
+ "either",
+]
+
+[[package]]
 name = "itoa"
 version = "1.0.18"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5341,16 +5282,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c7dd3e281add16813cf673bf74a32249b0aa0d1c8117519a17b3ada5e8552b3c"
 dependencies = [
  "serde_core",
-]
-
-[[package]]
-name = "json5"
-version = "1.3.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "733a844dbd6fef128e98cb4487b887cb55454d92cd9994b1bafe004fabbe670c"
-dependencies = [
- "serde",
- "ucd-trie",
 ]
 
 [[package]]
@@ -5973,16 +5904,6 @@ name = "mime"
 version = "0.3.18"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d5848f5a9e8117cf94f2f90faac24a87ff81600ff8628c1e3deaab572e76bfa1"
-
-[[package]]
-name = "mime-infer"
-version = "5.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0880fad9c29c499859f26e487007ebe42b231c64b2a2f66ee48e9e2d7d1b3d15"
-dependencies = [
- "mime",
- "unicase",
-]
 
 [[package]]
 name = "mime-infer"
@@ -7042,27 +6963,21 @@ dependencies = [
 [[package]]
 name = "palpo"
 version = "0.7.0"
-source = "git+https://github.com/palpo-im/palpo.git?rev=a745a0baf420f7469c8c37df3123b4354b34a33a#a745a0baf420f7469c8c37df3123b4354b34a33a"
+source = "git+https://github.com/palpo-im/palpo.git?rev=18d8e9ed49980dcb5d4bbe4d63dad14c120639de#18d8e9ed49980dcb5d4bbe4d63dad14c120639de"
 dependencies = [
  "anyhow",
  "async-trait",
  "base64 0.23.1",
- "bcrypt",
- "byteorder",
  "bytes",
  "cargo_toml",
  "chksum",
- "chrono",
  "clap",
- "config",
  "cookie",
  "core_affinity",
  "ctor",
  "cyborgtime",
- "data-encoding",
  "diesel",
  "diesel-async 0.9.2",
- "diesel_migrations",
  "dotenvy",
  "dtor",
  "either",
@@ -7077,13 +6992,13 @@ dependencies = [
  "image",
  "indexmap 2.14.2",
  "ipaddress",
- "itertools 0.15.0",
+ "itertools 0.16.0",
+ "jiff 1.1.1",
  "jsonwebtoken",
  "kdl",
  "lru-cache",
- "maplit",
  "mime",
- "mime-infer 5.0.0",
+ "mime-infer",
  "opendal 0.60.0",
  "palpo-core",
  "palpo-data",
@@ -7103,7 +7018,6 @@ dependencies = [
  "salvo",
  "salvo_core",
  "sanitize-filename",
- "scheduled-thread-pool",
  "serde",
  "serde-saphyr",
  "serde_ignored",
@@ -7111,16 +7025,11 @@ dependencies = [
  "serde_regex",
  "sha1 0.11.0",
  "sha2 0.11.3",
- "smallvec",
- "strum",
- "strum_macros",
  "subtle",
  "tempfile",
  "termimad",
  "thiserror 2.0.21",
  "tokio",
- "tokio-stream",
- "tokio-util",
  "toml 1.1.6+spec-1.1.0",
  "tower-service",
  "tracing",
@@ -7136,14 +7045,11 @@ dependencies = [
 [[package]]
 name = "palpo-core"
 version = "0.7.0"
-source = "git+https://github.com/palpo-im/palpo.git?rev=a745a0baf420f7469c8c37df3123b4354b34a33a#a745a0baf420f7469c8c37df3123b4354b34a33a"
+source = "git+https://github.com/palpo-im/palpo.git?rev=18d8e9ed49980dcb5d4bbe4d63dad14c120639de#18d8e9ed49980dcb5d4bbe4d63dad14c120639de"
 dependencies = [
  "as_variant",
- "async-trait",
  "base64 0.23.1",
  "bytes",
- "chrono",
- "cookie",
  "date_header",
  "diesel",
  "ed25519-dalek",
@@ -7154,16 +7060,14 @@ dependencies = [
  "http",
  "http-auth",
  "indexmap 2.14.2",
- "itertools 0.15.0",
+ "itertools 0.16.0",
  "js_int",
  "js_option",
- "jsonwebtoken",
  "konst 0.4.3",
  "maplit",
  "mime",
  "palpo-core-macros",
  "palpo-identifiers-validation",
- "path-slash",
  "percent-encoding",
  "phf 0.14.0",
  "pkcs8",
@@ -7176,10 +7080,8 @@ dependencies = [
  "serde_html_form",
  "serde_json",
  "sha2 0.11.3",
- "tempfile",
  "thiserror 2.0.21",
  "tokio",
- "tokio-util",
  "tracing",
  "url",
  "uuid",
@@ -7190,7 +7092,7 @@ dependencies = [
 [[package]]
 name = "palpo-core-macros"
 version = "0.7.0"
-source = "git+https://github.com/palpo-im/palpo.git?rev=a745a0baf420f7469c8c37df3123b4354b34a33a#a745a0baf420f7469c8c37df3123b4354b34a33a"
+source = "git+https://github.com/palpo-im/palpo.git?rev=18d8e9ed49980dcb5d4bbe4d63dad14c120639de#18d8e9ed49980dcb5d4bbe4d63dad14c120639de"
 dependencies = [
  "as_variant",
  "palpo-identifiers-validation",
@@ -7203,46 +7105,27 @@ dependencies = [
 [[package]]
 name = "palpo-data"
 version = "0.7.0"
-source = "git+https://github.com/palpo-im/palpo.git?rev=a745a0baf420f7469c8c37df3123b4354b34a33a#a745a0baf420f7469c8c37df3123b4354b34a33a"
+source = "git+https://github.com/palpo-im/palpo.git?rev=18d8e9ed49980dcb5d4bbe4d63dad14c120639de#18d8e9ed49980dcb5d4bbe4d63dad14c120639de"
 dependencies = [
- "anyhow",
- "async-trait",
- "base64 0.23.1",
  "byteorder",
- "bytes",
  "chksum",
- "chrono",
- "cookie",
  "deadpool",
  "diesel",
  "diesel-async 0.9.2",
  "diesel_migrations",
  "futures-util",
- "hmac 0.13.0",
  "horme",
- "hyper-util",
  "image",
- "itertools 0.15.0",
- "jsonwebtoken",
  "lru-cache",
- "maplit",
- "mime",
  "palpo-core",
- "path-slash",
  "rand 0.10.5",
  "regex",
- "reqwest 0.13.5",
  "salvo",
  "serde",
  "serde_json",
- "smallvec",
- "tempfile",
  "thiserror 2.0.21",
  "tokio",
- "tokio-util",
- "tower-service",
  "tracing",
- "ulid",
  "url",
  "uuid",
 ]
@@ -7250,7 +7133,7 @@ dependencies = [
 [[package]]
 name = "palpo-identifiers-validation"
 version = "0.7.0"
-source = "git+https://github.com/palpo-im/palpo.git?rev=a745a0baf420f7469c8c37df3123b4354b34a33a#a745a0baf420f7469c8c37df3123b4354b34a33a"
+source = "git+https://github.com/palpo-im/palpo.git?rev=18d8e9ed49980dcb5d4bbe4d63dad14c120639de#18d8e9ed49980dcb5d4bbe4d63dad14c120639de"
 dependencies = [
  "thiserror 2.0.21",
 ]
@@ -7258,7 +7141,7 @@ dependencies = [
 [[package]]
 name = "palpo-server-macros"
 version = "0.7.0"
-source = "git+https://github.com/palpo-im/palpo.git?rev=a745a0baf420f7469c8c37df3123b4354b34a33a#a745a0baf420f7469c8c37df3123b4354b34a33a"
+source = "git+https://github.com/palpo-im/palpo.git?rev=18d8e9ed49980dcb5d4bbe4d63dad14c120639de#18d8e9ed49980dcb5d4bbe4d63dad14c120639de"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -7769,12 +7652,6 @@ name = "path-slash"
 version = "0.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1e91099d4268b0e11973f036e885d652fb0b21fedcf69738c627f94db6a44f42"
-
-[[package]]
-name = "pathdiff"
-version = "0.2.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "df94ce210e5bc13cb6651479fa48d14f601d9858cfe0467f43ae157023b938d3"
 
 [[package]]
 name = "pbkdf2"
@@ -9169,20 +9046,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "ron"
-version = "0.12.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "81116b9531d61eabc41aeb228e4b6b2435bcca3233b98cf3b3077d4e6e9debb3"
-dependencies = [
- "bitflags 2.13.2",
- "once_cell",
- "serde",
- "serde_derive",
- "typeid",
- "unicode-ident",
-]
-
-[[package]]
 name = "rsa"
 version = "0.10.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -9583,7 +9446,7 @@ dependencies = [
  "http",
  "indexmap 2.14.2",
  "jiff 1.1.1",
- "mime-infer 6.0.0",
+ "mime-infer",
  "regex",
  "rust-embed",
  "salvo-oapi-macros",
@@ -9677,7 +9540,7 @@ checksum = "2078c73ebac83003f40b8528831d40b8ff633bf8493c5adff69e12f80ede4b76"
 dependencies = [
  "jiff 1.1.1",
  "mime",
- "mime-infer 6.0.0",
+ "mime-infer",
  "path-slash",
  "percent-encoding",
  "salvo_core",
@@ -9714,7 +9577,7 @@ dependencies = [
  "hyper-util",
  "indexmap 2.14.2",
  "mime",
- "mime-infer 6.0.0",
+ "mime-infer",
  "multimap",
  "multra",
  "parking_lot 0.13.0",
@@ -10052,18 +9915,6 @@ dependencies = [
  "serde_core",
  "smallvec",
  "zmij",
-]
-
-[[package]]
-name = "serde-untagged"
-version = "0.1.9"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f9faf48a4a2d2693be24c6289dbe26552776eb7737074e6722891fadbe6c5058"
-dependencies = [
- "erased-serde",
- "serde",
- "serde_core",
- "typeid",
 ]
 
 [[package]]
@@ -10642,24 +10493,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7da8b5736845d9f2fcb837ea5d9e2628564b3b043a70948a3f0b778838c5fb4f"
 
 [[package]]
-name = "strum"
-version = "0.28.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9628de9b8791db39ceda2b119bbe13134770b56c138ec1d3af810d045c04f9bd"
-
-[[package]]
-name = "strum_macros"
-version = "0.28.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ab85eea0270ee17587ed4156089e10b9e6880ee688791d45a905f5b1ca36f664"
-dependencies = [
- "heck",
- "proc-macro2",
- "quote",
- "syn 2.0.119",
-]
-
-[[package]]
 name = "subsecond"
 version = "0.7.10"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -11065,7 +10898,6 @@ dependencies = [
  "futures-core",
  "pin-project-lite",
  "tokio",
- "tokio-util",
 ]
 
 [[package]]
@@ -11386,12 +11218,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6af6ae20167a9ece4bcb41af5b80f8a1f1df981f6391189ce00fd257af04126a"
 
 [[package]]
-name = "typeid"
-version = "1.0.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bc7d623258602320d5c55d1bc22793b57daff0ec7efc270ea7d55ce1d5f5471c"
-
-[[package]]
 name = "typenum"
 version = "1.20.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -11402,12 +11228,6 @@ name = "typewit"
 version = "1.15.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "214ca0b2191785cbc06209b9ca1861e048e39b5ba33574b3cedd58363d5bb5f6"
-
-[[package]]
-name = "ucd-trie"
-version = "0.1.7"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2896d95c02a80c6d6a5d6e953d479f5ddf2dfdb6a244441010e373ac0fb88971"
 
 [[package]]
 name = "ulid"
@@ -12387,17 +12207,6 @@ name = "y4m"
 version = "0.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7a5a4b21e1a62b67a2970e6831bc091d7b87e119e7f9791aef9702e3bef04448"
-
-[[package]]
-name = "yaml-rust2"
-version = "0.11.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b36710ce3a279cfce8465dbab826f161675a262950b922cb2c3663852dfe9eb0"
-dependencies = [
- "arraydeque",
- "encoding_rs",
- "hashlink",
-]
 
 [[package]]
 name = "yansi"
