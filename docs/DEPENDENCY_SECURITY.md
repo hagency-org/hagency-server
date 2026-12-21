@@ -84,8 +84,11 @@ reports zero unresolved vulnerabilities and the same five informational warnings
 The server, Agent service and frontend now use Jiff directly. The Agent
 service uses the bundled IANA database for calendar boundaries. Removing
 `chrono-tz` leaves four informational warnings and zero unresolved
-vulnerability records. Palpo, Diesel and `cedar-policy-core` still pull in
-`chrono` transitively. The existing review expiration is unchanged.
+vulnerability records. The existing review expiration is unchanged.
+
+The [Palpo #859](https://github.com/palpo-im/palpo/pull/859) update pins
+Palpo and Palpo Core at `18d8e9ed`. Palpo now uses Jiff for UTC timestamps
+and formatting. The server still depends on `chrono` through `cedar-policy-core`.
 
 ## Automated review policy
 

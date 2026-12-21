@@ -4,8 +4,8 @@
   "expires_on": "2026-12-29",
   "reviewed_sources": {
     "pasion-jose": "git+https://github.com/meldry-com/pasion.git?rev=90b799c26dba069a15b26e5b9206aa0fd8dd1d13#90b799c26dba069a15b26e5b9206aa0fd8dd1d13",
-    "palpo": "git+https://github.com/palpo-im/palpo.git?rev=a745a0baf420f7469c8c37df3123b4354b34a33a#a745a0baf420f7469c8c37df3123b4354b34a33a",
-    "palpo-core": "git+https://github.com/palpo-im/palpo.git?rev=a745a0baf420f7469c8c37df3123b4354b34a33a#a745a0baf420f7469c8c37df3123b4354b34a33a"
+    "palpo": "git+https://github.com/palpo-im/palpo.git?rev=18d8e9ed49980dcb5d4bbe4d63dad14c120639de#18d8e9ed49980dcb5d4bbe4d63dad14c120639de",
+    "palpo-core": "git+https://github.com/palpo-im/palpo.git?rev=18d8e9ed49980dcb5d4bbe4d63dad14c120639de#18d8e9ed49980dcb5d4bbe4d63dad14c120639de"
   },
   "findings": [
     {
@@ -34,7 +34,7 @@
       "package": "chrono",
       "version": "0.4.45",
       "status": "reviewed_warning",
-      "reason": "Chrono remains transitive through Palpo, Diesel and cedar-policy-core. The workspace uses Jiff directly. Keep the maintenance warning visible and review upstream changes before the existing policy expires.",
+      "reason": "Chrono remains transitive through cedar-policy-core in the server dependency graph. The workspace uses Jiff directly. Keep the maintenance warning visible and review upstream changes before the existing policy expires.",
       "reference": "https://rustsec.org/advisories/RUSTSEC-2026-0543.html",
       "advisory_fingerprint": "c9db0efdf883e899c4a02194c2903f8da0a60518ea77d63451dde11e200c0847"
     },
