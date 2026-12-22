@@ -16,8 +16,10 @@ runs:
         IMAGE: ${{ inputs.image }}
       run: |
         set -euo pipefail
-        sudo apt-get update
-        sudo apt-get install -y --no-install-recommends libpq5
+        if [[ "$RUNNER_ENVIRONMENT" == github-hosted ]]; then
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libpq5
+        fi
         umask 077
         fixture_root="$RUNNER_TEMP/hagency-backup"
         mkdir -p "$fixture_root" config/dev
