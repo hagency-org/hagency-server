@@ -37,9 +37,9 @@ libc = "0.2"
 log = "0.4.29"
 palpo = { git = "https://github.com/palpo-im/palpo.git", rev = "18d8e9ed49980dcb5d4bbe4d63dad14c120639de" }
 palpo-core = { git = "https://github.com/palpo-im/palpo.git", rev = "18d8e9ed49980dcb5d4bbe4d63dad14c120639de", features = ["markdown", "html"] }
-pasion-backend = { git = "https://github.com/meldry-com/pasion.git", rev = "90b799c26dba069a15b26e5b9206aa0fd8dd1d13", features = ["cedar"] }
-pasion-config = { git = "https://github.com/meldry-com/pasion.git", rev = "90b799c26dba069a15b26e5b9206aa0fd8dd1d13" }
-pasion-data = { git = "https://github.com/meldry-com/pasion.git", rev = "90b799c26dba069a15b26e5b9206aa0fd8dd1d13" }
+pasion-backend = { git = "https://github.com/meldry-com/pasion.git", rev = "932937cdabe5740a80e1cf1f65445bfbc5c9f17a", features = ["cedar"] }
+pasion-config = { git = "https://github.com/meldry-com/pasion.git", rev = "932937cdabe5740a80e1cf1f65445bfbc5c9f17a" }
+pasion-data = { git = "https://github.com/meldry-com/pasion.git", rev = "932937cdabe5740a80e1cf1f65445bfbc5c9f17a" }
 percent-encoding = "2.3"
 rand = "0.10"
 rand_chacha = { version = "0.9", features = ["os_rng"] }
