@@ -31,7 +31,7 @@ jobs:
   quality:
     needs: changes
     if: ${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.docs_only != 'true') }}
-    runs-on: ubuntu-24.04
+    runs-on: ${{ vars.HAGENCY_LINUX_RUNNER == 'own' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted","linux","x64","hagency-linux"]') || 'ubuntu-24.04' }}
     timeout-minutes: 90
     services:
       postgres:
@@ -59,7 +59,8 @@ jobs:
           toolchain: 1.99.0
           components: rustfmt, clippy
           targets: wasm32-unknown-unknown
-      - run: sudo apt-get update && sudo apt-get install -y libpq-dev postgresql-client cmake clang pkg-config
+      - if: runner.environment == 'github-hosted'
+        run: sudo apt-get update && sudo apt-get install -y libpq-dev postgresql-client cmake clang pkg-config
       - uses: Swatinem/rust-cache@v2
       - name: Check release version
         if: startsWith(github.ref, 'refs/tags/')
@@ -109,7 +110,7 @@ jobs:
     name: Container (${{ matrix.arch }})
     needs: quality
     if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
-    runs-on: ${{ matrix.runner }}
+    runs-on: ${{ vars.HAGENCY_LINUX_RUNNER == 'own' && matrix.arch == 'amd64' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted","linux","x64","hagency-linux","docker"]') || matrix.runner }}
     timeout-minutes: 180
     permissions:
       contents: read
@@ -219,7 +220,7 @@ jobs:
     name: Publish multi-platform manifest
     needs: image
     if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
-    runs-on: ubuntu-24.04
+    runs-on: ${{ vars.HAGENCY_LINUX_RUNNER == 'own' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted","linux","x64","hagency-linux","docker"]') || 'ubuntu-24.04' }}
     timeout-minutes: 15
     permissions:
       contents: read
