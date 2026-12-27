@@ -2,7 +2,9 @@
 use std::collections::HashMap;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
-use std::time::SystemTime;
+#[cfg(unix)]
+use std::time::UNIX_EPOCH;
+use std::time::{Duration, SystemTime};
 
 use salvo::http::{Method, header};
 use salvo::prelude::*;
@@ -21,6 +23,12 @@ pub struct Frontend {
     runtime: Value,
     validations: Arc<tokio::sync::Mutex<HashMap<PathBuf, AssetValidation>>>,
 }
+
+/// Files modified within the current coarse filesystem timestamp window can be
+/// rewritten in place with the same byte length without advancing `mtime` or
+/// Unix `ctime`. Do not cache a metadata-only validator until the stamp is
+/// strictly older than that window.
+const VALIDATION_CACHE_SETTLE_AGE: Duration = Duration::from_secs(1);
 
 #[derive(Clone, PartialEq, Eq)]
 struct AssetStamp {
@@ -41,6 +49,37 @@ impl AssetStamp {
             #[cfg(unix)]
             identity: (meta.dev(), meta.ino(), meta.ctime(), meta.ctime_nsec()),
         })
+    }
+
+    fn is_settled(&self, now: SystemTime) -> bool {
+        if !now
+            .duration_since(self.modified)
+            .is_ok_and(|age| age >= VALIDATION_CACHE_SETTLE_AGE)
+        {
+            return false;
+        }
+        #[cfg(unix)]
+        {
+            let Some(ctime) = self.unix_ctime() else {
+                return false;
+            };
+            now.duration_since(ctime)
+                .is_ok_and(|age| age >= VALIDATION_CACHE_SETTLE_AGE)
+        }
+        #[cfg(not(unix))]
+        {
+            true
+        }
+    }
+
+    #[cfg(unix)]
+    fn unix_ctime(&self) -> Option<SystemTime> {
+        let secs = u64::try_from(self.identity.2).ok()?;
+        let nanos = u32::try_from(self.identity.3).ok()?;
+        if nanos >= 1_000_000_000 {
+            return None;
+        }
+        UNIX_EPOCH.checked_add(Duration::new(secs, nanos))
     }
 }
 #[derive(Clone)]
@@ -110,7 +149,10 @@ impl Frontend {
         let body = tokio::fs::read(path).await?;
         let etag = format!("W/\"{}\"", hex::encode(Sha256::digest(&body)));
         let after = AssetStamp::from_metadata(&tokio::fs::metadata(path).await?);
-        let stable = stamp.is_some() && stamp == after;
+        let now = SystemTime::now();
+        let stable = stamp
+            .as_ref()
+            .is_some_and(|s| after.as_ref() == Some(s) && s.is_settled(now));
         let validation = AssetValidation {
             stamp: stable.then_some(stamp).flatten(),
             len: body.len() as u64,
@@ -403,6 +445,7 @@ impl Handler for Frontend {
                         );
                         return;
                     }
+                    let loaded_fresh = loaded_body.is_some();
                     let body = match loaded_body {
                         Some(body) => body,
                         None => match tokio::fs::read(&selected.2).await {
@@ -413,16 +456,18 @@ impl Handler for Frontend {
                             }
                         },
                     };
-                    // A deployment/editor may replace a file while a GET is
-                    // reading it. Never pair the new bytes with an old validator.
-                    let after = tokio::fs::metadata(&selected.2)
-                        .await
-                        .ok()
-                        .and_then(|meta| AssetStamp::from_metadata(&meta));
-                    if validation.stamp != after {
-                        self.validations.lock().await.remove(&selected.2);
-                        let actual = format!("W/\"{}\"", hex::encode(Sha256::digest(&body)));
-                        let _ = res.add_header(header::ETAG, actual, true);
+                    if !loaded_fresh {
+                        // A deployment/editor may replace a file while a GET is
+                        // reading it. Never pair the new bytes with an old validator.
+                        let after = tokio::fs::metadata(&selected.2)
+                            .await
+                            .ok()
+                            .and_then(|meta| AssetStamp::from_metadata(&meta));
+                        if validation.stamp != after {
+                            self.validations.lock().await.remove(&selected.2);
+                            let actual = format!("W/\"{}\"", hex::encode(Sha256::digest(&body)));
+                            let _ = res.add_header(header::ETAG, actual, true);
+                        }
                     }
                     let _ = res.add_header(header::CONTENT_LENGTH, body.len().to_string(), true);
                     let _ = res.write_body(body);
@@ -458,14 +503,34 @@ mod tests {
             runtime: json!({}),
             validations: Default::default(),
         };
+        // Unsettled same-tick rewrites must never poison the validator cache.
         let (initial, bytes) = frontend.asset_validation(&file).await.unwrap();
         assert_eq!(bytes.unwrap(), b"old");
+        tokio::fs::write(&file, "mid").await.unwrap();
+        #[cfg(unix)]
+        std::fs::File::options()
+            .write(true)
+            .open(&file)
+            .unwrap()
+            .set_modified(modified)
+            .unwrap();
+        let (racy, bytes) = frontend.asset_validation(&file).await.unwrap();
+        assert_eq!(bytes.unwrap(), b"mid");
+        assert_ne!(racy.etag, initial.etag);
+
+        // Once the file's timestamps settle past the coarse-clock window, warm
+        // validations hit the cache and later same-size rewrites still miss.
+        tokio::time::sleep(VALIDATION_CACHE_SETTLE_AGE + Duration::from_millis(100)).await;
+        let (settled, bytes) = frontend.asset_validation(&file).await.unwrap();
+        assert_eq!(bytes.unwrap(), b"mid");
+        assert_eq!(settled.etag, racy.etag);
         let (cached, bytes) = frontend.asset_validation(&file).await.unwrap();
         assert!(
             bytes.is_none(),
             "warm HEAD/304 validation must not reload bytes"
         );
-        assert_eq!(cached.etag, initial.etag);
+        assert_eq!(cached.etag, settled.etag);
+
         tokio::fs::write(&file, "new").await.unwrap();
         #[cfg(unix)]
         std::fs::File::options()
@@ -478,7 +543,31 @@ mod tests {
         let _ = modified;
         let (changed, bytes) = frontend.asset_validation(&file).await.unwrap();
         assert_eq!(bytes.unwrap(), b"new");
-        assert_ne!(changed.etag, initial.etag);
+        assert_ne!(changed.etag, settled.etag);
+    }
+
+    #[test]
+    fn stamp_settlement_requires_aged_mtime_and_unix_ctime() {
+        let now = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        let settled_time = now - VALIDATION_CACHE_SETTLE_AGE;
+        let fresh_time = now - Duration::from_millis(10);
+        let make = |modified: SystemTime, _ctime_secs: i64, _ctime_nsec: i64| AssetStamp {
+            len: 3,
+            modified,
+            created: None,
+            #[cfg(unix)]
+            identity: (1, 2, _ctime_secs, _ctime_nsec),
+        };
+
+        assert!(make(settled_time, 1_699_999_999, 0).is_settled(now));
+        assert!(!make(fresh_time, 1_699_999_999, 0).is_settled(now));
+        assert!(!make(now + Duration::from_secs(5), 1_699_999_999, 0).is_settled(now));
+        #[cfg(unix)]
+        {
+            assert!(!make(settled_time, 1_699_999_999, 500_000_000).is_settled(now));
+            assert!(!make(settled_time, -1, 0).is_settled(now));
+            assert!(!make(settled_time, 1_699_999_999, 1_000_000_000).is_settled(now));
+        }
     }
 
     #[test]
