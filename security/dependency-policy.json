@@ -1,7 +1,7 @@
 {
   "version": 2,
-  "reviewed_on": "2026-11-30",
-  "expires_on": "2026-12-29",
+  "reviewed_on": "2026-12-27",
+  "expires_on": "2027-01-26",
   "reviewed_sources": {
     "pasion-jose": "git+https://github.com/meldry-com/pasion.git?rev=932937cdabe5740a80e1cf1f65445bfbc5c9f17a#932937cdabe5740a80e1cf1f65445bfbc5c9f17a",
     "palpo": "git+https://github.com/palpo-im/palpo.git?rev=18d8e9ed49980dcb5d4bbe4d63dad14c120639de#18d8e9ed49980dcb5d4bbe4d63dad14c120639de",

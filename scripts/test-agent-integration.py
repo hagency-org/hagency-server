@@ -28,7 +28,7 @@ import sys
 import tempfile
 import time
 from urllib.parse import quote, urlencode, urlparse, parse_qs
-from urllib.request import Request, urlopen, build_opener, ProxyHandler, HTTPRedirectHandler, HTTPCookieProcessor
+from urllib.request import Request, build_opener, ProxyHandler, HTTPRedirectHandler, HTTPCookieProcessor
 import http.cookiejar
 import hashlib
 import base64
@@ -91,13 +91,23 @@ def private(path, body):
     with os.fdopen(fd, "w") as f:
         f.write(body)
 
+LOCAL_OPENER = build_opener(ProxyHandler({}))
+
+def server_env():
+    # Palpo rejects inherited forward proxies regardless of variable case.
+    return {
+        k: v
+        for k, v in os.environ.items()
+        if k.upper() not in {"HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"}
+    }
+
 def request(origin, method, path, body=None, token=None, expected_status=None):
     headers = {"Content-Type": "application/json"}
     if token:
         headers["Authorization"] = "Bearer " + token
     data = None if body is None else json.dumps(body).encode()
     try:
-        with urlopen(Request(origin + path, data=data, headers=headers, method=method), timeout=15) as response:
+        with LOCAL_OPENER.open(Request(origin + path, data=data, headers=headers, method=method), timeout=15) as response:
             if expected_status is not None:
                 assert response.status == expected_status, "unexpected success status"
             return json.load(response)
@@ -114,7 +124,7 @@ def request(origin, method, path, body=None, token=None, expected_status=None):
 def dispatch_expiry_health(origin):
     try:
         try:
-            response = urlopen(origin + "/workers-healthz", timeout=2)
+            response = LOCAL_OPENER.open(origin + "/workers-healthz", timeout=2)
         except HTTPError as error:
             response = error  # 503 also carries the worker health snapshot.
         with response:
@@ -277,7 +287,7 @@ try:
         with open(folder / "server.log", "wb") as log:
             SERVER = subprocess.Popen([str(binary), "--config", str(folder / "hagency.toml"),
                 "--bootstrap-admin", "agent_smoke_owner", "--bootstrap-password-file", str(folder / "bootstrap-password")],
-                cwd=ROOT, stdout=log, stderr=log)
+                cwd=ROOT, env=server_env(), stdout=log, stderr=log)
             for _ in range(120):
                 if SERVER.poll() is not None:
                     raise RuntimeError("isolated embedded server failed to start; logs were kept private")
@@ -303,12 +313,12 @@ try:
                 raise RuntimeError("production startup roundtrip gate did not become ready")
             print("PASS: production startup gate verified its own Matrix event in durable AS inbox")
             if os.environ.get("HAGENCY_TEST_NATIVE_ONLY") != "1":
-                homepage = urlopen(origin + "/").read().decode()
+                homepage = LOCAL_OPENER.open(origin + "/", timeout=15).read().decode()
                 assert '<title>Hagency Server</title>' in homepage
-                console = urlopen(origin + "/hagency/home").read().decode()
+                console = LOCAL_OPENER.open(origin + "/hagency/home", timeout=15).read().decode()
                 assert '<title>Hagency Server</title>' in console and console == homepage
-                assert urlopen(origin + "/login").read().decode() == homepage
-                assert urlopen(origin + "/hagency/projects").read().decode() == console
+                assert LOCAL_OPENER.open(origin + "/login", timeout=15).read().decode() == homepage
+                assert LOCAL_OPENER.open(origin + "/hagency/projects", timeout=15).read().decode() == console
                 print("PASS: public sign-in and authenticated console routes share the bundled frontend")
             else:
                 print("INFO: native-client acceptance; browser assets are outside this run", flush=True)
@@ -639,7 +649,7 @@ try:
                 # Include actual persisted Matrix media and a configured Pasion
                 # password pepper; successful re-login will exercise that pepper.
                 media_body=b"isolated Matrix media restoration fixture"
-                with urlopen(Request(origin+"/_matrix/media/v3/upload?filename=restore-fixture.txt",data=media_body,headers={"Authorization":"Bearer "+matrix_token,"Content-Type":"text/plain"},method="POST"),timeout=15) as uploaded:
+                with LOCAL_OPENER.open(Request(origin+"/_matrix/media/v3/upload?filename=restore-fixture.txt",data=media_body,headers={"Authorization":"Bearer "+matrix_token,"Content-Type":"text/plain"},method="POST"),timeout=15) as uploaded:
                     media_uri=json.load(uploaded)["content_uri"]
                 media_parts=urlparse(media_uri)
                 media_download="/_matrix/client/v1/media/download/"+quote(media_parts.netloc,safe="")+"/"+quote(media_parts.path.lstrip("/"),safe="")
@@ -737,7 +747,7 @@ try:
                 assert sql(DBS[0],"SELECT row_to_json(o)::text FROM hagency_agent_v1.reply_outbox o WHERE id='"+reply["id"]+"'",True)==before_reply
                 assert sql(DBS[0],"SELECT row_to_json(a)::text FROM hagency_agent_v1.agents a WHERE id='"+agent["id"]+"'",True)==before_owner
                 with (folder/"server.log").open("wb") as restored_log:
-                    SERVER=subprocess.Popen([str(binary),"--config",str(folder/"hagency.toml")],cwd=ROOT,stdout=restored_log,stderr=restored_log)
+                    SERVER=subprocess.Popen([str(binary),"--config",str(folder/"hagency.toml")],cwd=ROOT,env=server_env(),stdout=restored_log,stderr=restored_log)
                 for _ in range(120):
                     if SERVER.poll() is not None:raise RuntimeError("restored fixture server stopped; private logs retained")
                     try:
@@ -754,7 +764,7 @@ try:
                 user_token=recovered_session["token"]
                 for key_file in required-{"hagency.toml","palpo.toml","pasion.toml"}:
                     assert hashlib.sha256((folder/key_file).read_bytes()).digest()==original_manifest[key_file][0],"restart rotated restored identity/pepper"
-                with urlopen(Request(origin+media_download,headers={"Authorization":"Bearer "+matrix_token}),timeout=15) as downloaded:
+                with LOCAL_OPENER.open(Request(origin+media_download,headers={"Authorization":"Bearer "+matrix_token}),timeout=15) as downloaded:
                     assert downloaded.read()==media_body,"restored real Matrix media changed"
                 recovered_agent=request(origin,"GET","/hagency/api/v1/agents/"+agent["id"],token=user_token)["agent"]
                 assert recovered_agent["ownerUserId"]==agent["ownerUserId"] and recovered_agent["puppetMxid"]==agent["puppetMxid"]

@@ -46,6 +46,11 @@ jobs:
             sudo rm -rf -- /usr/share/dotnet /usr/local/lib/android
             df -h "$GITHUB_WORKSPACE"
           fi
+      - name: Prepare isolated Docker client config
+        shell: bash
+        run: |
+          mkdir -p -m 700 "$RUNNER_TEMP/docker-config"
+          echo "DOCKER_CONFIG=$RUNNER_TEMP/docker-config" >> "$GITHUB_ENV"
       - uses: docker/setup-buildx-action@v4
       - name: Locate shared build cache
         id: cache
