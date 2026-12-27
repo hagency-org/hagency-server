@@ -31,7 +31,7 @@ jobs:
   quality:
     needs: changes
     if: ${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.docs_only != 'true') }}
-    runs-on: ${{ vars.HAGENCY_LINUX_RUNNER == 'own' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted","linux","x64","hagency-linux"]') || 'ubuntu-24.04' }}
+    runs-on: ${{ vars.HAGENCY_LINUX_RUNNER == 'own' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted","linux","x64","hagency-linux","docker"]') || 'ubuntu-24.04' }}
     timeout-minutes: 90
     services:
       postgres:
@@ -61,6 +61,14 @@ jobs:
           targets: wasm32-unknown-unknown
       - if: runner.environment == 'github-hosted'
         run: sudo apt-get update && sudo apt-get install -y libpq-dev postgresql-client cmake clang pkg-config
+      - name: Verify self-hosted build prerequisites
+        if: runner.environment != 'github-hosted'
+        run: |
+          set -euo pipefail
+          pkg-config --exists libpq
+          for tool in createdb dropdb cmake clang openssl; do
+            command -v "$tool" >/dev/null
+          done
       - uses: Swatinem/rust-cache@v2
       - name: Check release version
         if: startsWith(github.ref, 'refs/tags/')
@@ -93,13 +101,16 @@ jobs:
           HAGENCY_APPSERVICE_TEST_DATABASE_URL: postgres://hagency_ci:ci-only-password@127.0.0.1:5432/crypto_appservice_ci
         run: |
           createdb --host 127.0.0.1 --username hagency_ci crypto_appservice_ci
+          # Build test binaries before clearing proxies so uncached frontend/dev
+          # crates can still download on proxy-required self-hosted runners.
+          cargo test --locked --no-run -p hagency-server -p hagency-xtask -p hagency-frontend
           # Palpo rejects forward proxies inherited from the runner, regardless of case.
           while IFS= read -r name; do
             case "${name^^}" in
               HTTP_PROXY|HTTPS_PROXY|ALL_PROXY) unset "$name" ;;
             esac
           done < <(compgen -e)
-          cargo test --locked -p hagency-server -p hagency-xtask -p hagency-frontend -- --include-ignored
+          cargo test --locked --offline -p hagency-server -p hagency-xtask -p hagency-frontend -- --include-ignored
       - name: Agent service tests including PostgreSQL
         env:
           PGHOST: 127.0.0.1
@@ -146,6 +157,10 @@ jobs:
             sudo rm -rf -- /usr/share/dotnet /usr/local/lib/android
             df -h "$GITHUB_WORKSPACE"
           fi
+      - name: Prepare isolated Docker client config
+        run: |
+          mkdir -p -m 700 "$RUNNER_TEMP/docker-config"
+          echo "DOCKER_CONFIG=$RUNNER_TEMP/docker-config" >> "$GITHUB_ENV"
       - uses: docker/setup-buildx-action@v4
       - uses: docker/login-action@v4
         with:
@@ -254,6 +269,11 @@ jobs:
           pattern: digest-*
           path: ${{ runner.temp }}/digests
           merge-multiple: true
+      - name: Prepare isolated Docker client config
+        if: steps.publish_ref.outputs.publish == 'true'
+        run: |
+          mkdir -p -m 700 "$RUNNER_TEMP/docker-config"
+          echo "DOCKER_CONFIG=$RUNNER_TEMP/docker-config" >> "$GITHUB_ENV"
       - uses: docker/setup-buildx-action@v4
         if: steps.publish_ref.outputs.publish == 'true'
       - uses: docker/login-action@v4
@@ -282,11 +302,11 @@ jobs:
         run: |
           set -euo pipefail
           test "$(find . -type f | wc -l)" -eq 2
-          mapfile -t tags < <(jq -r '.tags[]' <<< "$METADATA")
+          mapfile -t tags < <(python3 -c 'import json, os; print("\n".join(json.loads(os.environ["METADATA"])["tags"]))')
           args=()
           for tag in "${tags[@]}"; do args+=(-t "$tag"); done
           digests=()
           for digest in *; do digests+=("$IMAGE@sha256:$digest"); done
           docker buildx imagetools create "${args[@]}" "${digests[@]}"
           docker buildx imagetools inspect "${tags[0]}" --raw > manifest.json
-          jq -e '[.manifests[].platform | select(.os == "linux") | .architecture] | sort == ["amd64", "arm64"]' manifest.json
+          python3 -c 'import json; data = json.load(open("manifest.json")); arches = sorted(m["platform"]["architecture"] for m in data["manifests"] if m.get("platform", {}).get("os") == "linux"); assert arches == ["amd64", "arm64"], arches'
