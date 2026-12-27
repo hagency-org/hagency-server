@@ -5,8 +5,31 @@ import json
 import os
 from pathlib import Path
 import re
-import subprocess
 import sys
+from urllib.error import URLError
+from urllib.request import Request, urlopen
+
+
+def fetch_branch_ref(api_url, repository, branch, token):
+    url = f"{api_url.rstrip('/')}/repos/{repository}/git/ref/heads/{branch}"
+    request = Request(
+        url,
+        method="GET",
+        headers={
+            "Accept": "application/vnd.github+json",
+            "Authorization": f"Bearer {token}",
+            "User-Agent": "hagency-server-publish-guard",
+            "X-GitHub-Api-Version": "2022-11-28",
+        },
+    )
+    try:
+        with urlopen(request, timeout=30) as response:
+            if response.status != 200:
+                raise ValueError("branch ref lookup failed")
+            return json.loads(response.read().decode("utf-8"))
+    except (URLError, OSError, UnicodeDecodeError, json.JSONDecodeError):
+        # Do not echo transport or CLI details: auth headers/debug output may be sensitive.
+        raise ValueError("branch ref lookup failed") from None
 
 
 def main():
@@ -28,18 +51,13 @@ def main():
         publish = True
         if ref in ("refs/heads/main", "refs/heads/next"):
             branch = ref.removeprefix("refs/heads/")
-            result = subprocess.run(
-                ["gh", "api", "--method", "GET", f"repos/{repository}/git/ref/heads/{branch}"],
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True,
-                timeout=30,
-                check=False,
-            )
-            if result.returncode != 0:
-                # Do not echo CLI stderr: authentication/debug output may be sensitive.
-                raise ValueError("branch ref lookup failed")
-            payload = json.loads(result.stdout)
+            token = os.environ.get("GH_TOKEN", "").strip()
+            if not token:
+                raise ValueError("missing publication lookup token")
+            api_url = os.environ.get("GITHUB_API_URL", "https://api.github.com").strip()
+            if not (api_url.startswith("https://") or api_url.startswith("http://127.0.0.1:")):
+                raise ValueError("invalid publication API URL")
+            payload = fetch_branch_ref(api_url, repository, branch, token)
             if not isinstance(payload, dict) or payload.get("ref") != ref:
                 raise ValueError("branch ref lookup returned an unexpected ref")
             target = payload.get("object")
@@ -59,7 +77,7 @@ def main():
         else:
             print(f"Skipping stale publication for {ref} at {revision}.")
         return 0
-    except (KeyError, OSError, ValueError, TypeError, subprocess.SubprocessError) as error:
+    except (KeyError, OSError, ValueError, TypeError) as error:
         print(f"Publication ref check failed: {error}", file=sys.stderr)
         return 1
 

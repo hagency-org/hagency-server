@@ -143,3 +143,11 @@ left the graph and its stale disposition was removed. Fresh RustSec database
 commit `02e2517f457a359fc6d3440ea4560c8ea188fee8` confirms the RSA patched range.
 The review date and advisory fingerprints were updated explicitly; the
 expiration remains **2026-11-29**. No vulnerable package was relabeled fixed.
+
+On 2026-12-27, the dependency risk review was re-verified against `Cargo.lock`
+and the pinned `palpo` (`18d8e9ed`) and `pasion-jose` (`932937cd`) sources. All
+four reviewed unmaintained warnings (`pin-utils 0.1.1` wasm32-only via
+`reqwest-retry`, `paste 1.0.15`, `chrono 0.4.45` transitive via
+`cedar-policy-core` after the workspace Jiff migration, and `async-std 1.13.2`
+optional via `lettre`) remain unchanged with zero vulnerability records. The
+policy expiration was renewed to **2027-01-26**.

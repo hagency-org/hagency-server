@@ -19,6 +19,8 @@ runs:
         if [[ "$RUNNER_ENVIRONMENT" == github-hosted ]]; then
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends libpq5
+        else
+          command -v openssl >/dev/null
         fi
         umask 077
         fixture_root="$RUNNER_TEMP/hagency-backup"
@@ -32,6 +34,12 @@ runs:
         docker cp "$export_container:/app/resources/pasion" "$fixture_root/pasion"
         docker cp "$export_container:/app/resources/frontend/public" "$fixture_root/frontend"
         docker rm "$export_container" >/dev/null
+        if [[ "$RUNNER_ENVIRONMENT" != github-hosted ]]; then
+          if ldd "$fixture_root/hagency-server" | grep -q "not found"; then
+            ldd "$fixture_root/hagency-server" >&2
+            exit 1
+          fi
+        fi
         cp config/examples/palpo.toml config/dev/palpo.toml
         cp config/examples/pasion.toml config/dev/pasion.toml
         export POSTGRES_PASSWORD
@@ -57,7 +65,14 @@ runs:
       shell: bash
       env:
         HAGENCY_TEST_BACKUP_RESTORE: '1'
-      run: timeout 20m python3 scripts/test-agent-integration.py
+      run: |
+        # Palpo rejects forward proxies inherited from the runner, regardless of case.
+        while IFS= read -r name; do
+          case "${name^^}" in
+            HTTP_PROXY|HTTPS_PROXY|ALL_PROXY) unset "$name" ;;
+          esac
+        done < <(compgen -e)
+        timeout 20m python3 scripts/test-agent-integration.py
     - name: Remove only this job's restore containers
       if: always()
       shell: bash
