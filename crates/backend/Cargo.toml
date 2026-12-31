@@ -9,6 +9,8 @@ publish.workspace = true
 
 [dependencies]
 hagency-agent-service = { path = "../agent-service" }
+# Embedded Palpo does not set up OpenDAL: without these, S3 writes cannot sign or send.
+opendal.workspace = true
 palpo.workspace = true
 pasion-backend.workspace = true
 pasion-config.workspace = true
