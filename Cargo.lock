@@ -4025,6 +4025,7 @@ dependencies = [
  "ipnet",
  "jiff 1.1.1",
  "libc",
+ "opendal 0.60.0",
  "palpo",
  "pasion-backend",
  "pasion-config",
@@ -6549,7 +6550,9 @@ version = "0.60.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "da37fca7d557555663b55e43c539e28bb56bc89c28e8a7865ad0993ae9c97558"
 dependencies = [
+ "ctor",
  "opendal-core 0.60.0",
+ "opendal-executor-tokio",
  "opendal-http-transport-reqwest 0.60.0",
  "opendal-layer-logging 0.60.0",
  "opendal-service-fs 0.60.0",
@@ -6601,12 +6604,23 @@ dependencies = [
  "quick-xml 0.42.0",
  "reqsign",
  "reqsign-core 4.0.0",
+ "reqsign-crypto-rustcrypto",
  "serde",
  "serde_json",
  "tokio",
  "url",
  "uuid",
  "web-time",
+]
+
+[[package]]
+name = "opendal-executor-tokio"
+version = "0.60.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "fb17eff1c1bc0387e28a9a22b7378be80962d3e59122266226d4749419e4be1a"
+dependencies = [
+ "opendal-core 0.60.0",
+ "tokio",
 ]
 
 [[package]]
@@ -8730,6 +8744,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "973cb8c06065ae231a314dc288cc0db85eed2bc7ae65b51c85b7548a709a279e"
 dependencies = [
  "reqsign-core 4.0.0",
+ "reqsign-crypto-rustcrypto",
 ]
 
 [[package]]
@@ -8852,6 +8867,23 @@ dependencies = [
  "log",
  "percent-encoding",
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "reqsign-crypto-rustcrypto"
+version = "1.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "df76c72cddf65ed5f5f329a14f045c4a034efaee35618dc609a90aa518b3c196"
+dependencies = [
+ "aes-gcm 0.11.1",
+ "getrandom 0.4.3",
+ "hmac 0.13.0",
+ "md-5",
+ "p256",
+ "reqsign-core 4.0.0",
+ "rsa",
+ "sha1 0.11.0",
+ "sha2 0.11.3",
 ]
 
 [[package]]
